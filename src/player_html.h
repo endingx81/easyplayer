@@ -1,5 +1,6 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.8: favicon (new app icon) as data URI.
 // v1.1.7: main bar follows the standard player layout (open, play/
 // pause, skip, seek/time on the left; rate, audio, one CC button,
 // playlist, volume at the right end, fullscreen, settings). All
@@ -45,6 +46,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EasyPlayer</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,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">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; background: #0b0f14; color: #e6edf3;

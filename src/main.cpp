@@ -1,4 +1,7 @@
-// EasyPlayer v1.1.7
+// EasyPlayer v1.1.8
+// v1.1.8: new app icon (dark rounded square + play triangle +
+// subtitle bars) in exe resources, installer, and page favicon;
+// registered on ai-open.kr/programs.
 // Native launcher: local HTTP server + real Google Chrome in --app mode
 // with a dedicated profile, so Chrome Live Caption + Live Translate
 // shows auto-translated captions inside the player window.
