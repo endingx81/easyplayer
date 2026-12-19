@@ -1,6 +1,13 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
-// v1.1.8: favicon (new app icon) as data URI.
+// v1.1.9: no volume OSD (slider position only), playlist in its own
+// window (state synced through the local server), dragging the video
+// moves the window like a title bar (deltas go to the launcher,
+// which SetWindowPos'es the Chrome window), same-name sidecar
+// subtitles auto-load when subtitles are on (external file beats
+// embedded track; dropped bundles matched by file name), and no
+// ambiguous standalone "기본" label (the audio box shows the actual
+// track). v1.1.8: favicon (new app icon) as data URI.
 // v1.1.7: main bar follows the standard player layout (open, play/
 // pause, skip, seek/time on the left; rate, audio, one CC button,
 // playlist, volume at the right end, fullscreen, settings). All
@@ -52,7 +59,8 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   html, body { height: 100%; background: #0b0f14; color: #e6edf3;
     font-family: "Malgun Gothic", "Segoe UI", sans-serif; overflow: hidden; }
   #app { display: flex; flex-direction: column; height: 100%; }
-  #stage { position: relative; flex: 1; background: #000; min-height: 0; }
+  #stage { position: relative; flex: 1; background: #000; min-height: 0; cursor: grab; }
+  #stage.winDrag { cursor: grabbing; }
   video { width: 100%; height: 100%; display: block; background: #000; }
   video::cue { background: rgba(0,0,0,.75); color: #fff; font-size: 1.1em; }
   #dropHint { position: absolute; inset: 0; display: flex; flex-direction: column;
@@ -100,16 +108,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   #modeBadge { font-size: 11px; color: #5eead4; border: 1px solid #155e75;
     background: #0c2a33; border-radius: 20px; padding: 1px 7px; white-space: nowrap;
     display: none; }
-  #playlist { display: none; max-height: 180px; overflow-y: auto;
-    background: #0e151e; border-top: 1px solid #22303f; }
   .volGroup { display: flex; align-items: center; gap: 3px; }
-  #volVal { font-size: 12px; color: #9fb3c8; min-width: 34px; }
-  #playlist.open { display: block; }
-  .plItem { padding: 9px 16px; font-size: 14px; cursor: pointer; color: #c9d6e2;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .plItem:hover { background: #16222f; }
-  .plItem.now { background: #12303a; color: #5eead4; }
-  .plItem .m { color: #7d93a8; font-size: 12px; margin-left: 8px; }
   #guide { position: absolute; inset: 0; background: rgba(4,8,12,.72);
     display: none; align-items: center; justify-content: center; z-index: 40; padding: 20px; }
   #guide.open { display: flex; }
@@ -120,11 +119,6 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   #guideCard ol { margin: 8px 0 8px 22px; }
   #guideBtns { display: flex; gap: 10px; margin-top: 18px; justify-content: flex-end; }
   label.chk { font-size: 13px; color: #9fb3c8; display: flex; align-items: center; gap: 6px; margin-right: auto; }
-  #volHud { position: absolute; left: 50%; bottom: 36px; transform: translateX(-50%);
-    background: rgba(13,20,28,.92); border: 1px solid #2b3a4a; border-radius: 9px;
-    padding: 10px 18px; font-size: 15px; display: none; z-index: 30; text-align: center; }
-  #volHudBarOuter { width: 180px; height: 6px; background: #22303f; border-radius: 3px; margin-top: 7px; }
-  #volHudBar { height: 100%; background: #2dd4bf; border-radius: 3px; }
   /* Settings window: Windows program dialog look (light gray,
      title bar, group boxes, standard controls), not a web panel. */
   #settingsMenu { position: fixed; inset: 0; background: rgba(4,8,12,.55);
@@ -185,8 +179,6 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
       크롬 실시간 자막이 한국어로 자동 번역됩니다.</div>
     </div>
     <div id="toast"></div>
-    <div id="volHud"><span id="volHudText">볼륨 100%</span>
-      <div id="volHudBarOuter"><div id="volHudBar"></div></div></div>
     <div id="loading"><div class="spin"></div><div id="loadingText">불러오는 중…</div></div>
 )EPHTML"
 R"EPHTML(    <div id="guide">
@@ -254,7 +246,6 @@ R"EPHTML(    <div id="guide">
       </div>
     </div>
   </div>
-  <div id="playlist"></div>
   <div id="bar">
     <div id="seekRow">
       <span class="time" id="cur">0:00</span>
@@ -277,8 +268,7 @@ R"EPHTML(    <div id="guide">
       <button id="subToggleBtn" class="iconBtn ccBtn toggleBtn on" title="자막" aria-pressed="true" aria-haspopup="menu">CC</button>
       <button id="playlistBtn" class="iconBtn" title="재생목록">☰</button>
       <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
-        <input type="range" id="vol" min="0" max="100" value="100" title="볼륨">
-        <span id="volVal">100%</span></span>
+        <input type="range" id="vol" min="0" max="100" value="100" title="볼륨"></span>
       <button id="fsBtn" class="iconBtn" title="전체화면 (F)">⛶</button>
       <button id="settingsMenuBtn" class="iconBtn" title="설정">⚙</button>
     </div>
@@ -295,8 +285,8 @@ R"EPHTML(    <div id="guide">
   <div class="ctxItem" data-act="settings"><span class="ctxCheck"></span><span class="ctxLabel">설정</span></div>
 </div>
 <div id="ccMenu" role="menu"></div>
-<input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt" multiple hidden>
-<input type="file" id="subInput" accept=".srt,.vtt" hidden>
+<input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt,.ass,.ssa,.smi" multiple hidden>
+<input type="file" id="subInput" accept=".srt,.vtt,.ass,.ssa,.smi" hidden>
 <script>
 const v = document.getElementById('v');
 const $ = id => document.getElementById(id);
@@ -347,20 +337,25 @@ function durTotal() {
   if (it && it.duration) return it.duration;
   return isFinite(v.duration) ? v.duration : 0;
 }
+// The playlist lives in its own window, not a panel in the player.
+// This page owns the list (dropped blob items exist only here), so it
+// publishes the state to the local server; the playlist window reads
+// it, highlights the current item, and asks back over SSE to play a
+// clicked position.
+let plPublishTimer = null;
 function renderList() {
-  const el = $('playlist'); el.innerHTML = '';
-  playlist.forEach((it, i) => {
-    const d = document.createElement('div');
-    d.className = 'plItem' + (i === nowIdx ? ' now' : '');
-    d.textContent = (i + 1) + '. ' + it.name;
-    const m = document.createElement('span');
-    m.className = 'm';
-)EPHTML"
-R"EPHTML(    m.textContent = MODE_LABEL[it.kind === 'blob' ? 'blob' : it.mode] || '';
-    d.appendChild(m);
-    d.onclick = () => playAt(i, 0, true);
-    el.appendChild(d);
-  });
+  clearTimeout(plPublishTimer);
+  plPublishTimer = setTimeout(() => {
+    const items = playlist.map((it, i) => ({
+      name: it.name,
+      mode: MODE_LABEL[it.kind === 'blob' ? 'blob' : it.mode] || '',
+      now: i === nowIdx
+    }));
+    fetch('playlist-state', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items })
+    }).catch(() => {});
+  }, 60);
 }
 function trackLabel(t, kind) {
   // Compact select: short text in the box, full label in the tooltip.
@@ -379,18 +374,22 @@ function trackTitle(t, kind) {
 function renderTrackSelectors(it) {
   const as = $('audioSel');
   as.innerHTML = '';
-  if (it && it.kind === 'server' && it.audios && it.audios.length > 1) {
-    for (const a of it.audios) {
+  const audios = (it && it.kind === 'server' && it.audios) ? it.audios : [];
+  if (audios.length) {
+    // Always name the actual track. A lone "기본" label told the user
+    // nothing about which audio was playing.
+    for (const a of audios) {
       const o = document.createElement('option');
       o.value = a.index; o.textContent = trackLabel(a, '오디오');
       o.title = trackTitle(a, '오디오');
       as.appendChild(o);
     }
-    as.value = curAudio;
-    as.disabled = false;
+    as.value = audios.some(a => a.index === curAudio)
+      ? curAudio : audios[0].index;
+    as.disabled = audios.length < 2;
   } else {
     const o = document.createElement('option');
-    o.value = ''; o.textContent = '기본'; o.title = '기본 오디오';
+    o.value = ''; o.textContent = '오디오'; o.title = '오디오 트랙';
     as.appendChild(o);
     as.disabled = true;
   }
@@ -422,13 +421,18 @@ function renderCcMenu() {
   if (curSub && curSub.type === 'file')
     m.appendChild(ccItem('file-current', '파일 자막: ' + curSub.name,
                          true, false, ''));
+  if (it && it.extSub)
+    m.appendChild(ccItem('sidecar', '파일 자막: ' + it.extSub.name,
+      !!(curSub && curSub.type === 'sidecar'), false,
+      '영상과 같은 이름의 자막 파일'));
   for (const t of subs) {
     const label = trackTitle(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
     m.appendChild(ccItem('track:' + t.index, label,
       !!(curSub && curSub.type === 'track' && curSub.stream === t.index),
       !t.text, ''));
   }
-  if (!subs.length && !(curSub && curSub.type === 'file'))
+  if (!subs.length && !(curSub && curSub.type === 'file') &&
+      !(it && it.extSub))
     m.appendChild(ccItem('none', '자막 트랙 없음', false, true, ''));
   const sep2 = document.createElement('div'); sep2.className = 'ctxSep';
   m.appendChild(sep2);
@@ -447,7 +451,18 @@ function firstTextSub(it) {
   return (it && it.kind === 'server' && it.subs)
     ? it.subs.find(t => t.text) : null;
 }
-function playAt(i, startAt, autoplay) {
+// Same-name external subtitle wins over an embedded track: a sidecar
+// file next to the video (server item), or a subtitle dropped in the
+// same bundle with a matching file name.
+function autoSubFor(it) {
+  if (!it) return null;
+  if (it.extSub) return { type: 'sidecar', name: it.extSub.name };
+  if (it.bundleSub) return { type: 'bundle', name: it.bundleSub.name };
+  const first = firstTextSub(it);
+  return first ? { type: 'track', stream: first.index } : null;
+}
+)EPHTML"
+R"EPHTML(function playAt(i, startAt, autoplay) {
   if (i < 0 || i >= playlist.length) return;
   const it = playlist[i];
   const prevItem = curItem();
@@ -461,12 +476,10 @@ function playAt(i, startAt, autoplay) {
     curSub = null;
     clearSubEl();
     for (const t of v.textTracks) t.mode = 'disabled';
-    // Subtitles on means a track is actually selected: CC on with
+    // Subtitles on means a subtitle is actually selected: CC on with
     // nothing selected showed nothing at all ("작동도 안 한다").
-    if (subOn) {
-      const first = firstTextSub(it);
-      if (first) curSub = { type: 'track', stream: first.index };
-    }
+    // A same-name external subtitle file auto-loads first.
+    if (subOn) curSub = autoSubFor(it);
   }
   offset = 0;
   const mode = effMode(it);
@@ -537,7 +550,8 @@ function updateTimeUi() {
   if (!seeking && d > 0) $('seek').value = Math.round(p / d * 1000);
 }
 
-// ----- subtitles (external file / embedded text track) -----
+)EPHTML"
+R"EPHTML(// ----- subtitles (external file / embedded text track) -----
 function shiftVtt(text, bySec) {
   if (!bySec) return text;
   const toSec = ts => {
@@ -572,7 +586,16 @@ async function applySub() {
   const it = curItem();
   let text = null;
   if (curSub.type === 'file') text = curSub.text;
-  else if (curSub.type === 'track' && it && it.kind === 'server') {
+  else if (curSub.type === 'sidecar' && it && it.kind === 'server') {
+    try {
+      const r = await fetch('ext-subtitle/' + it.index);
+      if (!r.ok) throw new Error(r.status);
+      text = await r.text();
+    } catch (e) { toast('자막 파일을 불러오지 못했습니다'); return; }
+  } else if (curSub.type === 'bundle' && it && it.bundleSub) {
+    try { text = await subFileToVtt(it.bundleSub); }
+    catch (e) { toast('자막 파일을 불러오지 못했습니다'); return; }
+  } else if (curSub.type === 'track' && it && it.kind === 'server') {
     try {
       const r = await fetch('subtitle/' + it.index + '/' + curSub.stream);
       if (!r.ok) throw new Error(r.status);
@@ -595,7 +618,15 @@ async function applySub() {
   subTrackEl.addEventListener('load', show);
   show();
 }
-async function loadSubFile(f) {
+async function subFileToVtt(f) {
+  if (/\.(ass|ssa|smi)$/i.test(f.name)) {
+    // ASS/SMI need real conversion: the local server runs ffmpeg.
+    const r = await fetch('convert-subtitle?name=' +
+                          encodeURIComponent(f.name),
+                          { method: 'POST', body: f });
+    if (!r.ok) throw new Error(r.status);
+    return await r.text();
+  }
   let text;
   const buf = await f.arrayBuffer();
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
@@ -605,6 +636,12 @@ async function loadSubFile(f) {
     text = 'WEBVTT\n\n' + text.replace(/\r+/g, '')
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
   }
+  return text;
+}
+async function loadSubFile(f) {
+  let text;
+  try { text = await subFileToVtt(f); }
+  catch (e) { toast('자막 파일을 불러오지 못했습니다'); return; }
   curSub = { type: 'file', name: f.name, text };
   subOn = true;
   localStorage.setItem('epSubOn', '1');
@@ -625,10 +662,7 @@ function renderSubToggle() {
 function toggleSubtitles() {
   subOn = !subOn;
   localStorage.setItem('epSubOn', subOn ? '1' : '0');
-  if (subOn && !curSub) {
-    const first = firstTextSub(curItem());
-    if (first) curSub = { type: 'track', stream: first.index };
-  }
+  if (subOn && !curSub) curSub = autoSubFor(curItem());
   renderSubToggle();
   applySub();
   toast(subOn ? '자막 켬' : '자막 끔', 1500);
@@ -644,6 +678,19 @@ $('ccMenu').addEventListener('click', e => {
   closeCcMenu();
   if (act === 'toggle') toggleSubtitles();
   else if (act === 'load-file') $('subInput').click();
+  else if (act === 'sidecar') {
+    const it = curItem();
+    if (it && it.extSub) {
+      curSub = { type: 'sidecar', name: it.extSub.name };
+      if (!subOn) {
+        subOn = true;
+        localStorage.setItem('epSubOn', '1');
+        renderSubToggle();
+      }
+      renderCcMenu();
+      applySub();
+    }
+  }
   else if (act && act.startsWith('track:')) {
     curSub = { type: 'track', stream: parseInt(act.slice(6), 10) };
     if (!subOn) {
@@ -680,11 +727,8 @@ function mergeServerItem(item, data) {
 function refreshCurrentItem(item) {
   if (curItem() !== item) return;
   if (subOn && !curSub) {
-    const first = firstTextSub(item);
-    if (first) {
-      curSub = { type: 'track', stream: first.index };
-      applySub();
-    }
+    curSub = autoSubFor(item);
+    if (curSub) applySub();
   }
   const mode = effMode(item);
   $('modeBadge').textContent = MODE_LABEL[mode] || mode;
@@ -786,11 +830,24 @@ async function sniffDirect(f) {
     return false;
   } catch (e) { return false; }
 }
+const SUB_EXT = /\.(srt|vtt|ass|ssa|smi)$/i;
+function stemOf(name) { return name.replace(/\.[^.]+$/, ''); }
 async function addFiles(files) {
   const media = [], subs = [];
   for (const f of files) {
-    if (/\.(srt|vtt)$/i.test(f.name)) subs.push(f); else media.push(f);
+    if (SUB_EXT.test(f.name)) subs.push(f); else media.push(f);
   }
+  // Same-name subtitle in the dropped bundle (movie.srt next to
+  // movie.mp4, or movie.ko.srt) belongs to that video and auto-loads
+  // when subtitles are on, exactly like a sidecar file on disk.
+  const subByStem = new Map();
+  for (const f of subs) {
+    const stem = stemOf(f.name).toLowerCase();
+    subByStem.set(stem, f);
+    const dot = stem.lastIndexOf('.');
+    if (dot > 0) subByStem.set(stem.slice(0, dot), f);  // movie.ko -> movie
+  }
+  const matchedSubs = new Set();
   // Dropped/opened files play immediately: the first one right away,
   // the rest go to the playlist. Never just queue them silently.
   let started = false;
@@ -810,6 +867,8 @@ async function addFiles(files) {
       }
     }
     if (!item) continue;
+    const bundleSub = subByStem.get(stemOf(f.name).toLowerCase());
+    if (bundleSub) { item.bundleSub = bundleSub; matchedSubs.add(bundleSub); }
     playlist.push(item);
     if (!started) {
       started = true;
@@ -820,7 +879,8 @@ async function addFiles(files) {
   }
   if (media.length > 1 && started)
     toast('첫 파일을 재생하고, 나머지는 재생목록에 넣었습니다');
-  for (const f of subs) loadSubFile(f);
+  // Unmatched subtitle files apply to whatever is playing now.
+  for (const f of subs) if (!matchedSubs.has(f)) loadSubFile(f);
 }
 async function openViaDialog() {
   try {
@@ -944,6 +1004,7 @@ v.addEventListener('error', async e => {
     toast('브라우저가 직접 재생할 수 없는 파일이라 변환해서 재생합니다…');
     try {
       const item = await startUpload(it.file);
+      if (it.bundleSub) item.bundleSub = it.bundleSub;
       playlist[nowIdx] = item;
       playAt(nowIdx, 0, true);
       return;
@@ -970,43 +1031,32 @@ $('seek').addEventListener('change', e => {
 });
 $('openBtn').onclick = openViaDialog;
 $('playlistBtn').onclick = () => {
-  const el = $('playlist');
-  if (!playlist.length) { toast('재생목록이 비어 있습니다'); return; }
-  el.classList.toggle('open');
+  renderList();  // publish freshest state before the window reads it
+  fetch('open-playlist', { method: 'POST' })
+    .then(r => { if (!r.ok) throw new Error(r.status); })
+    .catch(() => toast('재생목록 창을 열지 못했습니다'));
 };
 $('fileInput').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
 $('subInput').onchange = e => { if (e.target.files[0]) loadSubFile(e.target.files[0]); e.target.value = ''; };
 $('rate').onchange = e => v.playbackRate = parseFloat(e.target.value);
 function renderVolume() {
-  const pct = Math.round((v.muted ? 0 : v.volume) * 100);
   $('vol').value = Math.round(v.volume * 100);
-  $('volVal').textContent = pct + '%';
   $('muteBtn').textContent = (v.muted || v.volume === 0) ? '🔇' : '🔊';
 }
-function showVolHud() {
-  const pct = Math.round((v.muted ? 0 : v.volume) * 100);
-  $('volHudText').textContent = pct === 0 ? '음소거' : '볼륨 ' + pct + '%';
-  $('volHudBar').style.width = pct + '%';
-  const hud = $('volHud');
-  hud.style.display = 'block';
-  clearTimeout(hud._h);
-  hud._h = setTimeout(() => hud.style.display = 'none', 1200);
-}
-function setVolume(x, hud) {
+// No volume OSD on the video: the slider position is the display.
+function setVolume(x) {
   v.volume = Math.max(0, Math.min(1, x));
   v.muted = v.volume === 0;
   localStorage.setItem('epVolume', String(v.volume));
   localStorage.setItem('epMuted', v.muted ? '1' : '0');
   renderVolume();
-  if (hud) showVolHud();
 }
 function toggleMute() {
   v.muted = !v.muted;
   localStorage.setItem('epMuted', v.muted ? '1' : '0');
   renderVolume();
-  showVolHud();
 }
-$('vol').oninput = e => setVolume(e.target.value / 100, false);
+$('vol').oninput = e => setVolume(e.target.value / 100);
 $('muteBtn').onclick = toggleMute;
 { // restore persisted volume
   const saved = parseFloat(localStorage.getItem('epVolume'));
@@ -1033,7 +1083,7 @@ function onWheelVolume(e) {
                 : Math.abs(e.deltaY) / 100;
   const delta = (e.deltaY < 0 ? 1 : -1) * 0.1 *
                 Math.max(1, Math.min(4, notches));
-  setVolume((v.muted ? 0 : v.volume) + delta, true);
+  setVolume((v.muted ? 0 : v.volume) + delta);
 }
 window.addEventListener('wheel', onWheelVolume,
                         { passive: false, capture: true });
@@ -1044,6 +1094,58 @@ function toggleFs() {
 }
 // Clicking the video never pauses. Spacebar is the only toggle.
 v.addEventListener('dblclick', toggleFs);
+
+// Dragging the video moves the window, like grabbing the title bar.
+// window.moveTo does nothing in a Chrome --app window, so drag deltas
+// go to the local launcher, which SetWindowPos'es the Chrome window.
+// A plain click (no drag) does nothing, as before.
+{
+  const stageEl = $('stage');
+  let drag = null;        // {id, lastX, lastY, moved}
+  let pendDx = 0, pendDy = 0, sending = false;
+  const flushMove = () => {
+    if (sending || (!pendDx && !pendDy)) return;
+    const dx = pendDx, dy = pendDy;
+    pendDx = 0; pendDy = 0;
+    sending = true;
+    fetch('move-window', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dx, dy })
+    }).catch(() => {}).finally(() => { sending = false; flushMove(); });
+  };
+  stageEl.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || document.fullscreenElement) return;
+    const t = e.target;
+    if (t.closest && t.closest(
+        '#guide, #settingsMenu, #ctxMenu, #ccMenu, button, select, input, a'))
+      return;
+    drag = { id: e.pointerId, startX: e.screenX, startY: e.screenY,
+             lastX: e.screenX, lastY: e.screenY, moved: false };
+    try { stageEl.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  stageEl.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.screenX - drag.lastX, dy = e.screenY - drag.lastY;
+    if (!drag.moved && Math.abs(e.screenX - drag.startX) +
+        Math.abs(e.screenY - drag.startY) < 4) return;
+    if (dx || dy) {
+      drag.moved = true;
+      drag.lastX = e.screenX; drag.lastY = e.screenY;
+      pendDx += dx; pendDy += dy;
+      stageEl.classList.add('winDrag');
+      e.preventDefault();
+      flushMove();
+    }
+  });
+  const endDrag = e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    stageEl.classList.remove('winDrag');
+    flushMove();
+  };
+  stageEl.addEventListener('pointerup', endDrag);
+  stageEl.addEventListener('pointercancel', endDrag);
+}
 
 // drag & drop
 const stage = $('stage');
@@ -1076,8 +1178,8 @@ document.addEventListener('keydown', e => {
   if (k === ' ' || k === 'k') { e.preventDefault(); togglePlay(); }
   else if (k === 'arrowright') { e.preventDefault(); seekBy(skipSec); }
   else if (k === 'arrowleft') { e.preventDefault(); seekBy(-skipSec); }
-  else if (k === 'arrowup') { e.preventDefault(); setVolume((v.muted ? 0 : v.volume) + 0.1, true); }
-  else if (k === 'arrowdown') { e.preventDefault(); setVolume((v.muted ? 0 : v.volume) - 0.1, true); }
+  else if (k === 'arrowup') { e.preventDefault(); setVolume((v.muted ? 0 : v.volume) + 0.1); }
+  else if (k === 'arrowdown') { e.preventDefault(); setVolume((v.muted ? 0 : v.volume) - 0.1); }
   else if (k === 'f') toggleFs();
   else if (k === 'm') toggleMute();
 }, true);
@@ -1181,7 +1283,13 @@ try {
   es.onmessage = async e => {
     let d = null;
     try { d = JSON.parse(e.data); } catch (err) { return; }
-    if (!d || d.type !== 'play') return;
+    if (!d) return;
+    if (d.type === 'play-pos') {
+      // Clicked in the separate playlist window.
+      if (d.pos >= 0 && d.pos < playlist.length) playAt(d.pos, 0, true);
+      return;
+    }
+    if (d.type !== 'play') return;
     try {
       const items = await (await fetch('playlist.json')).json();
       for (const it of items) {
@@ -1197,6 +1305,91 @@ try {
 setInterval(() => fetch('heartbeat').catch(() => {}), 5000);
 fetch('heartbeat').catch(() => {});
 window.addEventListener('pagehide', () => navigator.sendBeacon('bye'));
+</script>
+</body>
+</html>
+)EPHTML";
+
+// Playlist window page (separate Chrome --app window). The main
+// player page owns the list and publishes it to the local server;
+// this window renders that state, highlights the current item, and
+// asks the main page (via server SSE) to play a clicked position.
+static const char kPlaylistHtml[] = R"EPHTML(<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>재생목록 - EasyPlayer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #0e151e; color: #e6edf3;
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif; }
+  #head { padding: 10px 14px; font-size: 14px; font-weight: 700;
+    color: #5eead4; border-bottom: 1px solid #22303f;
+    display: flex; align-items: center; gap: 8px; }
+  #count { color: #7d93a8; font-size: 12px; font-weight: 400; }
+  #list { overflow-y: auto; height: calc(100% - 43px); }
+  .plItem { padding: 9px 14px; font-size: 14px; cursor: pointer;
+    color: #c9d6e2; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; border-bottom: 1px solid #16222f; }
+  .plItem:hover { background: #16222f; }
+  .plItem.now { background: #12303a; color: #5eead4; }
+  .plItem .m { color: #7d93a8; font-size: 12px; margin-left: 8px; }
+  #empty { padding: 28px 18px; color: #7d93a8; font-size: 14px;
+    text-align: center; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div id="head">재생목록 <span id="count"></span></div>
+<div id="list"></div>
+<script>
+const listEl = document.getElementById('list');
+async function refresh() {
+  try {
+    const d = await (await fetch('playlist-state')).json();
+    const items = d.items || [];
+    document.getElementById('count').textContent =
+      items.length ? items.length + '개' : '';
+    listEl.innerHTML = '';
+    if (!items.length) {
+      const e = document.createElement('div');
+      e.id = 'empty';
+      e.textContent = '재생목록이 비어 있습니다.';
+      listEl.appendChild(e);
+      return;
+    }
+    items.forEach((it, i) => {
+      const div = document.createElement('div');
+      div.className = 'plItem' + (it.now ? ' now' : '');
+      div.textContent = (it.now ? '▶ ' : '') + (i + 1) + '. ' + it.name;
+      div.title = it.name;
+      if (it.mode) {
+        const m = document.createElement('span');
+        m.className = 'm'; m.textContent = it.mode;
+        div.appendChild(m);
+      }
+      div.onclick = () => fetch('playlist-play', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pos: i })
+      }).catch(() => {});
+      listEl.appendChild(div);
+    });
+    const now = listEl.querySelector('.plItem.now');
+    if (now) now.scrollIntoView({ block: 'nearest' });
+  } catch (e) { /* main player gone; keep last list */ }
+}
+refresh();
+try {
+  const es = new EventSource('events');
+  es.onmessage = e => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && (d.type === 'playlist' || d.type === 'play' ||
+                d.type === 'play-pos')) refresh();
+    } catch (err) {}
+  };
+} catch (e) {}
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>

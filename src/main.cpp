@@ -1,4 +1,9 @@
-// EasyPlayer v1.1.8
+// EasyPlayer v1.1.9
+// v1.1.9: no volume OSD, playlist in its own window (state synced
+// through this server), dragging the video moves the Chrome window
+// (page sends deltas, launcher SetWindowPos'es it), same-name
+// sidecar subtitles auto-load when subtitles are on, no ambiguous
+// standalone "기본" audio label. UI in player_html.h.
 // v1.1.8: new app icon (dark rounded square + play triangle +
 // subtitle bars) in exe resources, installer, and page favicon;
 // registered on ai-open.kr/programs.
@@ -625,23 +630,71 @@ static bool LaunchChromeWindow(int playServerIndex = -1) {
     CloseHandle(pi.hProcess);
     return true;
 }
-static BOOL CALLBACK FindPlayerWindowProc(HWND hwnd, LPARAM lp) {
+struct FindWinCtx { const wchar_t* part; const wchar_t* exclude; HWND found; };
+static BOOL CALLBACK FindWindowProc(HWND hwnd, LPARAM lp) {
     if (!IsWindowVisible(hwnd)) return TRUE;
     wchar_t title[512] = {};
     GetWindowTextW(hwnd, title, 512);
-    if (wcsstr(title, L"EasyPlayer") != nullptr) {
-        *(HWND*)lp = hwnd;
+    FindWinCtx* ctx = (FindWinCtx*)lp;
+    if (wcsstr(title, ctx->part) != nullptr &&
+        (!ctx->exclude || wcsstr(title, ctx->exclude) == nullptr)) {
+        ctx->found = hwnd;
         return FALSE;
     }
     return TRUE;
 }
-static void BringPlayerWindowToFront() {
-    HWND hwnd = nullptr;
-    EnumWindows(FindPlayerWindowProc, (LPARAM)&hwnd);
+static HWND FindWindowByTitle(const wchar_t* part, const wchar_t* exclude) {
+    FindWinCtx ctx{part, exclude, nullptr};
+    EnumWindows(FindWindowProc, (LPARAM)&ctx);
+    return ctx.found;
+}
+// The main player window (not the separate playlist window).
+static HWND FindPlayerWindow() {
+    return FindWindowByTitle(L"EasyPlayer", L"재생목록");
+}
+static void BringWindowToFront(HWND hwnd) {
     if (!hwnd) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
+}
+static void BringPlayerWindowToFront() {
+    BringWindowToFront(FindPlayerWindow());
+}
+// Dragging the video moves the window like a title bar. The page
+// sends pointer deltas; only the launcher can move the Chrome
+// --app window (window.moveTo is a no-op there).
+static bool MovePlayerWindow(int dx, int dy) {
+    HWND hwnd = FindPlayerWindow();
+    if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return false;
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    return SetWindowPos(hwnd, nullptr, rc.left + dx, rc.top + dy, 0, 0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+}
+// Playlist lives in its own window: a second Chrome --app window on
+// the same profile/server. Already open -> bring it to front.
+static bool OpenPlaylistWindow() {
+    HWND existing = FindWindowByTitle(L"재생목록", nullptr);
+    if (existing) { BringWindowToFront(existing); return true; }
+    if (g_chromePath.empty()) g_chromePath = FindChrome();
+    if (g_chromePath.empty() || g_port == 0) return false;
+    if (g_profileDir.empty()) g_profileDir = ProfileDir();
+    SeedProfileIfNew(g_profileDir);
+    std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/" +
+                       Utf8ToWide(g_token) + L"/playlist";
+    std::wstring cmd = L"\"" + g_chromePath + L"\" --app=" + url +
+        L" --user-data-dir=\"" + g_profileDir + L"\"" +
+        L" --no-first-run --no-default-browser-check --window-size=380,640";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 // Opens a normal Chrome window with the SAME dedicated profile at the one
 // fixed caption-settings page. URL is hard-coded on purpose.
@@ -773,6 +826,11 @@ static bool SendAll(SOCKET s, const char* data, size_t len) {
 // file to the running instance, which tells the page to play it now).
 static std::mutex g_eventMutex;
 static std::vector<SOCKET> g_eventClients;
+// Playlist state published by the main player page, read by the
+// separate playlist window. The page owns the list (dropped blob
+// items exist only there); the server just relays it.
+static std::mutex g_playlistStateMutex;
+static std::string g_playlistState = "{\"items\":[]}";
 static void BroadcastEvent(const std::string& json) {
     std::string msg = "data: " + json + "\n\n";
     std::lock_guard<std::mutex> lk(g_eventMutex);
@@ -791,6 +849,97 @@ static void SendText(SOCKET s, int code, const char* status,
              code, status, ctype, body.size());
     SendAll(s, hdr, strlen(hdr));
     if (!body.empty()) SendAll(s, body.data(), body.size());
+}
+// ----- same-name external (sidecar) subtitles -----
+// When subtitles are on, a subtitle file next to the video with the
+// same file name (movie.srt next to movie.mp4, or movie.ko.srt)
+// auto-loads and beats any embedded track.
+static std::wstring StemOfW(const std::wstring& name) {
+    size_t p = name.find_last_of(L'.');
+    return (p == std::wstring::npos) ? name : name.substr(0, p);
+}
+static std::wstring DirOfW(const std::wstring& path) {
+    size_t s = path.find_last_of(L"\\/");
+    return (s == std::wstring::npos) ? L"." : path.substr(0, s);
+}
+static bool IsSidecarExt(const std::wstring& e) {
+    return e == L".srt" || e == L".vtt" || e == L".ass" ||
+           e == L".ssa" || e == L".smi";
+}
+// Returns the sidecar subtitle path for a media file, or empty.
+// Exact same stem first (srt > vtt > ass > ssa > smi), then a
+// language-suffixed variant (movie.ko.srt) found by directory scan.
+static std::wstring FindSidecarSubtitle(const std::wstring& mediaPath) {
+    std::wstring dir = DirOfW(mediaPath);
+    std::wstring stem = StemOfW(BaseName(mediaPath));
+    static const wchar_t* exts[] = {L".srt", L".vtt", L".ass", L".ssa", L".smi"};
+    for (auto e : exts) {
+        std::wstring cand = dir + L"\\" + stem + e;
+        if (FileExistsW(cand)) return cand;
+    }
+    std::wstring lowStem = LowerW(stem);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    std::wstring best;
+    int bestRank = 99;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (!IsSidecarExt(ExtOf(name))) continue;
+        std::wstring lowStemOfFile = LowerW(StemOfW(name));
+        if (lowStemOfFile.size() <= lowStem.size() + 1) continue;
+        if (lowStemOfFile.compare(0, lowStem.size(), lowStem) != 0) continue;
+        if (lowStemOfFile[lowStem.size()] != L'.') continue;
+        int rank = 5;
+        for (int i = 0; i < 5; i++)
+            if (ExtOf(name) == exts[i]) rank = i;
+        if (rank < bestRank) { bestRank = rank; best = dir + L"\\" + name; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return best;
+}
+static bool IsValidUtf8(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        int need = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : -1;
+        if (need < 0 || i + need >= s.size()) return false;
+        for (int k = 1; k <= need; k++)
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false;
+        i += need + 1;
+    }
+    return true;
+}
+// Subtitle bytes to UTF-8 text. Korean .srt files are often CP949.
+static std::string DecodeSubtitleBytes(const std::string& bytes) {
+    std::string b = bytes;
+    if (b.size() >= 3 && (unsigned char)b[0] == 0xEF &&
+        (unsigned char)b[1] == 0xBB && (unsigned char)b[2] == 0xBF)
+        b = b.substr(3);
+    if (IsValidUtf8(b)) return b;
+    int n = MultiByteToWideChar(949, 0, b.c_str(), (int)b.size(), nullptr, 0);
+    if (n <= 0) return b;
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(949, 0, b.c_str(), (int)b.size(), &w[0], n);
+    return WideToUtf8(w);
+}
+static std::string SrtToVtt(const std::string& text) {
+    std::string o = "WEBVTT\n\n";
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t eol = text.find('\n', i);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(i, eol - i);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        // 00:00:01,000 --> 00:00:02,000  =>  commas become dots
+        if (line.find("-->") != std::string::npos)
+            for (auto& c : line) if (c == ',') c = '.';
+        o += line + "\n";
+        i = eol + 1;
+    }
+    return o;
 }
 static std::string JsonEscape(const std::string& s) {
     std::string o;
@@ -847,7 +996,16 @@ static std::string ItemJson(size_t idx, MediaItem& it) {
              "\",\"title\":\"" + JsonEscape(a.title) +
              "\",\"text\":" + (a.textSub ? "true" : "false") + "}";
     }
-    o += "]}";
+    o += "]";
+    // Same-name external subtitle next to the video (path-opened
+    // files only; a dropped temp copy has no neighbours).
+    std::wstring sidecar = it.tempFile ? L"" : FindSidecarSubtitle(it.path);
+    if (!sidecar.empty())
+        o += ",\"extSub\":{\"name\":\"" +
+             JsonEscape(WideToUtf8(BaseName(sidecar))) + "\"}";
+    else
+        o += ",\"extSub\":null";
+    o += "}";
     return o;
 }
 static std::string PlaylistJson() {
@@ -1504,6 +1662,75 @@ static bool WriteUploadBody(SOCKET s, size_t idx, const std::wstring& dest,
     return okWrite;
 }
 
+// Convert an external subtitle file's bytes to WebVTT. SRT/VTT are
+// decoded locally (CP949 aware); ASS/SSA/SMI go through ffmpeg.
+static bool SubtitleBytesToVtt(const std::wstring& name,
+                               const std::string& bytes, std::string& out) {
+    std::wstring ext = ExtOf(name);
+    if (ext == L".vtt") { out = DecodeSubtitleBytes(bytes); return true; }
+    if (ext == L".srt") { out = SrtToVtt(DecodeSubtitleBytes(bytes)); return true; }
+    if (g_ffmpegPath.empty()) return false;
+    std::wstring tmp = TempDir() + L"\\subconv_" +
+        std::to_wstring((long long)GetTickCount64()) + ext;
+    {
+        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        WriteFile(h, bytes.data(), (DWORD)bytes.size(), &written, nullptr);
+        CloseHandle(h);
+    }
+    bool utf8 = IsValidUtf8(bytes);
+    bool ok = false;
+    for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+        std::vector<std::wstring> args = {
+            g_ffmpegPath, L"-hide_banner", L"-loglevel", L"error", L"-nostdin"};
+        if (!utf8) { args.push_back(L"-sub_charenc"); args.push_back(L"CP949"); }
+        if (attempt == 1 && ext == L".smi") {
+            args.push_back(L"-f"); args.push_back(L"sami");
+        }
+        args.push_back(L"-i"); args.push_back(tmp);
+        args.push_back(L"-f"); args.push_back(L"webvtt");
+        args.push_back(L"pipe:1");
+        std::string conv;
+        int code = RunCapture(args, conv, 30000);
+        if (code == 0 && conv.find("WEBVTT") != std::string::npos) {
+            out = conv; ok = true;
+        }
+    }
+    DeleteFileW(tmp.c_str());
+    return ok;
+}
+static void ServeExtSubtitle(SOCKET s, size_t idx) {
+    MediaItem it;
+    if (!GetItem(idx, it) || it.tempFile) {
+        SendText(s, 404, "Not Found", "not found", "text/plain"); return;
+    }
+    std::wstring sidecar = FindSidecarSubtitle(it.path);
+    if (sidecar.empty()) {
+        SendText(s, 404, "Not Found", "no sidecar subtitle", "text/plain");
+        return;
+    }
+    HANDLE h = CreateFileW(sidecar.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        SendText(s, 404, "Not Found", "not found", "text/plain"); return;
+    }
+    std::string bytes;
+    char buf[65536]; DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0)
+        bytes.append(buf, got);
+    CloseHandle(h);
+    std::string vtt;
+    if (!SubtitleBytesToVtt(sidecar, bytes, vtt)) {
+        SendText(s, 500, "Internal Server Error", "subtitle convert failed",
+                 "text/plain");
+        return;
+    }
+    SendText(s, 200, "OK", vtt, "text/vtt; charset=utf-8");
+}
+
 // ---------- request routing ----------
 static std::string HeaderValue(const std::string& req, const char* name) {
     std::string low = req;
@@ -1557,7 +1784,9 @@ static void HandleClient(SOCKET s) {
     if (path.find("/upload-data/") == std::string::npos &&
         path.find("/upload?") == std::string::npos) {
         long long cl = atoll(HeaderValue(req, "Content-Length").c_str());
-        while (cl > 0 && cl <= 1048576 &&
+        long long clMax = (path.find("/convert-subtitle") != std::string::npos)
+                              ? 8388608 : 1048576;
+        while (cl > 0 && cl <= clMax &&
                (long long)(req.size() - (headerEnd + 4)) < cl) {
             int n = recv(s, buf, sizeof(buf), 0);
             if (n <= 0) break;
@@ -1716,6 +1945,108 @@ static void HandleClient(SOCKET s) {
             }
         } else {
             SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        }
+    } else if (sub == "/playlist") {
+        char hdr[256];
+        snprintf(hdr, sizeof(hdr),
+                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                 "Content-Length: %zu\r\nCache-Control: no-store\r\n"
+                 "Connection: close\r\n\r\n",
+                 strlen(kPlaylistHtml));
+        SendAll(s, hdr, strlen(hdr));
+        if (!headOnly) SendAll(s, kPlaylistHtml, strlen(kPlaylistHtml));
+    } else if (sub == "/playlist-state") {
+        if (method == "GET") {
+            std::string state;
+            {
+                std::lock_guard<std::mutex> lk(g_playlistStateMutex);
+                state = g_playlistState;
+            }
+            SendText(s, 200, "OK", state, "application/json; charset=utf-8");
+        } else if (method == "POST") {
+            Json root;
+            if (!JsonParser(bodySoFar).Parse(root) || !root.Get("items")) {
+                SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(g_playlistStateMutex);
+                    g_playlistState = bodySoFar;
+                }
+                BroadcastEvent("{\"type\":\"playlist\"}");
+                SendText(s, 200, "OK", "{\"ok\":true}",
+                         "application/json; charset=utf-8");
+            }
+        } else {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        }
+    } else if (sub == "/playlist-play") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            Json root;
+            long long pos = -1;
+            if (JsonParser(bodySoFar).Parse(root)) pos = (long long)root.N("pos", -1);
+            if (pos < 0) {
+                SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            } else {
+                BroadcastEvent("{\"type\":\"play-pos\",\"pos\":" +
+                               std::to_string(pos) + "}");
+                BringPlayerWindowToFront();
+                SendText(s, 200, "OK", "{\"ok\":true}",
+                         "application/json; charset=utf-8");
+            }
+        }
+    } else if (sub == "/open-playlist") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else if (g_selfTest || g_instanceTest) {
+            SendText(s, 200, "OK", "{\"ok\":true,\"selftest\":true}",
+                     "application/json; charset=utf-8");
+        } else if (OpenPlaylistWindow()) {
+            SendText(s, 200, "OK", "{\"ok\":true}",
+                     "application/json; charset=utf-8");
+        } else {
+            SendText(s, 500, "Internal Server Error", "{\"ok\":false}",
+                     "application/json; charset=utf-8");
+        }
+    } else if (sub == "/move-window") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            Json root;
+            long long dx = 0, dy = 0;
+            if (JsonParser(bodySoFar).Parse(root)) {
+                dx = (long long)root.N("dx", 0);
+                dy = (long long)root.N("dy", 0);
+            }
+            dx = std::max<long long>(-2000, std::min<long long>(2000, dx));
+            dy = std::max<long long>(-2000, std::min<long long>(2000, dy));
+            bool moved = MovePlayerWindow((int)dx, (int)dy);
+            SendText(s, 200, "OK",
+                     "{\"ok\":true,\"moved\":" +
+                     std::string(moved ? "true" : "false") +
+                     ",\"dx\":" + std::to_string(dx) +
+                     ",\"dy\":" + std::to_string(dy) + "}",
+                     "application/json; charset=utf-8");
+        }
+    } else if (sub.rfind("/ext-subtitle/", 0) == 0) {
+        size_t idx = (size_t)strtoull(sub.c_str() + 14, nullptr, 10);
+        ServeExtSubtitle(s, idx);
+    } else if (sub == "/convert-subtitle") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            std::wstring name = BaseName(Utf8ToWide(query["name"]));
+            std::string vtt;
+            if (name.empty() || !IsSidecarExt(ExtOf(name)) ||
+                !SubtitleBytesToVtt(name, bodySoFar, vtt)) {
+                SendText(s, 400, "Bad Request", "subtitle convert failed",
+                         "text/plain");
+            } else {
+                SendText(s, 200, "OK", vtt, "text/vtt; charset=utf-8");
+            }
         }
     } else if (sub == "/open-caption-settings") {
         if (method != "POST") {

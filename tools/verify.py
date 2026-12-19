@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.7 selftest verification (no GUI)
+# EasyPlayer v1.1.9 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -34,6 +34,11 @@ subprocess.run([ffmpeg_exe,"-hide_banner","-loglevel","error","-nostdin","-y",
                 "-f","lavfi","-i","sine=frequency=440:duration=8",
                 "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-ac","2",
                 "-shortest","-f","mpegts",kpath], check=True)
+
+# Same-name sidecar subtitle for direct.mp4 (CP949 like real Korean
+# .srt files): must auto-load when subtitles are on (v1.1.9).
+with open(os.path.join(DIR, "direct.srt"), "w", encoding="cp949") as _f:
+    _f.write("1\n00:00:00,500 --> 00:00:04,000\n같은이름 자막 테스트 SidecarHello\n\n")
 
 info = os.path.join(DIR, "info.txt")
 if os.path.exists(info): os.remove(info)
@@ -125,12 +130,12 @@ check("ui subtitle controls only behind CC menu",
       b"ccMenu" in body and b"renderCcMenu" in body and
       b"subSel" not in body and b"subBtn" not in body)
 check("ui subtitle auto-select first text track",
-      b"firstTextSub" in body and
-      "curSub = { type: 'track', stream: first.index }".encode() in body)
+      b"firstTextSub" in body and b"autoSubFor" in body and
+      b"curSub = autoSubFor(it)" in body)
 check("ui subtitles cleared on file switch (no lingering)",
       b"curSub = null;" in body and b"applySubSeq" in body and
       b"clearSubEl();" in body)
-_settings = _page.split('id="settingsMenu"', 1)[1].split('id="playlist"', 1)[0]
+_settings = _page.split('id="settingsMenu"', 1)[1].split('id="bar"', 1)[0]
 check("ui settings window holds true settings only",
       all(x in _settings for x in ("assocChk", "skipSel", "captionBtn",
                                    "settingsOk", "settingsCancel",
@@ -156,7 +161,26 @@ check("ui wheel volume anywhere + persistence",
       b"window.addEventListener('wheel'" in body and
       b"capture: true" in body and b"passive: false" in body and
       b"closest('#settingsDlg')" in body and
-      b"epVolume" in body and b"epSkipSec" in body and b"volHud" in body)
+      b"epVolume" in body and b"epSkipSec" in body)
+# v1.1.9: no volume OSD on the video, playlist in its own window,
+# drag video to move window, same-name sidecar subtitles auto-load,
+# no ambiguous standalone label in the audio box.
+check("ui no volume OSD (slider position only)",
+      b"volHud" not in body and b"showVolHud" not in body and
+      b"volVal" not in body)
+check("ui playlist separate window, no in-player panel",
+      b'id="playlist"' not in body and b"open-playlist" in body and
+      b"playlist-state" in body and b"play-pos" in body)
+check("ui drag video moves window via launcher",
+      b"move-window" in body and b"pointerdown" in body and
+      b"setPointerCapture" in body and b"winDrag" in body)
+check("ui sidecar subtitle auto-load",
+      b"extSub" in body and b"ext-subtitle/" in body and
+      b"autoSubFor" in body and b"bundleSub" in body and
+      b"convert-subtitle" in body)
+check("ui no standalone ambiguous audio label",
+      "'기본'".encode() not in body and
+      "오디오 트랙".encode() in body)
 check("ui main bar compact icon-only buttons",
       _btn_row.count('class="iconBtn') >= 8 and
       'class="ctlLabel"' not in _page and
@@ -195,6 +219,63 @@ for name, mode in EXPECT_MODE.items():
 hevc = by_name["hevc_ac3.mkv"]
 check("hevc audios", len(hevc["audios"]) == 2, hevc["audios"])
 check("hevc subs text", len(hevc["subs"]) == 1 and hevc["subs"][0]["text"], hevc["subs"])
+
+# v1.1.9: sidecar subtitle discovered + served as WebVTT (CP949 srt)
+_direct = by_name["direct.mp4"]
+check("sidecar extSub discovered",
+      (_direct.get("extSub") or {}).get("name") == "direct.srt",
+      _direct.get("extSub"))
+st, _, body = req(f"/ext-subtitle/{_direct['index']}")
+check("sidecar ext-subtitle vtt",
+      st == 200 and b"WEBVTT" in body and b"SidecarHello" in body and
+      "같은이름 자막".encode() in body, body[:120])
+# ASS conversion through the server (dropped bundle .ass/.smi path)
+_ass = ("[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+        "MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,AssHello\n")
+st, _, body = req("/convert-subtitle?name=test.ass", method="POST",
+                  data=_ass.encode("utf-8"))
+check("convert-subtitle ass to vtt",
+      st == 200 and b"WEBVTT" in body and b"AssHello" in body, body[:120])
+# playlist separate window: page, state sync, play request, open
+st, _, body = req("/playlist")
+check("playlist window page",
+      st == 200 and "재생목록".encode() in body and
+      b"playlist-state" in body and b"playlist-play" in body)
+st, _, body = req("/playlist-state", method="POST",
+                  data=json.dumps({"items": [
+                      {"name": "a.mp4", "mode": "직접 재생", "now": True},
+                      {"name": "b.mkv", "mode": "전체 변환", "now": False}]
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"})
+check("playlist-state publish", st == 200, body[:80])
+st, _, body = req("/playlist-state")
+_pstate = json.loads(body)
+check("playlist-state read back",
+      st == 200 and len(_pstate.get("items", [])) == 2 and
+      _pstate["items"][0]["now"] is True, _pstate)
+st, _, body = req("/playlist-play", method="POST", data=b'{"pos":1}',
+                  headers={"Content-Type": "application/json"})
+check("playlist-play request", st == 200 and b'"ok":true' in body, body[:80])
+st, _, body = req("/open-playlist", method="POST", data=b"{}")
+check("open-playlist endpoint (selftest no window)",
+      st == 200 and b'"ok":true' in body, body[:80])
+# drag-to-move: delta accepted/echoed (no window in selftest)
+st, _, body = req("/move-window", method="POST", data=b'{"dx":12,"dy":-7}',
+                  headers={"Content-Type": "application/json"})
+_mv = json.loads(body)
+check("move-window delta endpoint",
+      st == 200 and _mv.get("dx") == 12 and _mv.get("dy") == -7 and
+      "moved" in _mv, _mv)
+st, _, body = req("/move-window")
+check("move-window GET 405", st == 405)
 
 # direct range + security regressions
 st, hdr, body = req("/media/0", headers={"Range": "bytes=100-199"})
