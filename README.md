@@ -31,18 +31,23 @@
 
 - 드래그&드롭 / 파일 열기, 재생목록(여러 파일)
 - 재생/일시정지, 탐색, 배속(0.5~2x), 볼륨, 전체화면, 단축키(스페이스, ←/→ 10초, F, M)
-- 자막 파일(.srt/.vtt) 불러오기
+- 자막 파일(.srt/.vtt) 불러오기, 내장 텍스트 자막 트랙 선택
+- 오디오 트랙 선택
 - 탐색기 "연결 프로그램"에 EasyPlayer 등록(기본 프로그램은 바꾸지 않음)
+- **모든 포맷 재생(v1.1.0)**: 내장 ffmpeg가 크롬이 못 여는 파일을 실시간 변환합니다.
+  AVI/WMV/TS/FLV/HEVC 영상, AC3/DTS 오디오도 재생됩니다.
+  재생 모드(직접/리먹스/오디오 변환/전체 변환)는 파일마다 자동 결정됩니다.
 
 ## 제약
 
-- 크롬이 재생 가능한 코덱만 지원: H.264 MP4/MKV, WebM 등.
-  AC3/DTS 오디오는 소리가 안 나고, AVI/WMV는 재생되지 않습니다.
+- 변환 재생은 CPU/GPU를 사용합니다. 하드웨어 인코더(NVENC/QSV/AMF)가 있으면 우선 사용합니다.
+- 이미지 자막(PGS/VobSub)은 표시할 수 없습니다. 텍스트 자막만 됩니다.
+- ffmpeg 동봉으로 설치 파일이 약 80MB대로 큽니다. (ffmpeg 9.1 essentials, GPLv3, LICENSE-ffmpeg.txt 포함)
 - 번역 자막은 크롬 자막 버블로 표시되며 원문과 동시 표시는 안 됩니다.
 
 ## 빌드
 
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" easyplayer.vcxproj /p:Configuration=Release /p:Platform=x64
-& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.0.0" -MainExe "EasyPlayer.exe"
+& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.0" -MainExe "EasyPlayer.exe"
 ```

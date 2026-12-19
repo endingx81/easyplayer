@@ -1,5 +1,9 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.0: server items carry a playback mode (direct/remux/audioconv/
+// fullconv). Converted items play from /stream/<i>?t=<sec>&a=<audioIdx>
+// (fragmented MP4 from ffmpeg); seeking restarts the stream at that
+// position and the page tracks the offset for the time display.
 static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -24,6 +28,21 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     background: rgba(13,20,28,.92); border: 1px solid #2b3a4a; color: #e6edf3;
     padding: 10px 18px; border-radius: 8px; font-size: 14px; display: none;
     max-width: 90%; text-align: center; z-index: 30; }
+  #loading { position: absolute; inset: 0; display: none; align-items: center;
+    justify-content: center; flex-direction: column; gap: 14px; z-index: 25;
+    background: rgba(0,0,0,.35); color: #c9d6e2; font-size: 15px; pointer-events: none; }
+  #loading.open { display: flex; }
+  .spin { width: 44px; height: 44px; border-radius: 50%;
+    border: 4px solid #22303f; border-top-color: #2dd4bf;
+    animation: sp 0.9s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  #upWrap { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%);
+    width: min(560px, 90%); display: none; z-index: 30;
+    background: rgba(13,20,28,.94); border: 1px solid #2b3a4a;
+    border-radius: 10px; padding: 12px 16px; font-size: 14px; }
+  #upWrap.open { display: block; }
+  #upBarOuter { height: 10px; background: #22303f; border-radius: 5px; margin-top: 8px; }
+  #upBar { height: 100%; width: 0%; background: #2dd4bf; border-radius: 5px; }
   #bar { background: #111820; border-top: 1px solid #22303f; padding: 8px 14px 12px; }
   #seekRow { display: flex; align-items: center; gap: 10px; }
   #seek { flex: 1; accent-color: #2dd4bf; height: 22px; cursor: pointer; }
@@ -35,10 +54,13 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   button.primary { background: #0e7490; border-color: #155e75; }
   button.primary:hover { background: #0891b2; }
   select { background: #1b2836; color: #e6edf3; border: 1px solid #2b3a4a;
-    border-radius: 7px; padding: 7px 6px; font-size: 14px; }
+    border-radius: 7px; padding: 7px 6px; font-size: 14px; max-width: 220px; }
   #vol { width: 90px; accent-color: #2dd4bf; }
   #title { flex: 1; font-size: 14px; color: #c9d6e2; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; min-width: 80px; }
+  #modeBadge { font-size: 12px; color: #5eead4; border: 1px solid #155e75;
+    background: #0c2a33; border-radius: 20px; padding: 3px 10px; white-space: nowrap;
+    display: none; }
   #playlist { display: none; max-height: 180px; overflow-y: auto;
     background: #0e151e; border-top: 1px solid #22303f; }
   #playlist.open { display: block; }
@@ -46,14 +68,15 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .plItem:hover { background: #16222f; }
   .plItem.now { background: #12303a; color: #5eead4; }
+  .plItem .m { color: #7d93a8; font-size: 12px; margin-left: 8px; }
   #guide { position: absolute; inset: 0; background: rgba(4,8,12,.72);
     display: none; align-items: center; justify-content: center; z-index: 40; padding: 20px; }
   #guide.open { display: flex; }
   #guideCard { background: #131d28; border: 1px solid #2b3a4a; border-radius: 14px;
-    max-width: 640px; width: 100%; padding: 26px 30px; line-height: 1.75; font-size: 15px; }
+    max-width: 640px; width: 100%; padding: 26px 30px; line-height: 1.75; font-size: 15px;
+    max-height: 92%; overflow-y: auto; }
   #guideCard h2 { font-size: 20px; margin-bottom: 12px; color: #5eead4; }
   #guideCard ol { margin: 8px 0 8px 22px; }
-  #guideCard .warn { color: #fbbf24; }
   #guideBtns { display: flex; gap: 10px; margin-top: 18px; justify-content: flex-end; }
   label.chk { font-size: 13px; color: #9fb3c8; display: flex; align-items: center; gap: 6px; margin-right: auto; }
 </style>
@@ -65,9 +88,12 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     <div id="dropHint">
       <div class="big">EasyPlayer</div>
       <div class="sub">영상 파일을 여기에 끌어다 놓거나<br>아래 <b>파일 열기</b> 버튼을 누르세요.<br>
-      재생하면 크롬 실시간 자막이 한국어로 자동 번역됩니다.</div>
+      어떤 포맷이든 재생되고, 크롬 실시간 자막이 한국어로 자동 번역됩니다.</div>
     </div>
     <div id="toast"></div>
+    <div id="loading"><div class="spin"></div><div id="loadingText">불러오는 중…</div></div>
+    <div id="upWrap"><div id="upText">파일 전송 중…</div>
+      <div id="upBarOuter"><div id="upBar"></div></div></div>
     <div id="guide">
       <div id="guideCard">
         <h2>자동 번역 자막 처음 설정 (한 번만)</h2>
@@ -84,8 +110,9 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
         </ol>
         <p>설정 후 영상을 재생하면 화면 아래에 한국어 번역 자막이 뜹니다.
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
-        <p class="warn">주의: AC3/DTS 오디오나 AVI 파일은 크롬이 재생하지 못해 소리가 안 나거나 재생이 안 될 수 있습니다.
-        MP4/MKV(H.264+AAC) 파일이 가장 잘 됩니다.</p>
+        <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
+        실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래 선택 상자에서 바꿀 수 있습니다.
+        (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
         <div id="guideBtns">
           <label class="chk"><input type="checkbox" id="guideNever"> 다시 보지 않기</label>
           <button id="guideSettingsBtn" class="primary">자막 설정 열기</button>
@@ -111,6 +138,9 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
       <button id="guideBtn">번역 설정 안내</button>
       <button id="settingsBtn">자막 설정 열기</button>
       <span id="title"></span>
+      <span id="modeBadge"></span>
+      <select id="audioSel" title="오디오 트랙" style="display:none"></select>
+      <select id="subSel" title="내장 자막" style="display:none"></select>
       <select id="rate">
         <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
         <option value="1" selected>1x</option><option value="1.25">1.25x</option>
@@ -122,18 +152,28 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     </div>
   </div>
 </div>
-<input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.srt,.vtt" multiple hidden>
+<input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt" multiple hidden>
 <input type="file" id="subInput" accept=".srt,.vtt" hidden>
 <script>
 const v = document.getElementById('v');
 const $ = id => document.getElementById(id);
-let playlist = [];   // {name, src}
+const MODE_LABEL = { direct: '직접 재생', remux: '리먹스',
+                     audioconv: '오디오 변환', fullconv: '전체 변환', blob: '직접 재생' };
+let playlist = [];   // server item {kind:'server',...} or {kind:'blob',name,src}
 let nowIdx = -1;
+let offset = 0;          // stream start position for converted items
+let curAudio = -1;       // selected audio stream index (server items)
+let curSub = null;       // {type:'track',stream} | {type:'file',name,text}
 let subTrackEl = null;
+let seeking = false;
 
 function toast(msg, ms) {
   const t = $('toast'); t.textContent = msg; t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms || 3500);
+}
+function loading(on, text) {
+  $('loading').classList.toggle('open', !!on);
+  if (text) $('loadingText').textContent = text;
 }
 function fmt(s) {
   if (!isFinite(s) || s < 0) s = 0;
@@ -142,43 +182,179 @@ function fmt(s) {
   const mm = h ? String(m).padStart(2, '0') : String(m);
   return (h ? h + ':' : '') + mm + ':' + String(sec).padStart(2, '0');
 }
+function curItem() { return playlist[nowIdx] || null; }
+function effMode(it) {
+  if (!it) return 'direct';
+  if (it.kind === 'blob') return 'blob';
+  const a = (it.audios || []).find(x => x.index === curAudio);
+  return a ? a.mode : it.mode;
+}
+function isStream() {
+  const m = effMode(curItem());
+  return m !== 'direct' && m !== 'blob';
+}
+function posNow() { return offset + (v.currentTime || 0); }
+function durTotal() {
+  const it = curItem();
+  if (it && it.duration) return it.duration;
+  return isFinite(v.duration) ? v.duration : 0;
+}
 function renderList() {
   const el = $('playlist'); el.innerHTML = '';
   playlist.forEach((it, i) => {
     const d = document.createElement('div');
     d.className = 'plItem' + (i === nowIdx ? ' now' : '');
     d.textContent = (i + 1) + '. ' + it.name;
-    d.onclick = () => playAt(i);
+    const m = document.createElement('span');
+    m.className = 'm';
+)EPHTML"
+R"EPHTML(    m.textContent = MODE_LABEL[it.kind === 'blob' ? 'blob' : it.mode] || '';
+    d.appendChild(m);
+    d.onclick = () => playAt(i, 0, true);
     el.appendChild(d);
   });
 }
-function playAt(i) {
+function trackLabel(t, kind) {
+  let s = kind + ' ' + (t.index);
+  if (t.lang) s += ' · ' + t.lang;
+  if (t.title) s += ' · ' + t.title;
+  s += ' (' + t.codec + (t.channels ? ' ' + t.channels + 'ch' : '') + ')';
+  return s;
+}
+function renderTrackSelectors(it) {
+  const as = $('audioSel'), ss = $('subSel');
+  as.innerHTML = ''; ss.innerHTML = '';
+  if (it && it.kind === 'server' && it.audios && it.audios.length > 1) {
+    for (const a of it.audios) {
+      const o = document.createElement('option');
+      o.value = a.index; o.textContent = trackLabel(a, '오디오');
+      as.appendChild(o);
+    }
+    as.value = curAudio;
+    as.style.display = '';
+  } else as.style.display = 'none';
+  if (it && it.kind === 'server' && it.subs && it.subs.length) {
+    const off = document.createElement('option');
+    off.value = ''; off.textContent = '내장 자막 끄기';
+    ss.appendChild(off);
+    for (const t of it.subs) {
+      const o = document.createElement('option');
+      o.value = t.index;
+      o.textContent = trackLabel(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
+      o.disabled = !t.text;
+      ss.appendChild(o);
+    }
+    ss.value = (curSub && curSub.type === 'track') ? String(curSub.stream) : '';
+    ss.style.display = '';
+  } else ss.style.display = 'none';
+}
+function playAt(i, startAt, autoplay) {
   if (i < 0 || i >= playlist.length) return;
+  const it = playlist[i];
+  const sameItem = (i === nowIdx);
   nowIdx = i;
-  clearSub();
-  v.src = playlist[i].src;
-  $('title').textContent = playlist[i].name;
-  document.title = playlist[i].name + ' - EasyPlayer';
+  if (!sameItem) {
+    curAudio = (it.kind === 'server') ? it.defaultAudio : -1;
+    if (curSub && curSub.type === 'track') curSub = null;
+  }
+  offset = 0;
+  const mode = effMode(it);
+  $('modeBadge').textContent = MODE_LABEL[mode] || mode;
+  $('modeBadge').style.display = '';
+  $('title').textContent = it.name;
+  document.title = it.name + ' - EasyPlayer';
   $('dropHint').style.display = 'none';
+  $('dur').textContent = fmt(it.duration || 0);
   renderList();
-  v.play().catch(() => {});
-}
-function addFiles(files) {
-  const media = [], subs = [];
-  for (const f of files) {
-    if (/\.(srt|vtt)$/i.test(f.name)) subs.push(f); else media.push(f);
+  renderTrackSelectors(it);
+  if (it.kind === 'blob') {
+    if (!sameItem || !v.src) v.src = it.src;
+    if (startAt) v.currentTime = startAt;
+  } else if (mode === 'direct') {
+    if (!sameItem || v.dataset.item != String(it.index)) {
+      v.src = it.src;
+      v.dataset.item = it.index;
+    }
+    if (startAt) {
+      const seekDirect = () => { v.currentTime = startAt; };
+      if (v.readyState >= 1) seekDirect();
+      else v.addEventListener('loadedmetadata', seekDirect, { once: true });
+    }
+  } else {
+    offset = startAt || 0;
+    v.dataset.item = it.index;
+    loading(true, mode === 'fullconv' ? '변환해서 재생 준비 중…' : '재생 준비 중…');
+    v.src = 'stream/' + it.index + '?t=' + offset.toFixed(3) + '&a=' + curAudio;
   }
-  if (media.length) {
-    const start = playlist.length;
-    for (const f of media) playlist.push({ name: f.name, src: URL.createObjectURL(f) });
-    renderList();
-    if (nowIdx < 0) playAt(start);
-    else toast(media.length + '개 파일이 재생목록에 추가됐습니다');
-  }
-  for (const f of subs) loadSubFile(f);
+  v.playbackRate = parseFloat($('rate').value);
+  applySub();
+  if (autoplay) v.play().catch(() => {});
+  else { v.pause(); }
+  updateTimeUi();
 }
-function clearSub() {
+function seekTo(target) {
+  const d = durTotal();
+  target = Math.max(0, d ? Math.min(target, Math.max(0, d - 0.5)) : target);
+  if (isStream()) {
+    playAt(nowIdx, target, !v.paused || v.ended);
+  } else {
+    v.currentTime = target;
+  }
+}
+function updateTimeUi() {
+  const p = posNow(), d = durTotal();
+  $('cur').textContent = fmt(p);
+  $('dur').textContent = fmt(d);
+  if (!seeking && d > 0) $('seek').value = Math.round(p / d * 1000);
+}
+
+// ----- subtitles (external file / embedded text track) -----
+function shiftVtt(text, bySec) {
+  if (!bySec) return text;
+  const toSec = ts => {
+    const m = ts.match(/(?:(\d+):)?(\d+):(\d+)\.(\d+)/);
+    return (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4]) / 1000;
+  };
+  const toTs = s => {
+    s = Math.max(0, s);
+    const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60),
+          sec = Math.floor(s % 60), ms = Math.round((s - Math.floor(s)) * 1000);
+    return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' +
+           String(sec).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
+  };
+  return text.split(/\n\n+/).filter(block => {
+    const m = block.match(/([\d:.]+)\s+-->\s+([\d:.]+)/);
+    return !m || toSec(m[2]) - bySec > 0;
+  }).map(block => block.replace(/([\d:.]+)(\s+-->\s+)([\d:.]+)/,
+    (all, a, arrow, b) => toTs(toSec(a) - bySec) + arrow + toTs(toSec(b) - bySec))
+  ).join('\n\n');
+}
+function clearSubEl() {
   if (subTrackEl) { subTrackEl.remove(); subTrackEl = null; }
+}
+async function applySub() {
+  clearSubEl();
+  if (!curSub) return;
+  const it = curItem();
+  let text = null;
+  if (curSub.type === 'file') text = curSub.text;
+  else if (curSub.type === 'track' && it && it.kind === 'server') {
+    try {
+      const r = await fetch('subtitle/' + it.index + '/' + curSub.stream);
+      if (!r.ok) throw new Error(r.status);
+      text = await r.text();
+    } catch (e) { toast('내장 자막을 불러오지 못했습니다'); return; }
+  }
+  if (text == null) return;
+  const shifted = shiftVtt(text, offset);
+  const url = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+  subTrackEl = document.createElement('track');
+  subTrackEl.kind = 'subtitles'; subTrackEl.label = '자막';
+  subTrackEl.srclang = 'ko'; subTrackEl.src = url; subTrackEl.default = true;
+  v.appendChild(subTrackEl);
+  subTrackEl.addEventListener('load', () => {
+    for (const t of v.textTracks) t.mode = 'showing';
+  });
 }
 async function loadSubFile(f) {
   let text = await f.text();
@@ -186,37 +362,122 @@ async function loadSubFile(f) {
     text = 'WEBVTT\n\n' + text.replace(/\r+/g, '')
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
   }
-  clearSub();
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/vtt' }));
-  subTrackEl = document.createElement('track');
-  subTrackEl.kind = 'subtitles'; subTrackEl.label = f.name;
-  subTrackEl.srclang = 'ko'; subTrackEl.src = url; subTrackEl.default = true;
-  v.appendChild(subTrackEl);
-  subTrackEl.addEventListener('load', () => {
-    if (v.textTracks.length) v.textTracks[0].mode = 'showing';
-  });
+  curSub = { type: 'file', name: f.name, text };
+  applySub();
   toast('자막 불러옴: ' + f.name);
+}
+$('subSel').onchange = e => {
+  const val = e.target.value;
+  curSub = val === '' ? null : { type: 'track', stream: parseInt(val, 10) };
+  applySub();
+};
+$('audioSel').onchange = e => {
+  curAudio = parseInt(e.target.value, 10);
+  const p = posNow();
+  playAt(nowIdx, p, !v.paused);
+};
+
+// ----- opening files -----
+const DIRECT_EXT = /\.(mp4|m4v|webm|mov|mp3|wav|ogg|oga|ogv|flac|m4a|aac|opus)$/i;
+function uploadFile(f) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', 'upload?name=' + encodeURIComponent(f.name));
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        $('upWrap').classList.add('open');
+        $('upText').textContent = f.name + ' 전송 중… ' +
+          Math.round(e.loaded / e.total * 100) + '%';
+        $('upBar').style.width = (e.loaded / e.total * 100) + '%';
+      }
+    };
+    xhr.onload = () => {
+      $('upWrap').classList.remove('open');
+      if (xhr.status === 200) {
+        try { resolve(JSON.parse(xhr.responseText).item); }
+        catch (err) { reject(err); }
+      } else reject(new Error(xhr.status));
+    };
+    xhr.onerror = () => { $('upWrap').classList.remove('open'); reject(new Error('net')); };
+    xhr.send(f);
+  });
+}
+async function addFiles(files) {
+  const media = [], subs = [];
+  for (const f of files) {
+    if (/\.(srt|vtt)$/i.test(f.name)) subs.push(f); else media.push(f);
+  }
+  let firstNew = -1;
+  for (const f of media) {
+    if (DIRECT_EXT.test(f.name)) {
+      if (firstNew < 0) firstNew = playlist.length;
+      playlist.push({ kind: 'blob', name: f.name, src: URL.createObjectURL(f) });
+    } else {
+      // Needs probing/conversion: upload to the local server first.
+      try {
+        toast(f.name + ' 분석 중…');
+        const item = await uploadFile(f);
+        item.kind = 'server';
+        if (firstNew < 0) firstNew = playlist.length;
+        playlist.push(item);
+      } catch (e) {
+        toast(f.name + ' 파일을 열지 못했습니다', 6000);
+      }
+    }
+  }
+  renderList();
+  if (firstNew >= 0 && nowIdx < 0) playAt(firstNew, 0, true);
+  else if (media.length) toast(media.length + '개 파일이 재생목록에 추가됐습니다');
+  for (const f of subs) loadSubFile(f);
+}
+async function openViaDialog() {
+  try {
+    const r = await fetch('open-dialog', { method: 'POST' });
+    if (!r.ok) throw new Error(r.status);
+    const data = await r.json();
+    if (data.cancelled) return;
+    const start = playlist.length;
+    for (const item of data.items) { item.kind = 'server'; playlist.push(item); }
+    renderList();
+    if (data.items.length) playAt(start, 0, true);
+  } catch (e) {
+    $('fileInput').click();  // fallback: browser file picker
+  }
 }
 
 // controls
 $('playBtn').onclick = () => { if (v.src) (v.paused ? v.play() : v.pause()); };
 v.addEventListener('play', () => $('playBtn').textContent = '⏸ 일시정지');
 v.addEventListener('pause', () => $('playBtn').textContent = '▶ 재생');
-v.addEventListener('ended', () => { if (nowIdx + 1 < playlist.length) playAt(nowIdx + 1); });
+v.addEventListener('playing', () => loading(false));
+v.addEventListener('canplay', () => loading(false));
+v.addEventListener('waiting', () => { if (isStream()) loading(true, '버퍼링 중…'); });
+v.addEventListener('ended', () => {
+  loading(false);
+  if (nowIdx + 1 < playlist.length) playAt(nowIdx + 1, 0, true);
+});
 v.addEventListener('error', () => {
-  if (v.src) toast('이 파일은 크롬이 재생하지 못하는 형식/코덱입니다. (AC3/DTS 오디오, AVI 등)', 6000);
+  loading(false);
+  if (v.src && v.error) toast('재생 중 오류가 발생했습니다. 파일이 손상됐거나 지원하지 않는 형식일 수 있습니다.', 6000);
 }, true);
-v.addEventListener('timeupdate', () => {
-  $('cur').textContent = fmt(v.currentTime);
-  if (v.duration) $('seek').value = Math.round(v.currentTime / v.duration * 1000);
+v.addEventListener('timeupdate', updateTimeUi);
+v.addEventListener('loadedmetadata', () => {
+  v.playbackRate = parseFloat($('rate').value);
+  updateTimeUi();
 });
-v.addEventListener('loadedmetadata', () => $('dur').textContent = fmt(v.duration));
 $('seek').addEventListener('input', e => {
-  if (v.duration) v.currentTime = e.target.value / 1000 * v.duration;
+  seeking = true;
+  const d = durTotal();
+  if (d) $('cur').textContent = fmt(e.target.value / 1000 * d);
 });
-$('prevBtn').onclick = () => playAt(nowIdx - 1);
-$('nextBtn').onclick = () => playAt(nowIdx + 1);
-$('openBtn').onclick = () => $('fileInput').click();
+$('seek').addEventListener('change', e => {
+  seeking = false;
+  const d = durTotal();
+  if (d) seekTo(e.target.value / 1000 * d);
+});
+$('prevBtn').onclick = () => playAt(nowIdx - 1, 0, true);
+$('nextBtn').onclick = () => playAt(nowIdx + 1, 0, true);
+$('openBtn').onclick = openViaDialog;
 $('fileInput').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
 $('subBtn').onclick = () => $('subInput').click();
 $('subInput').onchange = e => { if (e.target.files[0]) loadSubFile(e.target.files[0]); e.target.value = ''; };
@@ -237,7 +498,8 @@ const stage = $('stage');
 ['dragenter', 'dragover'].forEach(ev => stage.addEventListener(ev, e => {
   e.preventDefault(); stage.classList.add('dragging');
 }));
-['dragleave', 'drop'].forEach(ev => stage.addEventListener(ev, e => {
+)EPHTML"
+R"EPHTML(['dragleave', 'drop'].forEach(ev => stage.addEventListener(ev, e => {
   e.preventDefault(); stage.classList.remove('dragging');
 }));
 stage.addEventListener('drop', e => addFiles([...e.dataTransfer.files]));
@@ -247,17 +509,15 @@ document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   const k = e.key.toLowerCase();
   if (k === ' ' || k === 'k') { e.preventDefault(); $('playBtn').click(); }
-  else if (k === 'arrowright') v.currentTime = Math.min(v.duration || 0, v.currentTime + 10);
-  else if (k === 'arrowleft') v.currentTime = Math.max(0, v.currentTime - 10);
+  else if (k === 'arrowright') seekTo(posNow() + 10);
+  else if (k === 'arrowleft') seekTo(posNow() - 10);
   else if (k === 'arrowup') { v.volume = Math.min(1, v.volume + 0.1); $('vol').value = v.volume * 100; }
   else if (k === 'arrowdown') { v.volume = Math.max(0, v.volume - 0.1); $('vol').value = v.volume * 100; }
   else if (k === 'f') toggleFs();
   else if (k === 'm') $('muteBtn').click();
 });
 
-// caption settings: the launcher opens a normal Chrome window with the
-// same dedicated profile at chrome://settings/accessibility.
-// (This --app window has no address bar, so there is no other way in.)
+// caption settings (dedicated profile; this --app window has no address bar)
 function openCaptionSettings() {
   fetch('open-caption-settings', { method: 'POST' })
     .then(r => {
@@ -281,9 +541,10 @@ if (!localStorage.getItem('epGuideSeen')) showGuide();
 // server playlist (files passed on command line) + heartbeat
 fetch('playlist.json').then(r => r.json()).then(items => {
   if (items && items.length) {
+    for (const it of items) it.kind = 'server';
     playlist = items.concat(playlist);
     renderList();
-    playAt(0);
+    playAt(0, 0, true);
   }
 }).catch(() => {});
 setInterval(() => fetch('heartbeat').catch(() => {}), 5000);
