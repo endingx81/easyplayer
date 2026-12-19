@@ -49,5 +49,5 @@
 
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" easyplayer.vcxproj /p:Configuration=Release /p:Platform=x64
-& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.3" -MainExe "EasyPlayer.exe"
+& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.4" -MainExe "EasyPlayer.exe"
 ```

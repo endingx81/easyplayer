@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.3 selftest verification (no GUI)
+# EasyPlayer v1.1.4 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -85,6 +85,40 @@ check("page temp copy deletion explained",
 bin_files = os.listdir(r"D:\coding\visualstudio\easyplayer\bin\Release")
 check("no python in shipped bin folder",
       not any(f.lower().endswith((".py", ".pyc")) for f in bin_files), bin_files)
+# v1.1.4 UI: main bar = open file + skip back/forward + settings only.
+# No prev/next file buttons, no play button (spacebar toggles), file
+# open stays on the main bar (not in the settings menu).
+import re as _re
+_page = body.decode("utf-8", "replace")
+_btn_row = _page.split('id="btnRow"', 1)[1].split("</div>", 1)[0]
+check("ui main bar minimal (open/skip/settings)",
+      all(x in _btn_row for x in ("openBtn", "skipBackBtn", "skipFwdBtn",
+                                  "settingsMenuBtn")) and
+      not any(x in _btn_row for x in ("prevBtn", "nextBtn", "playBtn",
+                                      "assocBtn", "captionBtn", "rate",
+                                      "vol", "fsBtn", "subBtn")), len(_btn_row))
+check("ui no prev/next/play buttons anywhere",
+      b"prevBtn" not in body and b"nextBtn" not in body and b"playBtn" not in body)
+_settings = _page.split('id="settingsMenu"', 1)[1].split('id="bar"', 1)[0]
+check("ui settings menu holds settings-like items only",
+      all(x in _settings for x in ("subBtn", "captionBtn", "guideBtn",
+                                   "assocBtn", "rate", "skipSel", "vol",
+                                   "muteBtn", "audioSel", "subSel", "fsBtn",
+                                   "playlist", "settingsClose")) and
+      "openBtn" not in _settings)
+check("ui keyboard arrows/space handler",
+      b"arrowright" in body and b"arrowleft" in body and
+      b"seekBy(skipSec)" in body and b"seekBy(-skipSec)" in body and
+      b"togglePlay()" in body and b"escape" in body)
+check("ui keyboard not trapped by sliders",
+      b"tagName === 'INPUT' || e.target.tagName === 'SELECT') return" not in body and
+      b"b.blur()" in body)
+check("ui video click never pauses",
+      b"v.addEventListener('click'" not in body)
+check("ui wheel volume + persistence",
+      b"onWheelVolume" in body and b"addEventListener('wheel'" in body and
+      b"passive: false" in body and b"epVolume" in body and
+      b"epSkipSec" in body and b"volHud" in body)
 check("page matroska codec scan for copy-free drop playback",
       b"V_MPEG4/ISO/AVC" in body and b"A_DTS" in body)
 exe_bytes = open(EXE,"rb").read()
