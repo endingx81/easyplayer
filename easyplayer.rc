@@ -1,0 +1,37 @@
+#include <windows.h>
+
+IDI_ICON1 ICON "easyplayer.ico"
+
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS 0x1L
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041204b0"
+        BEGIN
+            VALUE "CompanyName", "ai-open.kr"
+            VALUE "FileDescription", "EasyPlayer - 자동 번역 자막 미디어 플레이어"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "EasyPlayer"
+            VALUE "LegalCopyright", "ai-open.kr"
+            VALUE "OriginalFilename", "EasyPlayer.exe"
+            VALUE "ProductName", "EasyPlayer"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x412, 1200
+    END
+END
