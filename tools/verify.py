@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.4 selftest verification (no GUI)
+# EasyPlayer v1.1.5 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -71,7 +71,7 @@ def probe(path):
 st, _, body = req("/")
 check("page 200", st == 200 and b"modeBadge" in body and b"open-dialog" in body)
 check("page assoc toggle + events + sniff",
-      b"assocBtn" in body and b"EventSource" in body and b"sniffDirect" in body)
+      b"assocChk" in body and b"EventSource" in body and b"sniffDirect" in body)
 check("page drop plays immediately (no queue-only path)",
       b"started = true" in body and b"nowIdx < 0" not in body)
 check("page drop plays immediately, copy in background",
@@ -85,27 +85,36 @@ check("page temp copy deletion explained",
 bin_files = os.listdir(r"D:\coding\visualstudio\easyplayer\bin\Release")
 check("no python in shipped bin folder",
       not any(f.lower().endswith((".py", ".pyc")) for f in bin_files), bin_files)
-# v1.1.4 UI: main bar = open file + skip back/forward + settings only.
-# No prev/next file buttons, no play button (spacebar toggles), file
-# open stays on the main bar (not in the settings menu).
+# v1.1.5 UI: frequent playback controls on the main bar; the
+# settings window holds true settings only (file association, skip
+# interval, Chrome caption settings, shortcut help) and looks like
+# a Windows program dialog. No prev/next file buttons. File open
+# stays on the main bar.
 import re as _re
 _page = body.decode("utf-8", "replace")
-_btn_row = _page.split('id="btnRow"', 1)[1].split("</div>", 1)[0]
-check("ui main bar minimal (open/skip/settings)",
+_btn_row = _page.split('id="btnRow"', 1)[1].split('id="settingsMenuBtn"', 1)[0]
+check("ui main bar has frequent playback controls",
       all(x in _btn_row for x in ("openBtn", "skipBackBtn", "skipFwdBtn",
-                                  "settingsMenuBtn")) and
+                                  "muteBtn", "vol", "rate", "audioSel",
+                                  "subSel", "subBtn", "playlistBtn",
+                                  "fsBtn")) and
       not any(x in _btn_row for x in ("prevBtn", "nextBtn", "playBtn",
-                                      "assocBtn", "captionBtn", "rate",
-                                      "vol", "fsBtn", "subBtn")), len(_btn_row))
+                                      "assocChk", "captionBtn", "skipSel")),
+      len(_btn_row))
 check("ui no prev/next/play buttons anywhere",
       b"prevBtn" not in body and b"nextBtn" not in body and b"playBtn" not in body)
-_settings = _page.split('id="settingsMenu"', 1)[1].split('id="bar"', 1)[0]
-check("ui settings menu holds settings-like items only",
-      all(x in _settings for x in ("subBtn", "captionBtn", "guideBtn",
-                                   "assocBtn", "rate", "skipSel", "vol",
-                                   "muteBtn", "audioSel", "subSel", "fsBtn",
-                                   "playlist", "settingsClose")) and
-      "openBtn" not in _settings)
+_settings = _page.split('id="settingsMenu"', 1)[1].split('id="playlist"', 1)[0]
+check("ui settings window holds true settings only",
+      all(x in _settings for x in ("assocChk", "skipSel", "captionBtn",
+                                   "settingsOk", "settingsCancel",
+                                   "settingsClose", "fieldset")) and
+      not any(('id="%s"' % x) in _settings for x in
+              ("openBtn", "rate", "vol", "muteBtn", "audioSel", "subSel",
+               "subBtn", "fsBtn", "playlistBtn")))
+check("ui settings window windows-dialog look",
+      b"settingsDlg" in body and b"dlgTitle" in body and
+      b"#f0f0f0" in body and "확인".encode() in body and
+      "취소".encode() in body)
 check("ui keyboard arrows/space handler",
       b"arrowright" in body and b"arrowleft" in body and
       b"seekBy(skipSec)" in body and b"seekBy(-skipSec)" in body and
@@ -115,10 +124,12 @@ check("ui keyboard not trapped by sliders",
       b"b.blur()" in body)
 check("ui video click never pauses",
       b"v.addEventListener('click'" not in body)
-check("ui wheel volume + persistence",
-      b"onWheelVolume" in body and b"addEventListener('wheel'" in body and
-      b"passive: false" in body and b"epVolume" in body and
-      b"epSkipSec" in body and b"volHud" in body)
+check("ui wheel volume anywhere + persistence",
+      b"onWheelVolume" in body and
+      b"window.addEventListener('wheel'" in body and
+      b"capture: true" in body and b"passive: false" in body and
+      b"closest('#settingsDlg')" in body and
+      b"epVolume" in body and b"epSkipSec" in body and b"volHud" in body)
 check("page matroska codec scan for copy-free drop playback",
       b"V_MPEG4/ISO/AVC" in body and b"A_DTS" in body)
 exe_bytes = open(EXE,"rb").read()

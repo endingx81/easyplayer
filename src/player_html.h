@@ -1,11 +1,13 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
-// v1.1.4: minimal main controls (open file, skip back/forward,
-// settings button, seek bar). Everything settings-like lives in the
-// settings menu; file open stays on the main bar. Space is the only
+// v1.1.5: frequent playback controls live on the main bar (open
+// file, skip, volume, rate, audio/subtitle tracks, playlist,
+// fullscreen); only true settings (file association, skip interval,
+// Chrome caption settings, shortcut help) live in the settings
+// window, styled like a Windows program dialog. Space is the only
 // play/pause toggle (clicking the video never pauses), arrow keys
 // skip even when a slider/button has focus, and the mouse wheel
-// over the player adjusts volume (persisted).
+// anywhere in the player window adjusts volume (persisted).
 // v1.1.3: dropped files play immediately, exactly like files opened
 // via the dialog or Explorer (opening method must not change
 // behavior). A dropped conversion-needed file is copied to the local
@@ -84,6 +86,10 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     display: none; }
   #playlist { display: none; max-height: 180px; overflow-y: auto;
     background: #0e151e; border-top: 1px solid #22303f; }
+  .ctlLabel { font-size: 13px; color: #9fb3c8; white-space: nowrap; }
+  .volGroup { display: flex; align-items: center; gap: 6px; }
+  #volVal { font-size: 13px; color: #9fb3c8; min-width: 38px; }
+  #titleRow { display: flex; align-items: center; gap: 10px; margin-bottom: 2px; }
   #playlist.open { display: block; }
   .plItem { padding: 9px 16px; font-size: 14px; cursor: pointer; color: #c9d6e2;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -105,21 +111,36 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     padding: 10px 18px; font-size: 15px; display: none; z-index: 30; text-align: center; }
   #volHudBarOuter { width: 180px; height: 6px; background: #22303f; border-radius: 3px; margin-top: 7px; }
   #volHudBar { height: 100%; background: #2dd4bf; border-radius: 3px; }
-  #settingsMenu { position: fixed; inset: 0; background: rgba(4,8,12,.6);
+  /* Settings window: Windows program dialog look (light gray,
+     title bar, group boxes, standard controls), not a web panel. */
+  #settingsMenu { position: fixed; inset: 0; background: rgba(4,8,12,.55);
     display: none; align-items: center; justify-content: center; z-index: 45; padding: 18px; }
   #settingsMenu.open { display: flex; }
-  #settingsCard { background: #131d28; border: 1px solid #2b3a4a; border-radius: 14px;
-    width: min(430px, 94vw); max-height: 94%; overflow-y: auto; padding: 20px 22px; }
-  #settingsCard h2 { font-size: 18px; color: #5eead4; }
-  .setHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
-  .setRow { display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 9px 0; border-top: 1px solid #22303f; font-size: 14.5px; }
-  .setRow .lab { color: #c9d6e2; }
-  .setRow .ctl { display: flex; align-items: center; gap: 8px; }
-  .setNote { font-size: 12.5px; color: #9fb3c8; line-height: 1.7; padding-top: 10px;
-    border-top: 1px solid #22303f; }
-  #settingsCard #playlist { max-height: 150px; border: 1px solid #22303f;
-    border-radius: 8px; margin: 4px 0 8px; }
+  #settingsDlg { background: #f0f0f0; color: #000; width: min(460px, 96vw);
+    max-height: 96%; overflow-y: auto; border: 1px solid #6d6d6d;
+    box-shadow: 0 8px 32px rgba(0,0,0,.55);
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif; font-size: 13px; }
+  .dlgTitle { display: flex; align-items: center; gap: 8px; background: #f0f0f0;
+    padding: 8px 8px 8px 12px; font-size: 13px; color: #000; user-select: none; }
+  .dlgTitle .dlgName { flex: 1; }
+  .dlgX { background: transparent; border: none; color: #000; width: 42px; height: 28px;
+    font-size: 14px; border-radius: 0; padding: 0; cursor: pointer; }
+  .dlgX:hover { background: #e81123; color: #fff; }
+  .dlgBody { padding: 4px 14px 6px; }
+  #settingsDlg fieldset { border: 1px solid #d0d0d0; margin: 10px 0; padding: 10px 12px 12px; }
+  #settingsDlg legend { padding: 0 4px; font-size: 13px; color: #000; }
+  #settingsDlg label.chkWin { display: flex; align-items: flex-start; gap: 7px;
+    font-size: 13px; color: #000; cursor: pointer; line-height: 1.5; }
+  #settingsDlg .dlgNote { color: #555; font-size: 12px; line-height: 1.6; margin-top: 6px; }
+  #settingsDlg select { background: #fff; color: #000; border: 1px solid #7a7a7a;
+    border-radius: 0; padding: 3px 4px; font-size: 13px; font-family: inherit; }
+  #settingsDlg .winBtn { background: #e1e1e1; color: #000; border: 1px solid #adadad;
+    border-radius: 0; padding: 4px 14px; font-size: 13px; font-family: inherit;
+    min-width: 84px; cursor: pointer; }
+  #settingsDlg .winBtn:hover { background: #e5f1fb; border-color: #0078d7; }
+  #settingsDlg .winBtn.default { border-color: #0078d7; box-shadow: inset 0 0 0 1px #0078d7; }
+  .dlgRow { display: flex; align-items: center; gap: 10px; }
+  .dlgFoot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px 14px; }
 </style>
 </head>
 <body>
@@ -158,13 +179,13 @@ R"EPHTML(    <div id="guide">
         <p>설정 후 영상을 재생하면 화면 아래에 한국어 번역 자막이 뜹니다.
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
         <p>파일 연결(탐색기에서 EasyPlayer로 열기)은 기본으로 꺼져 있습니다.
-        원하면 설정 메뉴의 <b>파일 연결</b> 항목으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
+        원하면 설정 창의 <b>파일 연결</b> 항목으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
         <p>파일은 어떤 방식으로 열든(끌어다 놓기, 파일 열기 버튼, 탐색기) 바로 재생됩니다.
         끌어다 놓은 파일 중 변환이 필요한 파일은 재생하면서 백그라운드로 플레이어에
         복사해 오는데(인터넷 다운로드가 아닙니다), 그 임시 복사본은 파일을 교체하거나
         프로그램을 종료하면 삭제됩니다. 변환된 영상은 파일로 저장되지 않습니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
-        실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 설정 메뉴에서 바꿀 수 있습니다.
+        실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래쪽 바에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
         <div id="guideBtns">
           <label class="chk"><input type="checkbox" id="guideNever"> 다시 보지 않기</label>
@@ -175,44 +196,46 @@ R"EPHTML(    <div id="guide">
     </div>
   </div>
   <div id="settingsMenu">
-    <div id="settingsCard">
-      <div class="setHead"><h2>설정</h2><button id="settingsClose">닫기</button></div>
-      <div class="setRow"><span class="lab">자막 파일 불러오기</span>
-        <span class="ctl"><button id="subBtn">자막 파일</button></span></div>
-      <div class="setRow"><span class="lab">번역 자막 (크롬 실시간 번역)</span>
-        <span class="ctl"><button id="guideBtn">안내</button>
-        <button id="captionBtn">자막 설정 열기</button></span></div>
-      <div class="setRow"><span class="lab">파일 연결 (탐색기에서 열기)</span>
-        <span class="ctl"><button id="assocBtn" title="탐색기에서 영상 파일을 EasyPlayer로 열 수 있게 등록합니다. 기본 프로그램은 바뀌지 않습니다.">파일 연결: 확인 중</button></span></div>
-      <div class="setRow"><span class="lab">재생 속도</span>
-        <span class="ctl"><select id="rate">
-          <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
-          <option value="1" selected>1x</option><option value="1.25">1.25x</option>
-          <option value="1.5">1.5x</option><option value="2">2x</option>
-        </select></span></div>
-      <div class="setRow"><span class="lab">스킵 간격</span>
-        <span class="ctl"><select id="skipSel">
-          <option value="5">5초</option><option value="10" selected>10초</option>
-          <option value="30">30초</option>
-        </select></span></div>
-      <div class="setRow"><span class="lab">볼륨</span>
-        <span class="ctl"><button id="muteBtn">🔊</button>
-        <input type="range" id="vol" min="0" max="100" value="100">
-        <span id="volVal">100%</span></span></div>
-      <div class="setRow" id="audioRow" style="display:none"><span class="lab">오디오 트랙</span>
-        <span class="ctl"><select id="audioSel" title="오디오 트랙"></select></span></div>
-      <div class="setRow" id="subRow" style="display:none"><span class="lab">자막 트랙</span>
-        <span class="ctl"><select id="subSel" title="내장 자막"></select></span></div>
-      <div class="setRow"><span class="lab">전체화면</span>
-        <span class="ctl"><button id="fsBtn">⛶ 전체화면</button></span></div>
-      <div class="setRow"><span class="lab">재생목록</span></div>
-      <div id="playlist" class="open"></div>
-      <div class="setNote">단축키: 스페이스 재생/일시정지 · ←/→ 스킵 ·
-        마우스 휠/↑/↓ 볼륨 · M 음소거 · F 전체화면 · Esc 설정 닫기<br>
-        화면을 눌러도 멈추지 않습니다. 멈추는 건 스페이스바뿐입니다.</div>
+    <div id="settingsDlg" role="dialog" aria-label="설정">
+      <div class="dlgTitle"><span>⚙</span><span class="dlgName">설정</span>
+        <button id="settingsClose" class="dlgX" title="닫기">✕</button></div>
+      <div class="dlgBody">
+        <fieldset><legend>파일 연결</legend>
+          <label class="chkWin"><input type="checkbox" id="assocChk">
+            <span>탐색기에서 영상 파일을 EasyPlayer로 열 수 있게 등록</span></label>
+          <div class="dlgNote">기본 꺼짐입니다. 여기서 직접 켤 때만 등록되며,
+            기본 프로그램은 바뀌지 않습니다.</div>
+        </fieldset>
+        <fieldset><legend>재생</legend>
+          <div class="dlgRow"><span>스킵 간격</span>
+            <select id="skipSel">
+              <option value="5">5초</option><option value="10" selected>10초</option>
+              <option value="30">30초</option>
+            </select></div>
+        </fieldset>
+        <fieldset><legend>번역 자막 (크롬 실시간 번역)</legend>
+          <button id="captionBtn" class="winBtn">크롬 자막(번역) 설정 열기</button>
+          <div class="dlgNote">EasyPlayer 전용 크롬 프로필의 접근성 설정 창이 따로 열립니다.
+            실시간 자막/실시간 번역 토글과 언어 팩은 거기서 확인하세요.</div>
+        </fieldset>
+        <fieldset><legend>단축키</legend>
+          <div class="dlgNote" style="margin-top:0;color:#000">스페이스 재생/일시정지 · ←/→ 스킵 ·
+            마우스 휠/↑/↓ 볼륨 · M 음소거 · F 전체화면 · Esc 설정 닫기<br>
+            화면을 눌러도 멈추지 않습니다. 멈추는 건 스페이스바뿐입니다.</div>
+        </fieldset>
+      </div>
+      <div class="dlgFoot">
+        <button id="settingsOk" class="winBtn default">확인</button>
+        <button id="settingsCancel" class="winBtn">취소</button>
+      </div>
     </div>
   </div>
+  <div id="playlist"></div>
   <div id="bar">
+    <div id="titleRow">
+      <span id="title"></span>
+      <span id="modeBadge"></span>
+    </div>
     <div id="seekRow">
       <span class="time" id="cur">0:00</span>
       <input type="range" id="seek" min="0" max="1000" value="0">
@@ -222,11 +245,24 @@ R"EPHTML(    <div id="guide">
       <button id="openBtn">📂 파일 열기</button>
       <button id="skipBackBtn" class="primary">⏪ 10초</button>
       <button id="skipFwdBtn" class="primary">10초 ⏩</button>
-      <span id="title"></span>
-      <span id="modeBadge"></span>
+      <span class="volGroup"><button id="muteBtn" title="음소거 (M)">🔊</button>
+        <input type="range" id="vol" min="0" max="100" value="100" title="볼륨">
+        <span id="volVal">100%</span></span>
+      <span class="ctlLabel">속도</span>
+      <select id="rate" title="재생 속도">
+        <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
+        <option value="1" selected>1x</option><option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option><option value="2">2x</option>
+      </select>
+      <span class="ctlLabel">오디오</span>
+      <select id="audioSel" title="오디오 트랙"></select>
+      <span class="ctlLabel">자막</span>
+      <select id="subSel" title="내장 자막"></select>
+      <button id="subBtn">자막 파일</button>
+      <button id="playlistBtn">재생목록</button>
+      <button id="fsBtn" title="전체화면 (F)">⛶ 전체화면</button>
       <button id="settingsMenuBtn">⚙ 설정</button>
     </div>
-  </div>
 </div>
 <input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt" multiple hidden>
 <input type="file" id="subInput" accept=".srt,.vtt" hidden>
@@ -311,12 +347,22 @@ function renderTrackSelectors(it) {
       as.appendChild(o);
     }
     as.value = curAudio;
-    $('audioRow').style.display = '';
-  } else $('audioRow').style.display = 'none';
-  if (it && it.kind === 'server' && it.subs && it.subs.length) {
-    const off = document.createElement('option');
-    off.value = ''; off.textContent = '내장 자막 끄기';
-    ss.appendChild(off);
+    as.disabled = false;
+  } else {
+    const o = document.createElement('option');
+    o.value = ''; o.textContent = '기본 오디오';
+    as.appendChild(o);
+    as.disabled = true;
+  }
+  const off = document.createElement('option');
+  off.value = ''; off.textContent = '자막 끄기';
+  ss.appendChild(off);
+  if (curSub && curSub.type === 'file') {
+    const fo = document.createElement('option');
+    fo.value = 'file'; fo.textContent = '자막 파일: ' + curSub.name;
+    ss.appendChild(fo);
+  }
+  if (it && it.kind === 'server' && it.subs) {
     for (const t of it.subs) {
       const o = document.createElement('option');
       o.value = t.index;
@@ -324,9 +370,9 @@ function renderTrackSelectors(it) {
       o.disabled = !t.text;
       ss.appendChild(o);
     }
-    ss.value = (curSub && curSub.type === 'track') ? String(curSub.stream) : '';
-    $('subRow').style.display = '';
-  } else $('subRow').style.display = 'none';
+  }
+  ss.value = !curSub ? '' :
+    (curSub.type === 'file' ? 'file' : String(curSub.stream));
 }
 function playAt(i, startAt, autoplay) {
   if (i < 0 || i >= playlist.length) return;
@@ -463,11 +509,13 @@ async function loadSubFile(f) {
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
   }
   curSub = { type: 'file', name: f.name, text };
+  renderTrackSelectors(curItem());
   applySub();
   toast('자막 불러옴: ' + f.name);
 }
 $('subSel').onchange = e => {
   const val = e.target.value;
+  if (val === 'file') return;  // external subtitle file already active
   curSub = val === '' ? null : { type: 'track', stream: parseInt(val, 10) };
   applySub();
 };
@@ -678,17 +726,37 @@ function renderSkip() {
 function seekBy(delta) { if (v.src) seekTo(posNow() + delta); }
 $('skipBackBtn').onclick = () => seekBy(-skipSec);
 $('skipFwdBtn').onclick = () => seekBy(skipSec);
-$('skipSel').onchange = e => {
-  skipSec = parseInt(e.target.value, 10);
-  localStorage.setItem('epSkipSec', String(skipSec));
-  renderSkip();
-};
 renderSkip();
-// settings menu open/close (Esc and backdrop click close it)
-function openSettings() { $('settingsMenu').classList.add('open'); }
+renderTrackSelectors(null);
+// settings window open/close (Esc and backdrop click close it)
+function openSettings() {
+  $('assocChk').checked = assocOn;
+  $('skipSel').value = String(skipSec);
+  $('settingsMenu').classList.add('open');
+}
 function closeSettings() { $('settingsMenu').classList.remove('open'); }
 $('settingsMenuBtn').onclick = openSettings;
 $('settingsClose').onclick = closeSettings;
+$('settingsCancel').onclick = closeSettings;
+$('settingsOk').onclick = async () => {
+  skipSec = parseInt($('skipSel').value, 10);
+  localStorage.setItem('epSkipSec', String(skipSec));
+  renderSkip();
+  const wantAssoc = $('assocChk').checked;
+  closeSettings();
+  if (wantAssoc !== assocOn) {
+    try {
+      const r = await fetch('file-assoc', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: wantAssoc })
+      });
+      const d = await r.json();
+      assocOn = !!d.consented && !!d.registered;
+      toast(wantAssoc ? '파일 연결을 켰습니다. 탐색기에서 영상 파일을 우클릭해 EasyPlayer로 열 수 있습니다.'
+                      : '파일 연결을 껐습니다.', 5000);
+    } catch (e) { toast('파일 연결 설정을 바꾸지 못했습니다', 6000); }
+  }
+};
 $('settingsMenu').addEventListener('click', e => {
   if (e.target === $('settingsMenu')) closeSettings();
 });
@@ -765,6 +833,11 @@ $('seek').addEventListener('change', e => {
   if (d) seekTo(e.target.value / 1000 * d);
 });
 $('openBtn').onclick = openViaDialog;
+$('playlistBtn').onclick = () => {
+  const el = $('playlist');
+  if (!playlist.length) { toast('재생목록이 비어 있습니다'); return; }
+  el.classList.toggle('open');
+};
 $('fileInput').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
 $('subBtn').onclick = () => $('subInput').click();
 $('subInput').onchange = e => { if (e.target.files[0]) loadSubFile(e.target.files[0]); e.target.value = ''; };
@@ -806,15 +879,29 @@ $('muteBtn').onclick = toggleMute;
   v.muted = localStorage.getItem('epMuted') === '1';
   renderVolume();
 }
-// Mouse wheel over the player adjusts volume (never scrolls the page).
+// Mouse wheel anywhere in the player window adjusts volume (never
+// scrolls the page). v1.1.4 listened only on #stage/#bar and bailed
+// out while the guide/settings overlay was open, so with the
+// first-run guide covering the stage the wheel silently did
+// nothing. Now a window capture listener handles every target
+// except the settings dialog's own controls and the guide card
+// (which scrolls), and never disturbs a seek-bar drag.
 function onWheelVolume(e) {
-  if ($('settingsMenu').classList.contains('open') ||
-      $('guide').classList.contains('open')) return;
+  if (!e.deltaY || seeking) return;
+  const t = e.target;
+  if (t && t.closest && (t.closest('#settingsDlg') || t.closest('#guideCard')))
+    return;
   e.preventDefault();
-  const step = (e.deltaMode === 1 ? Math.abs(e.deltaY) : Math.abs(e.deltaY) / 100);
-  const delta = (e.deltaY < 0 ? 1 : -1) * 0.05 * Math.max(1, Math.min(4, step));
+  e.stopPropagation();
+  const notches = e.deltaMode === 1 ? Math.abs(e.deltaY)
+                : e.deltaMode === 2 ? Math.abs(e.deltaY) * 10
+                : Math.abs(e.deltaY) / 100;
+  const delta = (e.deltaY < 0 ? 1 : -1) * 0.1 *
+                Math.max(1, Math.min(4, notches));
   setVolume((v.muted ? 0 : v.volume) + delta, true);
 }
+window.addEventListener('wheel', onWheelVolume,
+                        { passive: false, capture: true });
 $('fsBtn').onclick = toggleFs;
 function toggleFs() {
   if (document.fullscreenElement) document.exitFullscreen();
@@ -822,11 +909,6 @@ function toggleFs() {
 }
 // Clicking the video never pauses. Spacebar is the only toggle.
 v.addEventListener('dblclick', toggleFs);
-stageWheelInit();
-function stageWheelInit() {
-  $('stage').addEventListener('wheel', onWheelVolume, { passive: false });
-  $('bar').addEventListener('wheel', onWheelVolume, { passive: false });
-}
 
 // drag & drop
 const stage = $('stage');
@@ -879,44 +961,23 @@ $('guideSettingsBtn').onclick = openCaptionSettings;
 
 // guide overlay
 function showGuide() { $('guide').classList.add('open'); }
-$('guideBtn').onclick = showGuide;
 $('guideClose').onclick = () => {
   $('guide').classList.remove('open');
   if ($('guideNever').checked) localStorage.setItem('epGuideSeen', '1');
 };
 if (!localStorage.getItem('epGuideSeen')) showGuide();
 
-// file association setting (explicit user opt-in, default off)
+// file association setting (explicit user opt-in, default off).
+// The settings dialog checkbox + OK button is the consent; nothing
+// registers at install or first run.
 let assocOn = false;
-function renderAssocBtn() {
-  $('assocBtn').textContent = '파일 연결: ' + (assocOn ? '켜짐' : '꺼짐');
-}
 async function refreshAssoc() {
   try {
     const r = await fetch('file-assoc');
     const d = await r.json();
     assocOn = !!d.consented && !!d.registered;
   } catch (e) { assocOn = false; }
-  renderAssocBtn();
 }
-$('assocBtn').onclick = async () => {
-  const next = !assocOn;
-  const msg = next
-    ? '탐색기에서 영상 파일을 EasyPlayer로 열 수 있게 파일 연결을 등록할까요?\n기본 프로그램은 바뀌지 않습니다.'
-    : '파일 연결 등록을 해제할까요?';
-  if (!confirm(msg)) return;
-  try {
-    const r = await fetch('file-assoc', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: next })
-    });
-    const d = await r.json();
-    assocOn = !!d.consented && !!d.registered;
-    renderAssocBtn();
-    toast(next ? '파일 연결을 켰습니다. 탐색기에서 영상 파일을 우클릭해 EasyPlayer로 열 수 있습니다.'
-               : '파일 연결을 껐습니다.', 5000);
-  } catch (e) { toast('파일 연결 설정을 바꾸지 못했습니다', 6000); }
-};
 refreshAssoc();
 
 // server playlist (files passed on command line) + heartbeat
