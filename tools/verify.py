@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.5 selftest verification (no GUI)
+# EasyPlayer v1.1.6 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -74,18 +74,22 @@ check("page assoc toggle + events + sniff",
       b"assocChk" in body and b"EventSource" in body and b"sniffDirect" in body)
 check("page drop plays immediately (no queue-only path)",
       b"started = true" in body and b"nowIdx < 0" not in body)
-check("page drop plays immediately, copy in background",
-      b"upload-begin" in body and b"startUpload" in body and
-      "백그라운드로 가져오는 중".encode() in body and
-      "인터넷 다운로드가 아닙니다".encode() in body and
-      "전송 중".encode() not in body and
-      "복사 없이 바로 재생".encode() not in body)
-check("page temp copy deletion explained",
-      "임시 복사본은 파일을 교체하거나 프로그램을 종료하면 삭제".encode() in body)
+check("page drop plays immediately, copy silent in background",
+      b"upload-begin" in body and b"startUpload" in body)
+# v1.1.6: the background copy is never shown. No indicator element,
+# no copy wording anywhere in the page; only real buffering shows.
+check("ui no copy indicator or copy wording",
+      b"upWrap" not in body and b"updateUploadIndicator" not in body and
+      "가져오는 중".encode() not in body and
+      "백그라운드".encode() not in body and
+      "복사".encode() not in body and
+      "전송 중".encode() not in body)
 bin_files = os.listdir(r"D:\coding\visualstudio\easyplayer\bin\Release")
 check("no python in shipped bin folder",
       not any(f.lower().endswith((".py", ".pyc")) for f in bin_files), bin_files)
-# v1.1.5 UI: frequent playback controls on the main bar; the
+# v1.1.6 UI: compact icon-only main bar, CC subtitle toggle,
+# right-click program menu. v1.1.5: frequent playback controls on
+# the main bar; the
 # settings window holds true settings only (file association, skip
 # interval, Chrome caption settings, shortcut help) and looks like
 # a Windows program dialog. No prev/next file buttons. File open
@@ -96,8 +100,8 @@ _btn_row = _page.split('id="btnRow"', 1)[1].split('id="settingsMenuBtn"', 1)[0]
 check("ui main bar has frequent playback controls",
       all(x in _btn_row for x in ("openBtn", "skipBackBtn", "skipFwdBtn",
                                   "muteBtn", "vol", "rate", "audioSel",
-                                  "subSel", "subBtn", "playlistBtn",
-                                  "fsBtn")) and
+                                  "subToggleBtn", "subSel", "subBtn",
+                                  "playlistBtn", "fsBtn")) and
       not any(x in _btn_row for x in ("prevBtn", "nextBtn", "playBtn",
                                       "assocChk", "captionBtn", "skipSel")),
       len(_btn_row))
@@ -130,6 +134,25 @@ check("ui wheel volume anywhere + persistence",
       b"capture: true" in body and b"passive: false" in body and
       b"closest('#settingsDlg')" in body and
       b"epVolume" in body and b"epSkipSec" in body and b"volHud" in body)
+check("ui main bar compact icon-only buttons",
+      _btn_row.count('class="iconBtn') >= 8 and
+      'class="ctlLabel"' not in _page and
+      "파일 열기</button>" not in _btn_row and
+      "전체화면</button>" not in _btn_row and
+      "재생목록</button>" not in _btn_row and
+      "설정</button>" not in _btn_row and
+      'title="파일 열기"' in _btn_row and
+      'title="설정"' in _page)
+check("ui subtitle CC toggle, no off item in select",
+      b"subToggleBtn" in body and b"toggleSubtitles" in body and
+      b"epSubOn" in body and b"aria-pressed" in body and
+      "자막 끄기';".encode() not in body and
+      "off.textContent = '자막 끄기'".encode() not in body)
+check("ui right-click program menu replaces browser menu",
+      b"ctxMenu" in body and b"contextmenu" in body and
+      b"openCtxMenu" in body and b"ctxSubCheck" in body and
+      all(('data-act="%s"' % a) in _page for a in
+          ("open", "play", "skipBack", "skipFwd", "sub", "fs", "settings")))
 check("page matroska codec scan for copy-free drop playback",
       b"V_MPEG4/ISO/AVC" in body and b"A_DTS" in body)
 exe_bytes = open(EXE,"rb").read()

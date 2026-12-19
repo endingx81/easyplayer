@@ -1,5 +1,10 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.6: subtitle on/off is a CC toggle button (not a select-list
+// item), right-click opens the program menu instead of the browser
+// menu, the main bar is compact icon-only buttons with tooltips,
+// and the background copy of a dropped file is never shown in the
+// UI (it just happens silently; only real buffering shows).
 // v1.1.5: frequent playback controls live on the main bar (open
 // file, skip, volume, rate, audio/subtitle tracks, playlist,
 // fullscreen); only true settings (file association, skip interval,
@@ -58,38 +63,38 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     border: 4px solid #22303f; border-top-color: #2dd4bf;
     animation: sp 0.9s linear infinite; }
   @keyframes sp { to { transform: rotate(360deg); } }
-  #upWrap { position: absolute; left: 14px; bottom: 14px;
-    width: min(360px, 80%); display: none; z-index: 30;
-    background: rgba(13,20,28,.88); border: 1px solid #2b3a4a;
-    border-radius: 9px; padding: 8px 12px; font-size: 12.5px; color: #c9d6e2; }
-  #upWrap.open { display: block; }
-  #upBarOuter { height: 5px; background: #22303f; border-radius: 3px; margin-top: 6px; }
-  #upBar { height: 100%; width: 0%; background: #2dd4bf; border-radius: 3px; }
-  #upNote { margin-top: 6px; font-size: 11.5px; color: #9fb3c8; line-height: 1.5; }
-  #bar { background: #111820; border-top: 1px solid #22303f; padding: 8px 14px 12px; }
-  #seekRow { display: flex; align-items: center; gap: 10px; }
-  #seek { flex: 1; accent-color: #2dd4bf; height: 22px; cursor: pointer; }
-  .time { font-size: 13px; color: #9fb3c8; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  #btnRow { display: flex; align-items: center; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
+  #bar { background: #111820; border-top: 1px solid #22303f; padding: 3px 8px 5px; }
+  #seekRow { display: flex; align-items: center; gap: 8px; }
+  #seek { flex: 1; accent-color: #2dd4bf; height: 16px; cursor: pointer; min-width: 60px; }
+  .time { font-size: 12px; color: #9fb3c8; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #btnRow { display: flex; align-items: center; gap: 4px; margin-top: 2px; flex-wrap: wrap; }
   button { background: #1b2836; color: #e6edf3; border: 1px solid #2b3a4a;
-    border-radius: 7px; padding: 7px 13px; font-size: 14px; cursor: pointer; }
+    border-radius: 6px; padding: 5px 10px; font-size: 13px; cursor: pointer; }
   button:hover { background: #24364a; }
   button.primary { background: #0e7490; border-color: #155e75; }
   button.primary:hover { background: #0891b2; }
+  /* Main bar controls are compact icon-only buttons; the tooltip
+     carries the label so the bar stays one slim row. */
+  button.iconBtn { width: 32px; height: 28px; padding: 0; font-size: 15px;
+    display: inline-flex; align-items: center; justify-content: center; flex: none; }
+  button.iconBtn.ccBtn { font-size: 12px; font-weight: 700; letter-spacing: .5px; }
+  button.toggleBtn { opacity: .45; }
+  button.toggleBtn.on { opacity: 1; background: #0e7490; border-color: #2dd4bf; color: #fff; }
   select { background: #1b2836; color: #e6edf3; border: 1px solid #2b3a4a;
-    border-radius: 7px; padding: 7px 6px; font-size: 14px; max-width: 220px; }
-  #vol { width: 90px; accent-color: #2dd4bf; }
-  #title { flex: 1; font-size: 14px; color: #c9d6e2; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; min-width: 80px; }
-  #modeBadge { font-size: 12px; color: #5eead4; border: 1px solid #155e75;
-    background: #0c2a33; border-radius: 20px; padding: 3px 10px; white-space: nowrap;
+    border-radius: 6px; padding: 2px 2px; font-size: 12.5px; height: 28px; }
+  #rate { width: 56px; }
+  #audioSel { width: 92px; }
+  #subSel { width: 92px; }
+  #vol { width: 56px; accent-color: #2dd4bf; }
+  #title { flex: 1; font-size: 12.5px; color: #c9d6e2; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; min-width: 40px; }
+  #modeBadge { font-size: 11px; color: #5eead4; border: 1px solid #155e75;
+    background: #0c2a33; border-radius: 20px; padding: 1px 7px; white-space: nowrap;
     display: none; }
   #playlist { display: none; max-height: 180px; overflow-y: auto;
     background: #0e151e; border-top: 1px solid #22303f; }
-  .ctlLabel { font-size: 13px; color: #9fb3c8; white-space: nowrap; }
-  .volGroup { display: flex; align-items: center; gap: 6px; }
-  #volVal { font-size: 13px; color: #9fb3c8; min-width: 38px; }
-  #titleRow { display: flex; align-items: center; gap: 10px; margin-bottom: 2px; }
+  .volGroup { display: flex; align-items: center; gap: 3px; }
+  #volVal { font-size: 12px; color: #9fb3c8; min-width: 34px; }
   #playlist.open { display: block; }
   .plItem { padding: 9px 16px; font-size: 14px; cursor: pointer; color: #c9d6e2;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -141,6 +146,20 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   #settingsDlg .winBtn.default { border-color: #0078d7; box-shadow: inset 0 0 0 1px #0078d7; }
   .dlgRow { display: flex; align-items: center; gap: 10px; }
   .dlgFoot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px 14px; }
+  /* Right-click program menu, Windows menu look (never the browser's). */
+  #ctxMenu { position: fixed; z-index: 60; display: none; min-width: 220px;
+    background: #f9f9f9; color: #000; border: 1px solid #999;
+    box-shadow: 2px 2px 8px rgba(0,0,0,.45); padding: 2px;
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif; font-size: 13px;
+    user-select: none; }
+  #ctxMenu.open { display: block; }
+  .ctxItem { position: relative; display: flex; align-items: center;
+    padding: 5px 10px 5px 30px; cursor: default; white-space: nowrap; }
+  .ctxItem:hover { background: #e5f1fb; outline: 1px solid #cce8ff; }
+  .ctxCheck { position: absolute; left: 9px; width: 14px; text-align: center; }
+  .ctxLabel { flex: 1; }
+  .ctxKey { color: #666; margin-left: 28px; font-size: 12px; }
+  .ctxSep { height: 1px; background: #d6d6d6; margin: 3px 2px 3px 28px; }
 </style>
 </head>
 <body>
@@ -157,10 +176,6 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     <div id="volHud"><span id="volHudText">볼륨 100%</span>
       <div id="volHudBarOuter"><div id="volHudBar"></div></div></div>
     <div id="loading"><div class="spin"></div><div id="loadingText">불러오는 중…</div></div>
-    <div id="upWrap"><div id="upText">재생 중 · 파일을 백그라운드로 가져오는 중…</div>
-      <div id="upBarOuter"><div id="upBar"></div></div>
-      <div id="upNote">인터넷 다운로드가 아닙니다. 재생하면서 내 PC 안에서 복사하는 중이며,
-      임시 복사본은 파일을 교체하거나 프로그램을 종료하면 삭제됩니다.</div></div>
 )EPHTML"
 R"EPHTML(    <div id="guide">
       <div id="guideCard">
@@ -180,10 +195,7 @@ R"EPHTML(    <div id="guide">
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
         <p>파일 연결(탐색기에서 EasyPlayer로 열기)은 기본으로 꺼져 있습니다.
         원하면 설정 창의 <b>파일 연결</b> 항목으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
-        <p>파일은 어떤 방식으로 열든(끌어다 놓기, 파일 열기 버튼, 탐색기) 바로 재생됩니다.
-        끌어다 놓은 파일 중 변환이 필요한 파일은 재생하면서 백그라운드로 플레이어에
-        복사해 오는데(인터넷 다운로드가 아닙니다), 그 임시 복사본은 파일을 교체하거나
-        프로그램을 종료하면 삭제됩니다. 변환된 영상은 파일로 저장되지 않습니다.</p>
+        <p>파일은 어떤 방식으로 열든(끌어다 놓기, 파일 열기 버튼, 탐색기) 바로 재생됩니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
         실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래쪽 바에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
@@ -232,37 +244,44 @@ R"EPHTML(    <div id="guide">
   </div>
   <div id="playlist"></div>
   <div id="bar">
-    <div id="titleRow">
-      <span id="title"></span>
-      <span id="modeBadge"></span>
-    </div>
     <div id="seekRow">
       <span class="time" id="cur">0:00</span>
       <input type="range" id="seek" min="0" max="1000" value="0">
       <span class="time" id="dur">0:00</span>
     </div>
     <div id="btnRow">
-      <button id="openBtn">📂 파일 열기</button>
-      <button id="skipBackBtn" class="primary">⏪ 10초</button>
-      <button id="skipFwdBtn" class="primary">10초 ⏩</button>
-      <span class="volGroup"><button id="muteBtn" title="음소거 (M)">🔊</button>
+      <button id="openBtn" class="iconBtn" title="파일 열기">📂</button>
+      <button id="skipBackBtn" class="iconBtn primary" title="뒤로 스킵 (←)">⏪</button>
+      <button id="skipFwdBtn" class="iconBtn primary" title="앞으로 스킵 (→)">⏩</button>
+      <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
         <input type="range" id="vol" min="0" max="100" value="100" title="볼륨">
         <span id="volVal">100%</span></span>
-      <span class="ctlLabel">속도</span>
       <select id="rate" title="재생 속도">
         <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
         <option value="1" selected>1x</option><option value="1.25">1.25x</option>
         <option value="1.5">1.5x</option><option value="2">2x</option>
       </select>
-      <span class="ctlLabel">오디오</span>
       <select id="audioSel" title="오디오 트랙"></select>
-      <span class="ctlLabel">자막</span>
-      <select id="subSel" title="내장 자막"></select>
-      <button id="subBtn">자막 파일</button>
-      <button id="playlistBtn">재생목록</button>
-      <button id="fsBtn" title="전체화면 (F)">⛶ 전체화면</button>
-      <button id="settingsMenuBtn">⚙ 설정</button>
+      <button id="subToggleBtn" class="iconBtn ccBtn toggleBtn on" title="자막 켜기/끄기" aria-pressed="true">CC</button>
+      <select id="subSel" title="자막 트랙"></select>
+      <button id="subBtn" class="iconBtn" title="자막 파일 불러오기">📄</button>
+      <button id="playlistBtn" class="iconBtn" title="재생목록">☰</button>
+      <button id="fsBtn" class="iconBtn" title="전체화면 (F)">⛶</button>
+      <span id="title"></span>
+      <span id="modeBadge"></span>
+      <button id="settingsMenuBtn" class="iconBtn" title="설정">⚙</button>
     </div>
+  </div>
+</div>
+<div id="ctxMenu" role="menu">
+  <div class="ctxItem" data-act="open"><span class="ctxCheck"></span><span class="ctxLabel">파일 열기</span></div>
+  <div class="ctxItem" data-act="play"><span class="ctxCheck"></span><span class="ctxLabel" id="ctxPlayLabel">재생/일시정지</span><span class="ctxKey">Space</span></div>
+  <div class="ctxItem" data-act="skipBack"><span class="ctxCheck"></span><span class="ctxLabel" id="ctxSkipBackLabel">뒤로 스킵</span><span class="ctxKey">←</span></div>
+  <div class="ctxItem" data-act="skipFwd"><span class="ctxCheck"></span><span class="ctxLabel" id="ctxSkipFwdLabel">앞으로 스킵</span><span class="ctxKey">→</span></div>
+  <div class="ctxItem" data-act="sub"><span class="ctxCheck" id="ctxSubCheck">✓</span><span class="ctxLabel">자막</span></div>
+  <div class="ctxItem" data-act="fs"><span class="ctxCheck"></span><span class="ctxLabel">전체화면</span><span class="ctxKey">F</span></div>
+  <div class="ctxSep"></div>
+  <div class="ctxItem" data-act="settings"><span class="ctxCheck"></span><span class="ctxLabel">설정</span></div>
 </div>
 <input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt" multiple hidden>
 <input type="file" id="subInput" accept=".srt,.vtt" hidden>
@@ -276,6 +295,7 @@ let nowIdx = -1;
 let offset = 0;          // stream start position for converted items
 let curAudio = -1;       // selected audio stream index (server items)
 let curSub = null;       // {type:'track',stream} | {type:'file',name,text}
+let subOn = localStorage.getItem('epSubOn') !== '0';  // CC toggle, persisted
 let subTrackEl = null;
 let seeking = false;
 
@@ -331,7 +351,14 @@ R"EPHTML(    m.textContent = MODE_LABEL[it.kind === 'blob' ? 'blob' : it.mode] |
   });
 }
 function trackLabel(t, kind) {
-  let s = kind + ' ' + (t.index);
+  // Compact select: short text in the box, full label in the tooltip.
+  let s = '#' + t.index;
+  if (t.lang) s += ' ' + t.lang;
+  s += ' ' + t.codec;
+  return s;
+}
+function trackTitle(t, kind) {
+  let s = kind + ' ' + t.index;
   if (t.lang) s += ' · ' + t.lang;
   if (t.title) s += ' · ' + t.title;
   s += ' (' + t.codec + (t.channels ? ' ' + t.channels + 'ch' : '') + ')';
@@ -344,29 +371,35 @@ function renderTrackSelectors(it) {
     for (const a of it.audios) {
       const o = document.createElement('option');
       o.value = a.index; o.textContent = trackLabel(a, '오디오');
+      o.title = trackTitle(a, '오디오');
       as.appendChild(o);
     }
     as.value = curAudio;
     as.disabled = false;
   } else {
     const o = document.createElement('option');
-    o.value = ''; o.textContent = '기본 오디오';
+    o.value = ''; o.textContent = '기본'; o.title = '기본 오디오';
     as.appendChild(o);
     as.disabled = true;
   }
-  const off = document.createElement('option');
-  off.value = ''; off.textContent = '자막 끄기';
-  ss.appendChild(off);
+  // On/off is the CC toggle button, never an item in this list.
+  if (!curSub) {
+    const none = document.createElement('option');
+    none.value = ''; none.textContent = '자막 없음';
+    ss.appendChild(none);
+  }
   if (curSub && curSub.type === 'file') {
     const fo = document.createElement('option');
-    fo.value = 'file'; fo.textContent = '자막 파일: ' + curSub.name;
+    fo.value = 'file'; fo.textContent = '파일 자막';
+    fo.title = '자막 파일: ' + curSub.name;
     ss.appendChild(fo);
   }
   if (it && it.kind === 'server' && it.subs) {
     for (const t of it.subs) {
       const o = document.createElement('option');
       o.value = t.index;
-      o.textContent = trackLabel(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
+      o.textContent = trackLabel(t, '자막') + (t.text ? '' : ' (이미지)');
+      o.title = trackTitle(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
       o.disabled = !t.text;
       ss.appendChild(o);
     }
@@ -429,7 +462,6 @@ function releaseTempItem(it) {
   it.released = true;
   if (it._xhr) { try { it._xhr.abort(); } catch (e) {} }
   activeUploads.delete(it);
-  updateUploadIndicator();
   fetch('release/' + it.index, { method: 'POST' }).catch(() => {});
   const i = playlist.indexOf(it);
   if (i >= 0) {
@@ -480,7 +512,8 @@ function clearSubEl() {
 }
 async function applySub() {
   clearSubEl();
-  if (!curSub) return;
+  for (const t of v.textTracks) t.mode = 'disabled';
+  if (!subOn || !curSub) return;
   const it = curItem();
   let text = null;
   if (curSub.type === 'file') text = curSub.text;
@@ -509,6 +542,9 @@ async function loadSubFile(f) {
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
   }
   curSub = { type: 'file', name: f.name, text };
+  subOn = true;
+  localStorage.setItem('epSubOn', '1');
+  renderSubToggle();
   renderTrackSelectors(curItem());
   applySub();
   toast('자막 불러옴: ' + f.name);
@@ -517,8 +553,39 @@ $('subSel').onchange = e => {
   const val = e.target.value;
   if (val === 'file') return;  // external subtitle file already active
   curSub = val === '' ? null : { type: 'track', stream: parseInt(val, 10) };
+  if (curSub && !subOn) {  // picking a track means showing it
+    subOn = true;
+    localStorage.setItem('epSubOn', '1');
+    renderSubToggle();
+  }
   applySub();
 };
+// Subtitle on/off is a toggle button with a visible state, persisted.
+function renderSubToggle() {
+  const b = $('subToggleBtn');
+  b.classList.toggle('on', subOn);
+  b.setAttribute('aria-pressed', subOn ? 'true' : 'false');
+  b.title = subOn ? '자막 끄기' : '자막 켜기';
+  $('ctxSubCheck').textContent = subOn ? '✓' : '';
+}
+function toggleSubtitles() {
+  subOn = !subOn;
+  localStorage.setItem('epSubOn', subOn ? '1' : '0');
+  if (subOn && !curSub) {
+    const it = curItem();
+    const first = it && it.kind === 'server' && it.subs &&
+                  it.subs.find(t => t.text);
+    if (first) {
+      curSub = { type: 'track', stream: first.index };
+      renderTrackSelectors(it);
+    }
+  }
+  renderSubToggle();
+  applySub();
+  toast(subOn ? '자막 켬' : '자막 끔', 1500);
+}
+$('subToggleBtn').onclick = toggleSubtitles;
+renderSubToggle();
 $('audioSel').onchange = e => {
   curAudio = parseInt(e.target.value, 10);
   const p = posNow();
@@ -530,19 +597,11 @@ R"EPHTML(// ----- opening files -----
 const DIRECT_EXT = /\.(mp4|m4v|webm|mov|mkv|mka|mp3|wav|ogg|oga|ogv|flac|m4a|aac|opus)$/i;
 // Dropped conversion-needed file: create the server item first and
 // start playback immediately, exactly like a dialog/Explorer open.
-// The bytes copy over in the background (the browser never reveals a
-// dropped file's path, so the local server needs its own copy to
-// convert from); the small corner indicator is the only sign of it.
+// The bytes copy over silently in the background (the browser never
+// reveals a dropped file's path, so the local server needs its own
+// copy to convert from and to seek). Nothing about the copy is ever
+// shown in the UI; only real buffering shows a loading indicator.
 const activeUploads = new Set();
-function updateUploadIndicator() {
-  const wrap = $('upWrap');
-  if (!activeUploads.size) { wrap.classList.remove('open'); return; }
-  const it = [...activeUploads].pop();
-  const pct = it.total ? Math.min(100, Math.round((it.received || 0) / it.total * 100)) : 0;
-  $('upText').textContent = '재생 중 · ' + it.name + ' 백그라운드로 가져오는 중 ' + pct + '%';
-  $('upBar').style.width = pct + '%';
-  wrap.classList.add('open');
-}
 function mergeServerItem(item, data) {
   const keep = { kind: item.kind, temp: item.temp, _xhr: item._xhr,
                  file: item.file, released: item.released };
@@ -566,7 +625,6 @@ async function pollUpload(item) {
       if (!r.ok) break;
       mergeServerItem(item, (await r.json()).item);
       refreshCurrentItem(item);
-      updateUploadIndicator();
     } catch (e) { break; }
   }
 }
@@ -574,13 +632,6 @@ function sendUploadData(f, item) {
   const xhr = new XMLHttpRequest();
   item._xhr = xhr;
   xhr.open('POST', 'upload-data/' + item.index);
-  xhr.upload.onprogress = e => {
-    if (e.lengthComputable) {
-      item.received = e.loaded;
-      item.total = e.total;
-      updateUploadIndicator();
-    }
-  };
   xhr.onload = () => {
     activeUploads.delete(item);
     item.uploading = false;
@@ -592,13 +643,11 @@ function sendUploadData(f, item) {
     } else if (!item.released) {
       toast(item.name + ' 파일을 가져오지 못했습니다', 6000);
     }
-    updateUploadIndicator();
   };
   xhr.onerror = () => {
     activeUploads.delete(item);
     item.uploading = false;
     if (!item.released) toast(item.name + ' 파일을 가져오지 못했습니다', 6000);
-    updateUploadIndicator();
   };
   xhr.send(f);
 }
@@ -616,7 +665,6 @@ async function startUpload(f) {
   item.received = 0;
   item.total = f.size;
   activeUploads.add(item);
-  updateUploadIndicator();
   sendUploadData(f, item);   // background copy, not awaited
   pollUpload(item);          // duration/tracks/mode as they firm up
   return item;
@@ -719,8 +767,8 @@ function togglePlay() { if (v.src) (v.paused ? v.play() : v.pause()); }
 let skipSec = parseInt(localStorage.getItem('epSkipSec') || '10', 10);
 if (![5, 10, 30].includes(skipSec)) skipSec = 10;
 function renderSkip() {
-  $('skipBackBtn').textContent = '⏪ ' + skipSec + '초';
-  $('skipFwdBtn').textContent = skipSec + '초 ⏩';
+  $('skipBackBtn').title = skipSec + '초 뒤로 (←)';
+  $('skipFwdBtn').title = skipSec + '초 앞으로 (→)';
   $('skipSel').value = String(skipSec);
 }
 function seekBy(delta) { if (v.src) seekTo(posNow() + delta); }
@@ -933,7 +981,7 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   const menuOpen = $('settingsMenu').classList.contains('open') ||
                    $('guide').classList.contains('open');
-  if (k === 'escape') { closeSettings(); $('guide').classList.remove('open'); return; }
+  if (k === 'escape') { closeCtxMenu(); closeSettings(); $('guide').classList.remove('open'); return; }
   // Inside the settings menu, let focused controls behave natively
   // (arrows change the select/slider, space presses the button).
   if (menuOpen && t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' ||
@@ -946,6 +994,47 @@ document.addEventListener('keydown', e => {
   else if (k === 'f') toggleFs();
   else if (k === 'm') toggleMute();
 }, true);
+
+// Right-click opens the program menu, never the browser menu,
+// anywhere in the player window.
+function closeCtxMenu() { $('ctxMenu').classList.remove('open'); }
+function openCtxMenu(x, y) {
+  $('ctxPlayLabel').textContent = v.paused ? '재생' : '일시정지';
+  $('ctxSkipBackLabel').textContent = skipSec + '초 뒤로';
+  $('ctxSkipFwdLabel').textContent = skipSec + '초 앞으로';
+  $('ctxSubCheck').textContent = subOn ? '✓' : '';
+  const m = $('ctxMenu');
+  m.classList.add('open');
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = Math.max(0, Math.min(x, innerWidth - w - 2)) + 'px';
+  m.style.top = Math.max(0, Math.min(y, innerHeight - h - 2)) + 'px';
+}
+window.addEventListener('contextmenu', e => {
+  const t = e.target;
+  if (t && (t.tagName === 'TEXTAREA' || t.isContentEditable ||
+      (t.tagName === 'INPUT' && /^(text|search|password|email|url|tel|number)$/.test(t.type))))
+    return;  // real typing targets keep their native menu
+  e.preventDefault();
+  openCtxMenu(e.clientX, e.clientY);
+}, true);
+document.addEventListener('pointerdown', e => {
+  if (!e.target.closest || !e.target.closest('#ctxMenu')) closeCtxMenu();
+}, true);
+window.addEventListener('resize', closeCtxMenu);
+window.addEventListener('blur', closeCtxMenu);
+$('ctxMenu').addEventListener('click', e => {
+  const item = e.target.closest ? e.target.closest('.ctxItem') : null;
+  if (!item) return;
+  closeCtxMenu();
+  const act = item.dataset.act;
+  if (act === 'open') openViaDialog();
+  else if (act === 'play') togglePlay();
+  else if (act === 'skipBack') seekBy(-skipSec);
+  else if (act === 'skipFwd') seekBy(skipSec);
+  else if (act === 'sub') toggleSubtitles();
+  else if (act === 'fs') toggleFs();
+  else if (act === 'settings') openSettings();
+});
 
 // caption settings (dedicated profile; this --app window has no address bar)
 function openCaptionSettings() {

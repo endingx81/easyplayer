@@ -1,4 +1,4 @@
-// EasyPlayer v1.1.5
+// EasyPlayer v1.1.6
 // Native launcher: local HTTP server + real Google Chrome in --app mode
 // with a dedicated profile, so Chrome Live Caption + Live Translate
 // shows auto-translated captions inside the player window.
@@ -9,6 +9,9 @@
 // Runtime conversion is this C++ launcher spawning the bundled native
 // ffmpeg.exe/ffprobe.exe. Python is never used at runtime; it exists
 // only in tools/verify.py (development test script, not shipped).
+// v1.1.6: CC subtitle toggle, right-click program menu, compact
+// icon-only main bar, silent background copy (no copy UI). UI in
+// player_html.h.
 // v1.1.5: frequent playback controls back on the main bar, settings
 // window holds true settings only (Windows dialog look), wheel
 // volume works anywhere in the window. UI in player_html.h.
