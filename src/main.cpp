@@ -1,4 +1,4 @@
-// EasyPlayer v1.1.0
+// EasyPlayer v1.1.1
 // Native launcher: local HTTP server + real Google Chrome in --app mode
 // with a dedicated profile, so Chrome Live Caption + Live Translate
 // shows auto-translated captions inside the player window.
@@ -66,6 +66,8 @@ static std::string g_token;
 static std::atomic<long long> g_lastBeat{0};
 static std::atomic<long long> g_byeAt{0};
 static bool g_selfTest = false;
+static bool g_instanceTest = false;  // single-instance test: server only, no Chrome
+static int g_port = 0;
 static std::wstring g_selfTestInfoPath;
 static std::wstring g_chromePath;
 static std::wstring g_profileDir;
@@ -493,10 +495,13 @@ static std::wstring FindChrome() {
     for (auto& c : cand) if (FileExistsW(c)) return c;
     return L"";
 }
-static std::wstring ProfileDir() {
+static std::wstring AppDataDir() {
     wchar_t local[MAX_PATH] = {};
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    return std::wstring(local) + L"\\EasyPlayer\\ChromeProfile";
+    return std::wstring(local) + L"\\EasyPlayer";
+}
+static std::wstring ProfileDir() {
+    return AppDataDir() + L"\\ChromeProfile";
 }
 static void SeedProfileIfNew(const std::wstring& profileDir) {
     std::wstring defDir = profileDir + L"\\Default";
@@ -521,6 +526,51 @@ static void SeedProfileIfNew(const std::wstring& profileDir) {
         WriteFile(h, json, (DWORD)strlen(json), &written, nullptr);
         CloseHandle(h);
     }
+}
+
+// Launch the player window: real Chrome in --app mode with the dedicated
+// profile. Autoplay is allowed because this profile exists only for
+// EasyPlayer; a file opened from Explorer must start playing with sound
+// without an extra click (Chrome otherwise blocks play() with audio).
+static bool LaunchChromeWindow(int playServerIndex = -1) {
+    if (g_chromePath.empty()) g_chromePath = FindChrome();
+    if (g_chromePath.empty() || g_port == 0) return false;
+    if (g_profileDir.empty()) g_profileDir = ProfileDir();
+    SeedProfileIfNew(g_profileDir);
+    std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/" +
+                       Utf8ToWide(g_token) + L"/";
+    if (playServerIndex >= 0) url += L"#play=" + std::to_wstring(playServerIndex);
+    std::wstring cmd = L"\"" + g_chromePath + L"\" --app=" + url +
+        L" --user-data-dir=\"" + g_profileDir + L"\"" +
+        L" --no-first-run --no-default-browser-check --window-size=1280,800"
+        L" --autoplay-policy=no-user-gesture-required";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+static BOOL CALLBACK FindPlayerWindowProc(HWND hwnd, LPARAM lp) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    wchar_t title[512] = {};
+    GetWindowTextW(hwnd, title, 512);
+    if (wcsstr(title, L"EasyPlayer") != nullptr) {
+        *(HWND*)lp = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+static void BringPlayerWindowToFront() {
+    HWND hwnd = nullptr;
+    EnumWindows(FindPlayerWindowProc, (LPARAM)&hwnd);
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
 }
 // Opens a normal Chrome window with the SAME dedicated profile at the one
 // fixed caption-settings page. URL is hard-coded on purpose.
@@ -547,8 +597,52 @@ static bool OpenCaptionSettings() {
     return true;
 }
 
-// ---------- OpenWith registration ----------
-static void RegisterOpenWith() {
+// ---------- file association (user opt-in only) ----------
+// File association is a system setting change, so it is NEVER registered
+// during install or on first launch. easyinstall calls "<exe> --register"
+// during install; that is a no-op (see wWinMain). Registration happens
+// only when the user turns it on in the player settings, and the choice
+// is saved in a consent marker. On startup the saved choice is enforced:
+// consented -> (re)register, otherwise remove only EasyPlayer's own
+// entries (this also cleans up entries older versions registered
+// automatically). The user's default program (UserChoice) is never touched.
+static const wchar_t* kAssocExts[] = {
+    L".mp4",L".mkv",L".webm",L".mov",L".m4v",L".avi",L".wmv",L".asf",
+    L".ts",L".m2ts",L".mts",L".flv",L".mpg",L".mpeg",L".vob",L".divx",
+    L".3gp",L".ogv",L".mp3",L".wav",L".ogg",L".flac",L".m4a",L".wma",L".mka"};
+static std::wstring AssocConsentPath() {
+    return AppDataDir() + L"\\file-assoc-consent.txt";
+}
+// -1 = never chosen in this version, 0 = user turned it off, 1 = user turned it on
+static int ReadAssocConsent() {
+    HANDLE h = CreateFileW(AssocConsentPath().c_str(), GENERIC_READ,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    char buf[8] = {}; DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+    return (got > 0 && buf[0] == '1') ? 1 : 0;
+}
+static void WriteAssocConsent(bool enabled) {
+    SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
+    HANDLE h = CreateFileW(AssocConsentPath().c_str(), GENERIC_WRITE, 0,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, enabled ? "1" : "0", 1, &written, nullptr);
+        CloseHandle(h);
+    }
+}
+static bool IsFileAssocRegistered() {
+    HKEY h = nullptr;
+    bool ok = RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Classes\\EasyPlayer.Video\\shell\\open\\command",
+        0, KEY_READ, &h) == ERROR_SUCCESS;
+    if (h) RegCloseKey(h);
+    return ok;
+}
+static void RegisterFileAssoc() {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" \"%1\"";
@@ -567,14 +661,31 @@ static void RegisterOpenWith() {
     setVal(L"Software\\Classes\\EasyPlayer.Video\\shell\\open\\command", nullptr, cmd);
     setVal(L"Software\\Classes\\Applications\\EasyPlayer.exe\\shell\\open\\command", nullptr, cmd);
     setVal(L"Software\\Classes\\Applications\\EasyPlayer.exe", L"FriendlyAppName", L"EasyPlayer");
-    static const wchar_t* exts[] = {
-        L".mp4",L".mkv",L".webm",L".mov",L".m4v",L".avi",L".wmv",L".asf",
-        L".ts",L".m2ts",L".mts",L".flv",L".mpg",L".mpeg",L".vob",L".divx",
-        L".3gp",L".ogv",L".mp3",L".wav",L".ogg",L".flac",L".m4a",L".wma",L".mka"};
-    for (auto e : exts) {
+    for (auto e : kAssocExts) {
         setVal(std::wstring(L"Software\\Classes\\") + e + L"\\OpenWithProgids",
                L"EasyPlayer.Video", L"");
     }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+static void UnregisterFileAssoc() {
+    // Remove only entries EasyPlayer itself created. Other programs'
+    // associations and the user's default program are left alone.
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\EasyPlayer.Video");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Applications\\EasyPlayer.exe");
+    for (auto e : kAssocExts) {
+        HKEY h = nullptr;
+        std::wstring key = std::wstring(L"Software\\Classes\\") + e + L"\\OpenWithProgids";
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0,
+                          KEY_SET_VALUE, &h) == ERROR_SUCCESS) {
+            RegDeleteValueW(h, L"EasyPlayer.Video");
+            RegCloseKey(h);
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+static void ApplyFileAssocChoiceOnStartup() {
+    if (ReadAssocConsent() == 1) RegisterFileAssoc();
+    else UnregisterFileAssoc();  // default off; also cleans legacy entries
 }
 
 // ---------- HTTP helpers ----------
@@ -586,6 +697,19 @@ static bool SendAll(SOCKET s, const char* data, size_t len) {
         data += n; len -= (size_t)n;
     }
     return true;
+}
+// Server-sent events to the player page (e.g. a second launch forwards a
+// file to the running instance, which tells the page to play it now).
+static std::mutex g_eventMutex;
+static std::vector<SOCKET> g_eventClients;
+static void BroadcastEvent(const std::string& json) {
+    std::string msg = "data: " + json + "\n\n";
+    std::lock_guard<std::mutex> lk(g_eventMutex);
+    std::vector<SOCKET> alive;
+    for (SOCKET c : g_eventClients) {
+        if (SendAll(c, msg.data(), msg.size())) alive.push_back(c);
+    }
+    g_eventClients = alive;
 }
 static void SendText(SOCKET s, int code, const char* status,
                      const std::string& body, const char* ctype) {
@@ -812,6 +936,11 @@ static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::stri
                           (startSec > 0.01 && it.videoIndex >= 0);
     if (mode == "remux" && !transcodeVideo) {
         push({L"-c", L"copy"});
+        // AAC in MPEG-TS is ADTS; copying it into MP4 without this filter
+        // makes ffmpeg fail ("Malformed AAC bitstream detected") and the
+        // stream dies after the header. Safe for AAC already in MP4 too.
+        if (audio && audio->codec == "aac")
+            push({L"-bsf:a", L"aac_adtstoasc"});
     } else if (mode == "audioconv" && !transcodeVideo) {
         if (it.videoIndex >= 0) push({L"-c:v", L"copy"});
         if (audio) push({L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
@@ -844,6 +973,8 @@ static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::stri
         if (audio) {
             if (audio->codec == "aac" || audio->codec == "mp3") {
                 push({L"-c:a", L"copy"});
+                if (audio->codec == "aac")
+                    push({L"-bsf:a", L"aac_adtstoasc"});  // ADTS -> ASC (see remux)
             } else {
                 push({L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
             }
@@ -1067,6 +1198,16 @@ static void HandleClient(SOCKET s) {
         method = req.substr(0, sp1);
         path = req.substr(sp1 + 1, sp2 - sp1 - 1);
     }
+    // Complete the body for small requests (upload streams separately).
+    if (path.find("/upload") == std::string::npos) {
+        long long cl = atoll(HeaderValue(req, "Content-Length").c_str());
+        while (cl > 0 && cl <= 1048576 &&
+               (long long)(req.size() - (headerEnd + 4)) < cl) {
+            int n = recv(s, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            req.append(buf, (size_t)n);
+        }
+    }
     std::map<std::string, std::string> query;
     size_t q = path.find('?');
     if (q != std::string::npos) {
@@ -1110,6 +1251,116 @@ static void HandleClient(SOCKET s) {
     } else if (sub == "/bye") {
         if (g_byeAt == 0) g_byeAt = (long long)GetTickCount64();
         SendText(s, 200, "OK", "bye", "text/plain");
+    } else if (sub == "/events") {
+        if (method != "GET") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            DWORD timeout = 2000;
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+            const char* hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+            if (SendAll(s, hdr, strlen(hdr))) {
+                {
+                    std::lock_guard<std::mutex> lk(g_eventMutex);
+                    g_eventClients.push_back(s);
+                }
+                for (;;) {
+                    Sleep(15000);
+                    std::lock_guard<std::mutex> lk(g_eventMutex);
+                    if (!SendAll(s, ": ping\n\n", 8)) break;
+                }
+                std::lock_guard<std::mutex> lk(g_eventMutex);
+                g_eventClients.erase(
+                    std::remove(g_eventClients.begin(), g_eventClients.end(), s),
+                    g_eventClients.end());
+            }
+        }
+    } else if (sub == "/open-paths") {
+        // A second launch forwards files here instead of opening a new window.
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            Json root;
+            long long firstIdx = -1;
+            if (JsonParser(bodySoFar).Parse(root)) {
+                const Json* paths = root.Get("paths");
+                if (paths && paths->type == Json::Arr) {
+                    std::lock_guard<std::mutex> lk(g_itemsMutex);
+                    for (const Json& p : paths->arr) {
+                        if (p.type != Json::Str) continue;
+                        std::wstring path = Utf8ToWide(p.str);
+                        if (!IsMediaExt(path) || !FileExistsW(path)) continue;
+                        if (firstIdx < 0) firstIdx = (long long)g_items.size();
+                        MediaItem it; it.path = path;
+                        g_items.push_back(it);
+                    }
+                }
+            }
+            if (firstIdx >= 0) {
+                BroadcastEvent("{\"type\":\"play\",\"index\":" +
+                               std::to_string(firstIdx) + "}");
+                long long now = (long long)GetTickCount64();
+                if (!g_selfTest && !g_instanceTest &&
+                    now - g_lastBeat.load() > 10000) {
+                    LaunchChromeWindow((int)firstIdx);  // page was closed
+                } else {
+                    BringPlayerWindowToFront();
+                }
+                SendText(s, 200, "OK",
+                         "{\"ok\":true,\"index\":" + std::to_string(firstIdx) + "}",
+                         "application/json; charset=utf-8");
+            } else {
+                SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            }
+        }
+    } else if (sub == "/focus") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            long long now = (long long)GetTickCount64();
+            if (!g_selfTest && !g_instanceTest &&
+                now - g_lastBeat.load() > 10000) {
+                LaunchChromeWindow();
+            } else {
+                BringPlayerWindowToFront();
+            }
+            SendText(s, 200, "OK", "{\"ok\":true}", "application/json; charset=utf-8");
+        }
+    } else if (sub == "/file-assoc") {
+        if (method == "GET") {
+            std::string o = "{\"registered\":";
+            o += IsFileAssocRegistered() ? "true" : "false";
+            o += ",\"consented\":";
+            o += (ReadAssocConsent() == 1) ? "true" : "false";
+            o += "}";
+            SendText(s, 200, "OK", o, "application/json; charset=utf-8");
+        } else if (method == "POST") {
+            // Only reachable from the settings toggle in the player page:
+            // the user explicitly turning file association on or off.
+            Json root;
+            bool enabled = false, parsed = false;
+            if (JsonParser(bodySoFar).Parse(root)) {
+                const Json* e = root.Get("enabled");
+                if (e && e->type == Json::Bool) { enabled = e->b; parsed = true; }
+            }
+            if (!parsed) {
+                SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            } else {
+                if (enabled) { RegisterFileAssoc(); WriteAssocConsent(true); }
+                else { UnregisterFileAssoc(); WriteAssocConsent(false); }
+                std::string o = "{\"ok\":true,\"registered\":";
+                o += IsFileAssocRegistered() ? "true" : "false";
+                o += ",\"consented\":";
+                o += enabled ? "true" : "false";
+                o += "}";
+                SendText(s, 200, "OK", o, "application/json; charset=utf-8");
+            }
+        } else {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        }
     } else if (sub == "/open-caption-settings") {
         if (method != "POST") {
             SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
@@ -1244,21 +1495,166 @@ static std::string MakeToken() {
     return std::string(hex, 32);
 }
 
+
+// ---------- single instance ----------
+// One player window only. A second launch forwards its files to the
+// running instance (which plays the first one immediately) and exits.
+// The running instance publishes port/token/pid in instance.json under
+// the per-user app data folder; the token keeps other local pages out.
+static std::wstring InstanceInfoPath() {
+    return AppDataDir() + L"\\instance.json";
+}
+static void WriteInstanceInfo() {
+    SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"port\":%d,\"token\":\"%s\",\"pid\":%lu}\n",
+                     g_port, g_token.c_str(), GetCurrentProcessId());
+    HANDLE h = CreateFileW(InstanceInfoPath().c_str(), GENERIC_WRITE, 0,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, buf, (DWORD)n, &written, nullptr);
+        CloseHandle(h);
+    }
+}
+static bool ReadInstanceInfo(int& port, std::string& token, DWORD& pid) {
+    HANDLE h = CreateFileW(InstanceInfoPath().c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[512] = {}; DWORD got = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
+    CloseHandle(h);
+    Json root;
+    if (!JsonParser(std::string(buf, got)).Parse(root)) return false;
+    port = (int)root.N("port", 0);
+    token = root.S("token");
+    pid = (DWORD)root.N("pid", 0);
+    return port > 0 && !token.empty() && pid != 0;
+}
+static void DeleteInstanceInfoIfMine() {
+    int port; std::string token; DWORD pid;
+    if (ReadInstanceInfo(port, token, pid) && pid == GetCurrentProcessId())
+        DeleteFileW(InstanceInfoPath().c_str());
+}
+static bool PidAlive(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+static bool PostToPrimary(int port, const std::string& token,
+                          const std::string& sub, const std::string& body) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD timeout = 3000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((u_short)port);
+    bool ok = false;
+    if (connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        std::string req = "POST /" + token + sub + " HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) +
+            "\r\nConnection: close\r\n\r\n" + body;
+        if (SendAll(s, req.data(), req.size())) {
+            char buf[512];
+            int n = recv(s, buf, sizeof(buf) - 1, 0);
+            if (n > 0) {
+                buf[n] = '\0';
+                ok = strstr(buf, " 200 ") != nullptr;
+            }
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+static bool ForwardToPrimary(const std::vector<std::wstring>& files) {
+    std::string sub, body;
+    if (files.empty()) {
+        sub = "/focus"; body = "{}";
+    } else {
+        sub = "/open-paths";
+        body = "{\"paths\":[";
+        for (size_t i = 0; i < files.size(); i++) {
+            if (i) body += ",";
+            body += "\"" + JsonEscape(WideToUtf8(files[i])) + "\"";
+        }
+        body += "]}";
+    }
+    // The primary may still be starting (mutex taken, server not up yet),
+    // or instance.json may be stale from a crashed run. Wait briefly.
+    for (int i = 0; i < 25; i++) {
+        int port; std::string token; DWORD pid;
+        if (ReadInstanceInfo(port, token, pid) && PidAlive(pid) &&
+            pid != GetCurrentProcessId()) {
+            if (PostToPrimary(port, token, sub, body)) return true;
+        }
+        Sleep(200);
+    }
+    return false;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::wstring> files;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
+        // easyinstall calls "<exe> --register" during install. File
+        // association must NOT be registered then (user decision): it is
+        // a settings toggle the user turns on explicitly. No-op, exit
+        // immediately, no window/server. This also fixes the installer
+        // showing two player windows (register instance + launch).
+        if (a == L"--register") return 0;
+        // Uninstall cleanup: remove only EasyPlayer's own association
+        // entries and the consent marker. No window.
+        if (a == L"--unregister") {
+            UnregisterFileAssoc();
+            DeleteFileW(AssocConsentPath().c_str());
+            return 0;
+        }
         if (a == L"--selftest") { g_selfTest = true; continue; }
+        if (a == L"--instance-test") { g_instanceTest = true; continue; }
         if (a.rfind(L"--selftest-info=", 0) == 0) {
-            g_selfTest = true;
+            if (!g_instanceTest) g_selfTest = true;
             g_selfTestInfoPath = a.substr(16);
             continue;
         }
-        if (IsMediaExt(a) && FileExistsW(a)) {
-            MediaItem it; it.path = a;
-            g_items.push_back(it);
+        if (a.rfind(L"--", 0) == 0) continue;  // unknown switch: never a file
+        if (IsMediaExt(a) && FileExistsW(a)) files.push_back(a);
+    }
+
+    // Enforce the saved file-association choice (default: off, and clean
+    // up entries older versions registered automatically). Test modes
+    // must not touch the user's registry.
+    if (!g_selfTest && !g_instanceTest) ApplyFileAssocChoiceOnStartup();
+
+    // Single instance: forward files to the running player and exit.
+    HANDLE instanceMutex = nullptr;
+    bool isPrimary = true;
+    if (!g_selfTest) {
+        instanceMutex = CreateMutexW(nullptr, FALSE,
+                                     L"Local\\EasyPlayer.SingleInstance");
+        if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            if (ForwardToPrimary(files)) return 0;
+            // Running instance is hung/stale: fall through and open our
+            // own window rather than dropping the file on the floor.
+            isPrimary = false;
         }
+    }
+    for (auto& f : files) {
+        MediaItem it; it.path = f;
+        g_items.push_back(it);
     }
 
     g_chromePath = FindChrome();
@@ -1271,15 +1667,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int port = 0;
     SOCKET server = StartServer(port);
     if (server == INVALID_SOCKET) {
-        if (!g_selfTest)
+        if (!g_selfTest && !g_instanceTest)
             MessageBoxW(nullptr, L"로컬 서버를 시작하지 못했습니다.",
                         L"EasyPlayer", MB_OK | MB_ICONERROR);
         return 1;
     }
+    g_port = port;
+    if (isPrimary && !g_selfTest) WriteInstanceInfo();
     long long startTick = (long long)GetTickCount64();
     g_lastBeat = startTick;
 
-    if (g_selfTest) {
+    if (g_selfTest || g_instanceTest) {
         AttachConsole(ATTACH_PARENT_PROCESS);
         FILE* f = nullptr;
         freopen_s(&f, "CONOUT$", "w", stdout);
@@ -1301,36 +1699,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
         }
     } else {
-        RegisterOpenWith();
-        std::wstring chrome = g_chromePath;
-        if (chrome.empty()) {
+        if (g_chromePath.empty()) {
             MessageBoxW(nullptr,
                 L"Google Chrome을 찾을 수 없습니다.\n\n"
                 L"EasyPlayer는 크롬의 실시간 자막/실시간 번역 기능으로 자동 번역 자막을 띄웁니다.\n"
                 L"먼저 Google Chrome을 설치한 뒤 다시 실행해 주세요.\n"
                 L"(https://www.google.com/chrome)",
                 L"EasyPlayer - 크롬이 필요합니다", MB_OK | MB_ICONWARNING);
+            if (isPrimary) DeleteInstanceInfoIfMine();
             return 2;
         }
-        std::wstring profile = g_profileDir;
-        SeedProfileIfNew(profile);
-        std::wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/" +
-                           Utf8ToWide(g_token) + L"/";
-        std::wstring cmd = L"\"" + chrome + L"\" --app=" + url +
-            L" --user-data-dir=\"" + profile + L"\"" +
-            L" --no-first-run --no-default-browser-check --window-size=1280,800";
-        STARTUPINFOW si{}; si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-        cmdBuf.push_back(L'\0');
-        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-                            0, nullptr, nullptr, &si, &pi)) {
+        if (!LaunchChromeWindow()) {
             MessageBoxW(nullptr, L"크롬을 실행하지 못했습니다.",
                         L"EasyPlayer", MB_OK | MB_ICONERROR);
+            if (isPrimary) DeleteInstanceInfoIfMine();
             return 3;
         }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
     }
 
     // Lifetime: page heartbeat every 5s. Exit when the page is gone.
@@ -1340,10 +1724,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         long long bye = g_byeAt.load();
         if (bye != 0 && now - bye > 3000) break;
         if (now - startTick > 60000 && now - g_lastBeat.load() > 45000) break;
-        if (g_selfTest && now - startTick > 600000) break;  // safety (tests)
+        if ((g_selfTest || g_instanceTest) && now - startTick > 600000) break;
     }
     KillAllStreams();
     CleanupTempFiles();
+    if (isPrimary && !g_selfTest) DeleteInstanceInfoIfMine();
+    if (instanceMutex) CloseHandle(instanceMutex);
     closesocket(server);
     WSACleanup();
     return 0;

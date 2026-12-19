@@ -1,5 +1,10 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.1: drop/open plays immediately, container sniffing for dropped
+// files (an .mp4 that is really MPEG-TS must go through the server),
+// blob playback error falls back to server conversion, file
+// association is an explicit settings toggle (default off), and a
+// second launch forwards its file here via server-sent events.
 // v1.1.0: server items carry a playback mode (direct/remux/audioconv/
 // fullconv). Converted items play from /stream/<i>?t=<sec>&a=<audioIdx>
 // (fragmented MP4 from ffmpeg); seeking restarts the stream at that
@@ -110,6 +115,8 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
         </ol>
         <p>설정 후 영상을 재생하면 화면 아래에 한국어 번역 자막이 뜹니다.
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
+        <p>파일 연결(탐색기에서 EasyPlayer로 열기)은 기본으로 꺼져 있습니다.
+        원하면 아래 <b>파일 연결</b> 버튼으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
         실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래 선택 상자에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
@@ -137,6 +144,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
       <button id="listBtn">재생목록</button>
       <button id="guideBtn">번역 설정 안내</button>
       <button id="settingsBtn">자막 설정 열기</button>
+      <button id="assocBtn" title="탐색기에서 영상 파일을 EasyPlayer로 열 수 있게 등록합니다. 기본 프로그램은 바뀌지 않습니다.">파일 연결: 확인 중</button>
       <span id="title"></span>
       <span id="modeBadge"></span>
       <select id="audioSel" title="오디오 트랙" style="display:none"></select>
@@ -264,6 +272,7 @@ function playAt(i, startAt, autoplay) {
   $('title').textContent = it.name;
   document.title = it.name + ' - EasyPlayer';
   $('dropHint').style.display = 'none';
+  if (autoplay) $('guide').classList.remove('open');
   $('dur').textContent = fmt(it.duration || 0);
   renderList();
   renderTrackSelectors(it);
@@ -402,32 +411,59 @@ function uploadFile(f) {
     xhr.send(f);
   });
 }
+// Extension alone lies: an ".mp4" can really be MPEG-TS (then blob
+// playback fails in Chrome). Sniff the container header; only files
+// whose header matches a browser-playable container play as blobs,
+// everything else goes to the server for probing/conversion.
+async function sniffDirect(f) {
+  try {
+    const buf = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
+    const ascii = (o, n) => String.fromCharCode(...buf.slice(o, o + n));
+    if (buf[0] === 0x47 && buf[188] === 0x47 && buf[376] === 0x47)
+      return false;  // MPEG-TS whatever the extension says
+    if (ascii(4, 4) === 'ftyp') return true;              // MP4/MOV/M4V
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3)
+      return /\.webm$/i.test(f.name);                    // EBML: WebM ok, MKV probe
+    if (ascii(0, 4) === 'OggS' || ascii(0, 4) === 'fLaC' ||
+        ascii(0, 3) === 'ID3') return true;
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') return true;
+    if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true;  // MP3 frame
+    return false;
+  } catch (e) { return false; }
+}
 async function addFiles(files) {
   const media = [], subs = [];
   for (const f of files) {
     if (/\.(srt|vtt)$/i.test(f.name)) subs.push(f); else media.push(f);
   }
-  let firstNew = -1;
+  // Dropped/opened files play immediately: the first one right away,
+  // the rest go to the playlist. Never just queue them silently.
+  let started = false;
   for (const f of media) {
-    if (DIRECT_EXT.test(f.name)) {
-      if (firstNew < 0) firstNew = playlist.length;
-      playlist.push({ kind: 'blob', name: f.name, src: URL.createObjectURL(f) });
+    let item = null;
+    if (DIRECT_EXT.test(f.name) && await sniffDirect(f)) {
+      item = { kind: 'blob', name: f.name, src: URL.createObjectURL(f), file: f };
     } else {
       // Needs probing/conversion: upload to the local server first.
       try {
         toast(f.name + ' 분석 중…');
-        const item = await uploadFile(f);
+        item = await uploadFile(f);
         item.kind = 'server';
-        if (firstNew < 0) firstNew = playlist.length;
-        playlist.push(item);
       } catch (e) {
         toast(f.name + ' 파일을 열지 못했습니다', 6000);
       }
     }
+    if (!item) continue;
+    playlist.push(item);
+    if (!started) {
+      started = true;
+      playAt(playlist.length - 1, 0, true);
+    } else {
+      renderList();
+    }
   }
-  renderList();
-  if (firstNew >= 0 && nowIdx < 0) playAt(firstNew, 0, true);
-  else if (media.length) toast(media.length + '개 파일이 재생목록에 추가됐습니다');
+  if (media.length > 1 && started)
+    toast('첫 파일을 재생하고, 나머지는 재생목록에 넣었습니다');
   for (const f of subs) loadSubFile(f);
 }
 async function openViaDialog() {
@@ -456,8 +492,23 @@ v.addEventListener('ended', () => {
   loading(false);
   if (nowIdx + 1 < playlist.length) playAt(nowIdx + 1, 0, true);
 });
-v.addEventListener('error', () => {
+v.addEventListener('error', async e => {
+  if (e.target !== v) return;
   loading(false);
+  const it = curItem();
+  // Dropped file the browser cannot actually play (wrong container/codec
+  // behind a friendly extension): upload it and let the server convert.
+  if (it && it.kind === 'blob' && it.file && !it.triedUpload) {
+    it.triedUpload = true;
+    toast('브라우저가 직접 재생할 수 없는 파일이라 변환해서 재생합니다…');
+    try {
+      const item = await uploadFile(it.file);
+      item.kind = 'server';
+      playlist[nowIdx] = item;
+      playAt(nowIdx, 0, true);
+      return;
+    } catch (err) { /* fall through to the error toast */ }
+  }
   if (v.src && v.error) toast('재생 중 오류가 발생했습니다. 파일이 손상됐거나 지원하지 않는 형식일 수 있습니다.', 6000);
 }, true);
 v.addEventListener('timeupdate', updateTimeUi);
@@ -538,15 +589,74 @@ $('guideClose').onclick = () => {
 };
 if (!localStorage.getItem('epGuideSeen')) showGuide();
 
+// file association setting (explicit user opt-in, default off)
+let assocOn = false;
+function renderAssocBtn() {
+  $('assocBtn').textContent = '파일 연결: ' + (assocOn ? '켜짐' : '꺼짐');
+}
+async function refreshAssoc() {
+  try {
+    const r = await fetch('file-assoc');
+    const d = await r.json();
+    assocOn = !!d.consented && !!d.registered;
+  } catch (e) { assocOn = false; }
+  renderAssocBtn();
+}
+$('assocBtn').onclick = async () => {
+  const next = !assocOn;
+  const msg = next
+    ? '탐색기에서 영상 파일을 EasyPlayer로 열 수 있게 파일 연결을 등록할까요?\n기본 프로그램은 바뀌지 않습니다.'
+    : '파일 연결 등록을 해제할까요?';
+  if (!confirm(msg)) return;
+  try {
+    const r = await fetch('file-assoc', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next })
+    });
+    const d = await r.json();
+    assocOn = !!d.consented && !!d.registered;
+    renderAssocBtn();
+    toast(next ? '파일 연결을 켰습니다. 탐색기에서 영상 파일을 우클릭해 EasyPlayer로 열 수 있습니다.'
+               : '파일 연결을 껐습니다.', 5000);
+  } catch (e) { toast('파일 연결 설정을 바꾸지 못했습니다', 6000); }
+};
+refreshAssoc();
+
 // server playlist (files passed on command line) + heartbeat
 fetch('playlist.json').then(r => r.json()).then(items => {
   if (items && items.length) {
     for (const it of items) it.kind = 'server';
     playlist = items.concat(playlist);
     renderList();
-    playAt(0, 0, true);
+    let startPos = 0;
+    const m = location.hash.match(/play=(\d+)/);
+    if (m) {
+      const pos = playlist.findIndex(it => it.kind === 'server' &&
+                                          it.index === parseInt(m[1], 10));
+      if (pos >= 0) startPos = pos;
+    }
+    playAt(startPos, 0, true);
   }
 }).catch(() => {});
+// A second launch forwards its file to this running player: play it now.
+try {
+  const es = new EventSource('events');
+  es.onmessage = async e => {
+    let d = null;
+    try { d = JSON.parse(e.data); } catch (err) { return; }
+    if (!d || d.type !== 'play') return;
+    try {
+      const items = await (await fetch('playlist.json')).json();
+      for (const it of items) {
+        it.kind = 'server';
+        if (!playlist.some(p => p.kind === 'server' && p.index === it.index))
+          playlist.push(it);
+      }
+      const pos = playlist.findIndex(p => p.kind === 'server' && p.index === d.index);
+      if (pos >= 0) playAt(pos, 0, true);
+    } catch (err) { /* heartbeat/next open will recover */ }
+  };
+} catch (e) { /* old server without events */ }
 setInterval(() => fetch('heartbeat').catch(() => {}), 5000);
 fetch('heartbeat').catch(() => {});
 window.addEventListener('pagehide', () => navigator.sendBeacon('bye'));

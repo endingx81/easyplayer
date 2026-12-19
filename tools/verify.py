@@ -1,15 +1,16 @@
-# EasyPlayer v1.1.0 selftest verification (no GUI)
-import json, os, subprocess, sys, time, urllib.request, urllib.error
+# EasyPlayer v1.1.1 selftest verification (no GUI)
+import json, os, subprocess, sys, time, urllib.request, urllib.error, winreg
 
 EXE = r"D:\coding\visualstudio\easyplayer\bin\Release\EasyPlayer.exe"
 FFPROBE = r"D:\coding\visualstudio\easyplayer\ffmpeg\ffprobe.exe"
 DIR = r"D:\tmp\ep-test"
+KOREAN_TS = os.path.join("한글 폴더 (1)", "테스트 영상 (1).mp4")  # MPEG-TS in .mp4 clothing
 FILES = ["direct.mp4","remux.avi","xvid.avi","dts.mkv","test.ts","test.wmv",
-         "prores.mov","test.flv","audio.wma","hevc_ac3.mkv"]
+         "prores.mov","test.flv","audio.wma","hevc_ac3.mkv", KOREAN_TS]
 EXPECT_MODE = {"direct.mp4":"direct","remux.avi":"remux","xvid.avi":"fullconv",
                "dts.mkv":"audioconv","test.ts":"fullconv","test.wmv":"fullconv",
                "prores.mov":"fullconv","test.flv":"fullconv","audio.wma":"audioconv",
-               "hevc_ac3.mkv":"fullconv"}
+               "hevc_ac3.mkv":"fullconv", KOREAN_TS:"remux"}
 fails = []
 def check(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + ((" " + str(extra)) if extra else ""))
@@ -19,6 +20,17 @@ def ffmpeg_count():
     out = subprocess.run(["tasklist","/FI","IMAGENAME eq ffmpeg.exe","/FO","CSV","/NH"],
                          capture_output=True, text=True).stdout
     return out.count("ffmpeg.exe")
+
+# Korean path + spaces/parens, MPEG-TS container with an .mp4 name
+# (the exact shape of the v1.1.0 playback failure: ADTS AAC copy).
+kpath = os.path.join(DIR, KOREAN_TS)
+os.makedirs(os.path.dirname(kpath), exist_ok=True)
+ffmpeg_exe = r"D:\coding\visualstudio\easyplayer\ffmpeg\ffmpeg.exe"
+subprocess.run([ffmpeg_exe,"-hide_banner","-loglevel","error","-nostdin","-y",
+                "-f","lavfi","-i","testsrc2=size=640x360:rate=30:duration=8",
+                "-f","lavfi","-i","sine=frequency=440:duration=8",
+                "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-ac","2",
+                "-shortest","-f","mpegts",kpath], check=True)
 
 info = os.path.join(DIR, "info.txt")
 if os.path.exists(info): os.remove(info)
@@ -55,12 +67,21 @@ def probe(path):
 # page + playlist + modes
 st, _, body = req("/")
 check("page 200", st == 200 and b"modeBadge" in body and b"open-dialog" in body)
+check("page assoc toggle + events + sniff",
+      b"assocBtn" in body and b"EventSource" in body and b"sniffDirect" in body)
+check("page drop plays immediately (no queue-only path)",
+      b"started = true" in body and b"nowIdx < 0" not in body)
+exe_bytes = open(EXE,"rb").read()
+check("exe autoplay policy flag",
+      "autoplay-policy=no-user-gesture-required".encode("utf-16le") in exe_bytes)
+check("exe aac_adtstoasc filter",
+      "aac_adtstoasc".encode("utf-16le") in exe_bytes)
 st, _, body = req("/playlist.json")
 items = json.loads(body)
 check("playlist count", len(items) == len(FILES), len(items))
 by_name = {it["name"]: it for it in items}
 for name, mode in EXPECT_MODE.items():
-    it = by_name.get(name, {})
+    it = by_name.get(os.path.basename(name), {})
     check(f"mode {name}", it.get("mode") == mode,
           f"got={it.get('mode')} want={mode} dur={it.get('duration')}")
 hevc = by_name["hevc_ac3.mkv"]
@@ -85,10 +106,10 @@ check("open-dialog selftest", st == 200 and b"cancelled" in body, body[:80])
 
 # converted streams: full download of 8s clips, probe result
 for name in FILES:
-    it = by_name[name]
+    it = by_name[os.path.basename(name)]
     if it["mode"] == "direct": continue
     st, hdr, body = req(f"/stream/{it['index']}?t=0&a={it['defaultAudio']}", timeout=120)
-    outp = os.path.join(DIR, "out-" + name + ".mp4")
+    outp = os.path.join(DIR, "out-" + os.path.basename(name) + ".mp4")
     open(outp, "wb").write(body)
     pr = probe(outp)
     codecs = [(s["codec_type"], s["codec_name"]) for s in pr.get("streams", [])]
@@ -145,6 +166,66 @@ if up:
     check("server alive after disconnect", st == 200)
     check("no zombie ffmpeg", ffmpeg_count() == 0, ffmpeg_count())
 
+# file association: explicit opt-in only. POST off must remove only
+# EasyPlayer's own entries and leave the default program untouched.
+def reg_exists(path):
+    try:
+        winreg.OpenKey(winreg.HKEY_CURRENT_USER, path).Close(); return True
+    except OSError:
+        return False
+def userchoice(ext):
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+            rf"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice")
+        v = winreg.QueryValueEx(k, "ProgId")[0]; k.Close(); return v
+    except OSError:
+        return None
+uc_before = {e: userchoice(e) for e in (".mp4",".mkv",".avi")}
+st, _, body = req("/file-assoc")
+assoc = json.loads(body)
+check("file-assoc status", st == 200 and "registered" in assoc and "consented" in assoc, assoc)
+st, _, body = req("/file-assoc", method="POST",
+                  data=b'{"enabled":false}',
+                  headers={"Content-Type":"application/json"})
+assoc = json.loads(body)
+check("file-assoc off via settings", st == 200 and not assoc["registered"]
+      and not assoc["consented"], assoc)
+check("progid removed", not reg_exists(r"Software\Classes\EasyPlayer.Video"))
+check("applications key removed",
+      not reg_exists(r"Software\Classes\Applications\EasyPlayer.exe"))
+leftover = []
+for ext in (".mp4",".mkv",".avi",".wmv",".mp3"):
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           rf"Software\Classes\{ext}\OpenWithProgids")
+        try:
+            winreg.QueryValueEx(k, "EasyPlayer.Video"); leftover.append(ext)
+        except OSError:
+            pass
+        k.Close()
+    except OSError:
+        pass
+check("openwith values removed", not leftover, leftover)
+check("default program untouched",
+      uc_before == {e: userchoice(e) for e in (".mp4",".mkv",".avi")}, uc_before)
+
+# --register (easyinstall during install) must be a silent no-op:
+# exit 0 fast, no window/server, and must NOT register file association.
+def easyplayer_count():
+    out = subprocess.run(["tasklist","/FI","IMAGENAME eq EasyPlayer.exe","/FO","CSV","/NH"],
+                         capture_output=True, text=True).stdout
+    return out.count("EasyPlayer.exe")
+before = easyplayer_count()
+t0 = time.time()
+r = subprocess.run([EXE, "--register"], timeout=10)
+elapsed = time.time() - t0
+check("--register no-op exit", r.returncode == 0 and elapsed < 3,
+      f"code={r.returncode} elapsed={elapsed:.2f}s")
+check("--register did not register",
+      not reg_exists(r"Software\Classes\EasyPlayer.Video"))
+check("--register spawned no player", easyplayer_count() == before,
+      f"before={before} after={easyplayer_count()}")
+
 # bye -> process exits, temp upload cleaned
 req("/bye")
 try:
@@ -156,6 +237,43 @@ except subprocess.TimeoutExpired:
 temp_root = os.path.join(os.environ.get("TEMP", ""), "EasyPlayer", token)
 check("temp upload cleaned", not os.path.exists(temp_root), temp_root)
 check("no ffmpeg left", ffmpeg_count() == 0, ffmpeg_count())
+
+# single instance: second launch forwards its file and exits, no 2nd window
+if easyplayer_count() == 0:
+    inst_info = os.path.join(os.environ["LOCALAPPDATA"], "EasyPlayer", "instance.json")
+    if os.path.exists(inst_info): os.remove(inst_info)
+    p1 = subprocess.Popen([EXE, "--instance-test", os.path.join(DIR, "direct.mp4")])
+    inst = None
+    for _ in range(100):
+        if os.path.exists(inst_info):
+            try: inst = json.load(open(inst_info))
+            except Exception: inst = None
+            if inst: break
+        time.sleep(0.2)
+    check("instance info published", bool(inst), inst and inst.get("pid"))
+    if inst:
+        ibase = f"http://127.0.0.1:{inst['port']}/{inst['token']}"
+        t0 = time.time()
+        r2 = subprocess.run([EXE, "--instance-test", os.path.join(DIR, "remux.avi")],
+                            timeout=20)
+        check("second launch exits fast", r2.returncode == 0 and time.time()-t0 < 8,
+              f"code={r2.returncode} elapsed={time.time()-t0:.2f}s")
+        items = json.loads(urllib.request.urlopen(ibase+"/playlist.json", timeout=30).read())
+        names = [it["name"] for it in items]
+        check("forwarded file added to running instance",
+              names == ["direct.mp4", "remux.avi"], names)
+        r3 = subprocess.run([EXE, "--instance-test"], timeout=20)
+        check("third launch (no file) exits", r3.returncode == 0, r3.returncode)
+        check("still one player process", easyplayer_count() == 1, easyplayer_count())
+        urllib.request.urlopen(ibase+"/bye", timeout=10).read()
+        try:
+            p1.wait(timeout=15)
+            check("primary exits after bye", True, p1.returncode)
+        except subprocess.TimeoutExpired:
+            check("primary exits after bye", False); p1.kill()
+        check("instance info removed", not os.path.exists(inst_info))
+else:
+    print("SKIP single-instance test: EasyPlayer already running")
 
 print("RESULT", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

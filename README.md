@@ -29,11 +29,11 @@
 
 ## 기능
 
-- 드래그&드롭 / 파일 열기, 재생목록(여러 파일)
+- 드래그&드롭 / 파일 열기: 올린 파일은 바로 재생되고, 여러 개면 나머지는 재생목록에 들어갑니다
 - 재생/일시정지, 탐색, 배속(0.5~2x), 볼륨, 전체화면, 단축키(스페이스, ←/→ 10초, F, M)
 - 자막 파일(.srt/.vtt) 불러오기, 내장 텍스트 자막 트랙 선택
 - 오디오 트랙 선택
-- 탐색기 "연결 프로그램"에 EasyPlayer 등록(기본 프로그램은 바꾸지 않음)
+- 파일 연결(탐색기에서 EasyPlayer로 열기)은 기본 꺼짐. 플레이어 안 **파일 연결** 버튼으로 직접 켤 때만 등록합니다(기본 프로그램은 바꾸지 않음)
 - **모든 포맷 재생(v1.1.0)**: 내장 ffmpeg가 크롬이 못 여는 파일을 실시간 변환합니다.
   AVI/WMV/TS/FLV/HEVC 영상, AC3/DTS 오디오도 재생됩니다.
   재생 모드(직접/리먹스/오디오 변환/전체 변환)는 파일마다 자동 결정됩니다.
@@ -49,5 +49,5 @@
 
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" easyplayer.vcxproj /p:Configuration=Release /p:Platform=x64
-& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.0" -MainExe "EasyPlayer.exe"
+& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.1" -MainExe "EasyPlayer.exe"
 ```
