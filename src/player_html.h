@@ -1,11 +1,14 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
-// v1.1.2: dropped files that need conversion are copied to the local
-// server first (the browser never reveals a dropped file's path);
-// the progress UI now says so plainly instead of looking like an
-// internet download, and Matroska files whose CodecIDs Chrome can
-// play (H.264/VP9/AV1 + AAC/MP3/Opus/Vorbis) skip the copy entirely
-// and play as blobs.
+// v1.1.3: dropped files play immediately, exactly like files opened
+// via the dialog or Explorer (opening method must not change
+// behavior). A dropped conversion-needed file is copied to the local
+// server in the background while playback already runs from the
+// growing temp file; the copy indicator is a small corner pill, not
+// a blocking progress box. Temp copies are deleted on replacement
+// and on exit; conversion output is streamed, never saved.
+// v1.1.2: copy progress wording no longer looks like a download, and
+// Matroska files whose CodecIDs Chrome can play skip the copy.
 // v1.1.1: drop/open plays immediately, container sniffing for dropped
 // files (an .mp4 that is really MPEG-TS must go through the server),
 // blob playback error falls back to server conversion, file
@@ -47,14 +50,14 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     border: 4px solid #22303f; border-top-color: #2dd4bf;
     animation: sp 0.9s linear infinite; }
   @keyframes sp { to { transform: rotate(360deg); } }
-  #upWrap { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%);
-    width: min(560px, 90%); display: none; z-index: 30;
-    background: rgba(13,20,28,.94); border: 1px solid #2b3a4a;
-    border-radius: 10px; padding: 12px 16px; font-size: 14px; }
+  #upWrap { position: absolute; left: 14px; bottom: 14px;
+    width: min(360px, 80%); display: none; z-index: 30;
+    background: rgba(13,20,28,.88); border: 1px solid #2b3a4a;
+    border-radius: 9px; padding: 8px 12px; font-size: 12.5px; color: #c9d6e2; }
   #upWrap.open { display: block; }
-  #upBarOuter { height: 10px; background: #22303f; border-radius: 5px; margin-top: 8px; }
-  #upBar { height: 100%; width: 0%; background: #2dd4bf; border-radius: 5px; }
-  #upNote { margin-top: 8px; font-size: 12.5px; color: #9fb3c8; line-height: 1.55; }
+  #upBarOuter { height: 5px; background: #22303f; border-radius: 3px; margin-top: 6px; }
+  #upBar { height: 100%; width: 0%; background: #2dd4bf; border-radius: 3px; }
+  #upNote { margin-top: 6px; font-size: 11.5px; color: #9fb3c8; line-height: 1.5; }
   #bar { background: #111820; border-top: 1px solid #22303f; padding: 8px 14px 12px; }
   #seekRow { display: flex; align-items: center; gap: 10px; }
   #seek { flex: 1; accent-color: #2dd4bf; height: 22px; cursor: pointer; }
@@ -100,16 +103,15 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     <div id="dropHint">
       <div class="big">EasyPlayer</div>
       <div class="sub">영상 파일을 여기에 끌어다 놓거나<br>아래 <b>파일 열기</b> 버튼을 누르세요.<br>
-      어떤 포맷이든 재생되고, 크롬 실시간 자막이 한국어로 자동 번역됩니다.<br>
-      <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</div>
+      어떤 포맷이든, 어떤 방식으로 열든 바로 재생되고<br>
+      크롬 실시간 자막이 한국어로 자동 번역됩니다.</div>
     </div>
     <div id="toast"></div>
     <div id="loading"><div class="spin"></div><div id="loadingText">불러오는 중…</div></div>
-    <div id="upWrap"><div id="upText">파일을 플레이어로 가져오는 중…</div>
+    <div id="upWrap"><div id="upText">재생 중 · 파일을 백그라운드로 가져오는 중…</div>
       <div id="upBarOuter"><div id="upBar"></div></div>
-      <div id="upNote">인터넷 다운로드가 아닙니다. 끌어다 놓은 파일은 브라우저가
-      파일 위치를 알려주지 않아서, 변환을 위해 내 PC 안에서 플레이어로 복사하는 중입니다.
-      <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</div></div>
+      <div id="upNote">인터넷 다운로드가 아닙니다. 재생하면서 내 PC 안에서 복사하는 중이며,
+      임시 복사본은 파일을 교체하거나 프로그램을 종료하면 삭제됩니다.</div></div>
 )EPHTML"
 R"EPHTML(    <div id="guide">
       <div id="guideCard">
@@ -129,9 +131,10 @@ R"EPHTML(    <div id="guide">
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
         <p>파일 연결(탐색기에서 EasyPlayer로 열기)은 기본으로 꺼져 있습니다.
         원하면 아래 <b>파일 연결</b> 버튼으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
-        <p>끌어다 놓은 파일 중 변환이 필요한 파일은, 브라우저가 파일 위치를 알려주지 않아서
-        먼저 플레이어로 복사한 뒤 재생합니다(인터넷 다운로드가 아닙니다).
-        <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</p>
+        <p>파일은 어떤 방식으로 열든(끌어다 놓기, 파일 열기 버튼, 탐색기) 바로 재생됩니다.
+        끌어다 놓은 파일 중 변환이 필요한 파일은 재생하면서 백그라운드로 플레이어에
+        복사해 오는데(인터넷 다운로드가 아닙니다), 그 임시 복사본은 파일을 교체하거나
+        프로그램을 종료하면 삭제됩니다. 변환된 영상은 파일로 저장되지 않습니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
         실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래 선택 상자에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
@@ -210,7 +213,11 @@ function effMode(it) {
   if (!it) return 'direct';
   if (it.kind === 'blob') return 'blob';
   const a = (it.audios || []).find(x => x.index === curAudio);
-  return a ? a.mode : it.mode;
+  const m = a ? a.mode : it.mode;
+  // Still being copied in the background: play through the conversion
+  // stream (Range serving a growing file would end playback early).
+  if (it.uploading && m === 'direct') return 'remux';
+  return m;
 }
 function isStream() {
   const m = effMode(curItem());
@@ -274,6 +281,7 @@ function renderTrackSelectors(it) {
 function playAt(i, startAt, autoplay) {
   if (i < 0 || i >= playlist.length) return;
   const it = playlist[i];
+  const prevItem = curItem();
   const sameItem = (i === nowIdx);
   nowIdx = i;
   if (!sameItem) {
@@ -315,6 +323,24 @@ function playAt(i, startAt, autoplay) {
   if (autoplay) v.play().catch(() => {});
   else { v.pause(); }
   updateTimeUi();
+  // Replaced by another file: delete the previous dropped file's
+  // temp copy now instead of letting copies accumulate until exit.
+  if (prevItem && prevItem !== it && prevItem.kind === 'server' &&
+      prevItem.temp && !prevItem.released)
+    releaseTempItem(prevItem);
+}
+function releaseTempItem(it) {
+  it.released = true;
+  if (it._xhr) { try { it._xhr.abort(); } catch (e) {} }
+  activeUploads.delete(it);
+  updateUploadIndicator();
+  fetch('release/' + it.index, { method: 'POST' }).catch(() => {});
+  const i = playlist.indexOf(it);
+  if (i >= 0) {
+    playlist.splice(i, 1);
+    if (i < nowIdx) nowIdx--;
+    renderList();
+  }
 }
 function seekTo(target) {
   const d = durTotal();
@@ -404,28 +430,98 @@ $('audioSel').onchange = e => {
 )EPHTML"
 R"EPHTML(// ----- opening files -----
 const DIRECT_EXT = /\.(mp4|m4v|webm|mov|mkv|mka|mp3|wav|ogg|oga|ogv|flac|m4a|aac|opus)$/i;
-function uploadFile(f) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', 'upload?name=' + encodeURIComponent(f.name));
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) {
-        $('upWrap').classList.add('open');
-        $('upText').textContent = f.name + ' 가져오는 중… ' +
-          Math.round(e.loaded / e.total * 100) + '%';
-        $('upBar').style.width = (e.loaded / e.total * 100) + '%';
-      }
-    };
-    xhr.onload = () => {
-      $('upWrap').classList.remove('open');
-      if (xhr.status === 200) {
-        try { resolve(JSON.parse(xhr.responseText).item); }
-        catch (err) { reject(err); }
-      } else reject(new Error(xhr.status));
-    };
-    xhr.onerror = () => { $('upWrap').classList.remove('open'); reject(new Error('net')); };
-    xhr.send(f);
+// Dropped conversion-needed file: create the server item first and
+// start playback immediately, exactly like a dialog/Explorer open.
+// The bytes copy over in the background (the browser never reveals a
+// dropped file's path, so the local server needs its own copy to
+// convert from); the small corner indicator is the only sign of it.
+const activeUploads = new Set();
+function updateUploadIndicator() {
+  const wrap = $('upWrap');
+  if (!activeUploads.size) { wrap.classList.remove('open'); return; }
+  const it = [...activeUploads].pop();
+  const pct = it.total ? Math.min(100, Math.round((it.received || 0) / it.total * 100)) : 0;
+  $('upText').textContent = '재생 중 · ' + it.name + ' 백그라운드로 가져오는 중 ' + pct + '%';
+  $('upBar').style.width = pct + '%';
+  wrap.classList.add('open');
+}
+function mergeServerItem(item, data) {
+  const keep = { kind: item.kind, temp: item.temp, _xhr: item._xhr,
+                 file: item.file, released: item.released };
+  Object.assign(item, data, keep);
+}
+function refreshCurrentItem(item) {
+  if (curItem() !== item) return;
+  const mode = effMode(item);
+  $('modeBadge').textContent = MODE_LABEL[mode] || mode;
+  $('dur').textContent = fmt(item.duration || 0);
+  renderTrackSelectors(item);
+  renderList();
+  updateTimeUi();
+}
+async function pollUpload(item) {
+  while (item.uploading && !item.released) {
+    await new Promise(r => setTimeout(r, 1000));
+    if (!item.uploading || item.released) break;
+    try {
+      const r = await fetch('item/' + item.index);
+      if (!r.ok) break;
+      mergeServerItem(item, (await r.json()).item);
+      refreshCurrentItem(item);
+      updateUploadIndicator();
+    } catch (e) { break; }
+  }
+}
+function sendUploadData(f, item) {
+  const xhr = new XMLHttpRequest();
+  item._xhr = xhr;
+  xhr.open('POST', 'upload-data/' + item.index);
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      item.received = e.loaded;
+      item.total = e.total;
+      updateUploadIndicator();
+    }
+  };
+  xhr.onload = () => {
+    activeUploads.delete(item);
+    item.uploading = false;
+    if (xhr.status === 200) {
+      try { mergeServerItem(item, JSON.parse(xhr.responseText).item); }
+      catch (e) {}
+      item.uploading = false;
+      refreshCurrentItem(item);
+    } else if (!item.released) {
+      toast(item.name + ' 파일을 가져오지 못했습니다', 6000);
+    }
+    updateUploadIndicator();
+  };
+  xhr.onerror = () => {
+    activeUploads.delete(item);
+    item.uploading = false;
+    if (!item.released) toast(item.name + ' 파일을 가져오지 못했습니다', 6000);
+    updateUploadIndicator();
+  };
+  xhr.send(f);
+}
+async function startUpload(f) {
+  const r = await fetch('upload-begin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: f.name, size: f.size })
   });
+  if (!r.ok) throw new Error(r.status);
+  const item = (await r.json()).item;
+  item.kind = 'server';
+  item.temp = true;
+  item.uploading = true;
+  item.received = 0;
+  item.total = f.size;
+  activeUploads.add(item);
+  updateUploadIndicator();
+  sendUploadData(f, item);   // background copy, not awaited
+  pollUpload(item);          // duration/tracks/mode as they firm up
+  return item;
 }
 // Extension alone lies: an ".mp4" can really be MPEG-TS (then blob
 // playback fails in Chrome). Sniff the container header; only files
@@ -482,11 +578,10 @@ async function addFiles(files) {
       if (f._hasSubs)
         toast('내장 자막은 파일 열기 버튼으로 열면 선택할 수 있습니다', 5000);
     } else {
-      // Needs probing/conversion: upload to the local server first.
+      // Needs probing/conversion: start playback right away and copy
+      // in the background. Identical behavior to dialog/Explorer open.
       try {
-        toast(f.name + ' 가져오는 중…');
-        item = await uploadFile(f);
-        item.kind = 'server';
+        item = await startUpload(f);
       } catch (e) {
         toast(f.name + ' 파일을 열지 못했습니다', 6000);
       }
@@ -523,11 +618,35 @@ async function openViaDialog() {
 $('playBtn').onclick = () => { if (v.src) (v.paused ? v.play() : v.pause()); };
 v.addEventListener('play', () => $('playBtn').textContent = '⏸ 일시정지');
 v.addEventListener('pause', () => $('playBtn').textContent = '▶ 재생');
-v.addEventListener('playing', () => loading(false));
+v.addEventListener('playing', () => {
+  loading(false);
+  if (posNow() > lastRestartPos + 5) streamRestarts = 0;
+});
 v.addEventListener('canplay', () => loading(false));
 v.addEventListener('waiting', () => { if (isStream()) loading(true, '버퍼링 중…'); });
+let streamRestarts = 0, lastRestartPos = -1, lastRestartAt = 0;
+function maybeRestartStream() {
+  // Conversion stream ended before the file did (copy frontier caught
+  // up, or a seek landed past it): restart at the current position
+  // instead of stopping. Guarded so a truly broken file cannot loop.
+  const it = curItem();
+  if (!it || it.kind !== 'server' || !isStream()) return false;
+  const p = posNow();
+  const early = it.uploading || (it.duration && p < it.duration - 3);
+  if (!early) return false;
+  const now = Date.now();
+  if (p <= lastRestartPos + 1 && now - lastRestartAt < 10000) streamRestarts++;
+  else streamRestarts = 0;
+  if (streamRestarts >= 3) return false;
+  lastRestartPos = p;
+  lastRestartAt = now;
+  loading(true, '버퍼링 중…');
+  playAt(nowIdx, p, true);
+  return true;
+}
 v.addEventListener('ended', () => {
   loading(false);
+  if (maybeRestartStream()) return;
   if (nowIdx + 1 < playlist.length) playAt(nowIdx + 1, 0, true);
 });
 v.addEventListener('error', async e => {
@@ -540,13 +659,13 @@ v.addEventListener('error', async e => {
     it.triedUpload = true;
     toast('브라우저가 직접 재생할 수 없는 파일이라 변환해서 재생합니다…');
     try {
-      const item = await uploadFile(it.file);
-      item.kind = 'server';
+      const item = await startUpload(it.file);
       playlist[nowIdx] = item;
       playAt(nowIdx, 0, true);
       return;
     } catch (err) { /* fall through to the error toast */ }
   }
+  if (maybeRestartStream()) return;
   if (v.src && v.error) toast('재생 중 오류가 발생했습니다. 파일이 손상됐거나 지원하지 않는 형식일 수 있습니다.', 6000);
 }, true);
 v.addEventListener('timeupdate', updateTimeUi);

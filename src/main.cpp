@@ -1,4 +1,4 @@
-// EasyPlayer v1.1.2
+// EasyPlayer v1.1.3
 // Native launcher: local HTTP server + real Google Chrome in --app mode
 // with a dedicated profile, so Chrome Live Caption + Live Translate
 // shows auto-translated captions inside the player window.
@@ -6,6 +6,13 @@
 // v1.1.0: bundled ffmpeg/ffprobe. Files Chrome cannot play directly are
 // remuxed or transcoded on the fly to fragmented MP4, so (almost) any
 // video file plays: AC3/DTS audio, HEVC, AVI/WMV/TS/FLV, ProRes, ...
+// Runtime conversion is this C++ launcher spawning the bundled native
+// ffmpeg.exe/ffprobe.exe. Python is never used at runtime; it exists
+// only in tools/verify.py (development test script, not shipped).
+// v1.1.3: dropped files play immediately exactly like files opened via
+// the dialog/Explorer. The copy of a dropped conversion-needed file
+// runs in the background while ffmpeg already converts from the
+// growing temp file; opening method must never change behavior.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -46,7 +53,17 @@ struct TrackInfo {
 };
 struct MediaItem {
     std::wstring path;
+    std::wstring displayName;  // dropped file name (temp path has a prefix)
     bool tempFile = false;
+    // Dropped-file background copy state (v1.1.3). Playback starts
+    // before the copy finishes; these fields track the copy frontier.
+    bool uploading = false;
+    bool uploadDone = false;
+    bool uploadFailed = false;
+    bool uploadCancelled = false;
+    bool released = false;  // replaced: temp copy deleted / being deleted
+    long long uploadTotal = 0;
+    long long uploadReceived = 0;
     bool probed = false;
     bool probeOk = false;
     double duration = 0;
@@ -357,10 +374,26 @@ static bool IsTextSubCodec(const std::string& c) {
     for (auto x : ok) if (c == x) return true;
     return false;
 }
+static void ResetProbe(MediaItem& it) {
+    it.probed = false;
+    it.probeOk = false;
+    it.duration = 0;
+    it.formatName.clear();
+    it.videoIndex = -1;
+    it.videoCodec.clear();
+    it.videoPixFmt.clear();
+    it.width = 0; it.height = 0;
+    it.audios.clear();
+    it.subs.clear();
+    it.defaultAudio = -1;
+}
 static void ProbeItem(MediaItem& it) {
     if (it.probed) return;
     it.probed = true;
-    if (g_ffprobePath.empty()) return;
+    if (g_ffprobePath.empty()) {
+        if (it.uploading) it.probed = false;
+        return;
+    }
     std::string out;
     std::vector<std::wstring> args = {
         g_ffprobePath, L"-v", L"error",
@@ -368,9 +401,18 @@ static void ProbeItem(MediaItem& it) {
         L"format=duration,format_name:stream=index,codec_type,codec_name,width,height,channels,pix_fmt,duration:stream_tags=language,title:stream_disposition=default,attached_pic",
         L"-of", L"json", L"--", it.path};
     int code = RunCapture(args, out, 20000);
-    if (code != 0 || out.empty()) return;
+    if (code != 0 || out.empty()) {
+        // Still being copied: the header may not have arrived yet.
+        // Never cache this failure, or playback would wait for the
+        // whole copy (the exact bug v1.1.3 exists to remove).
+        if (it.uploading) it.probed = false;
+        return;
+    }
     Json root;
-    if (!JsonParser(out).Parse(root)) return;
+    if (!JsonParser(out).Parse(root)) {
+        if (it.uploading) it.probed = false;
+        return;
+    }
     const Json* fmt = root.Get("format");
     if (fmt) {
         it.duration = fmt->N("duration", 0);
@@ -411,6 +453,20 @@ static void ProbeItem(MediaItem& it) {
         for (auto& a : it.audios) if (a.isDefault) { it.defaultAudio = a.index; break; }
     }
     it.probeOk = (it.videoIndex >= 0 || !it.audios.empty());
+    if (it.uploading) {
+        if (!it.probeOk) {
+            // Header not copied yet (or moov at the end): allow a retry
+            // as more of the file arrives instead of caching failure.
+            it.probed = false;
+        } else if (it.duration > 0 && it.uploadReceived > 0 &&
+                   it.uploadTotal > it.uploadReceived &&
+                   it.formatName.find("mpegts") != std::string::npos) {
+            // ffprobe estimates TS duration from the bytes present so
+            // far; scale it to the full size. Re-probed exactly when
+            // the copy completes.
+            it.duration *= (double)it.uploadTotal / (double)it.uploadReceived;
+        }
+    }
 }
 static bool VideoOk(const MediaItem& it) {
     if (it.videoIndex < 0) return true;  // audio-only
@@ -742,7 +798,12 @@ static std::string ItemJson(size_t idx, MediaItem& it) {
     char num[128];
     std::string o = "{";
     o += "\"index\":" + std::to_string(idx);
-    o += ",\"name\":\"" + JsonEscape(WideToUtf8(BaseName(it.path))) + "\"";
+    o += ",\"name\":\"" + JsonEscape(WideToUtf8(
+        it.displayName.empty() ? BaseName(it.path) : it.displayName)) + "\"";
+    o += ",\"temp\":" + std::string(it.tempFile ? "true" : "false");
+    o += ",\"uploading\":" + std::string(it.uploading ? "true" : "false");
+    o += ",\"received\":" + std::to_string(it.uploadReceived);
+    o += ",\"total\":" + std::to_string(it.uploadTotal);
     o += ",\"src\":\"media/" + std::to_string(idx) + "\"";
     o += ",\"mode\":\"" + ModeFor(it, it.defaultAudio) + "\"";
     snprintf(num, sizeof(num), "%.3f", it.duration);
@@ -786,8 +847,15 @@ static std::string PlaylistJson() {
 }
 static bool GetItem(size_t idx, MediaItem& copy) {
     std::lock_guard<std::mutex> lk(g_itemsMutex);
-    if (idx >= g_items.size()) return false;
+    if (idx >= g_items.size() || g_items[idx].released) return false;
     ProbeItem(g_items[idx]);
+    copy = g_items[idx];
+    return true;
+}
+// Copy without probing (upload frontier checks must stay cheap).
+static bool SnapshotItem(size_t idx, MediaItem& copy) {
+    std::lock_guard<std::mutex> lk(g_itemsMutex);
+    if (idx >= g_items.size()) return false;
     copy = g_items[idx];
     return true;
 }
@@ -987,8 +1055,55 @@ static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::stri
           L"-f", L"mp4", L"pipe:1"});
     return a;
 }
-// Spawn ffmpeg and pump its stdout to the socket. Kills ffmpeg when the
-// client goes away (seek restart, tab close) so no zombie conversions pile up.
+// While a dropped file is still being copied in the background, wait
+// until the copy frontier is past the requested position (plus a
+// margin) so ffmpeg does not run into the current end of file.
+// Playback from the start only needs the header + a few MB, so it
+// starts almost immediately; a seek beyond the frontier buffers here
+// until the copy reaches it. The copy itself is local-disk speed, so
+// this wait is short in practice.
+static void WaitForUploadData(size_t idx, double startSec) {
+    MediaItem it;
+    if (!SnapshotItem(idx, it) || !it.uploading) return;
+    long long t0 = (long long)GetTickCount64();
+    while ((long long)GetTickCount64() - t0 < 180000) {
+        MediaItem cur;
+        if (!SnapshotItem(idx, cur)) return;
+        if (!cur.uploading || cur.released) return;
+        // Head start: 5% of the file, clamped to 1..8MB. Small files
+        // must not wait for their whole copy either; the probe-retry
+        // below still holds playback until the header is readable.
+        long long margin = std::max<long long>(1024 * 1024,
+            std::min<long long>(8LL * 1024 * 1024, cur.uploadTotal / 20));
+        long long need;
+        if (startSec <= 0.01) {
+            need = std::min<long long>(cur.uploadTotal, margin);
+        } else if (cur.duration > 0 && cur.uploadTotal > 0) {
+            double frac = std::min(1.0, (startSec + 4.0) / cur.duration);
+            need = std::min<long long>(cur.uploadTotal,
+                (long long)(cur.uploadTotal * frac) + margin);
+        } else {
+            // Duration unknown yet: give the copy a short head start,
+            // then try; the respawn/client-restart paths cover EOF.
+            if ((long long)GetTickCount64() - t0 > 10000) return;
+            need = std::min<long long>(cur.uploadTotal,
+                                       cur.uploadReceived + 16LL * 1024 * 1024);
+        }
+        if (cur.uploadReceived >= need) {
+            if (cur.probeOk) return;
+            MediaItem probed;
+            if (!GetItem(idx, probed)) return;
+            if (probed.probeOk || !probed.uploading) return;
+        }
+        Sleep(100);
+    }
+}
+// Spawn ffmpeg and pump its stdout to the socket. Conversion output is
+// streamed only; it is never written to a file. Kills ffmpeg when the
+// client goes away (seek restart, tab close) so no zombie conversions
+// pile up. For a dropped file still being copied, output is paced to
+// a few times the source bitrate so ffmpeg (via pipe backpressure)
+// cannot race ahead of the copy frontier and die at the growing EOF.
 static void ServeStream(SOCKET s, size_t idx, double startSec, int audioIdx) {
     MediaItem it;
     if (!GetItem(idx, it)) { SendText(s, 404, "Not Found", "not found", "text/plain"); return; }
@@ -996,67 +1111,156 @@ static void ServeStream(SOCKET s, size_t idx, double startSec, int audioIdx) {
         SendText(s, 500, "Internal Server Error", "ffmpeg not found", "text/plain");
         return;
     }
+    WaitForUploadData(idx, startSec);
+    if (!GetItem(idx, it)) { SendText(s, 404, "Not Found", "not found", "text/plain"); return; }
     std::string mode = ModeFor(it, audioIdx);
     if (mode == "direct") mode = "remux";  // stream endpoint always goes through ffmpeg
     KillItemProc(idx);  // seek restart replaces the previous conversion
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) {
-        SendText(s, 500, "Internal Server Error", "pipe failed", "text/plain");
-        return;
+    // Output pacing while the background copy is still running.
+    long long rateBytes = 0;  // 0 = unpaced
+    if (it.uploading && it.duration > 0 && it.uploadTotal > 0) {
+        double srcBps = (double)it.uploadTotal * 8.0 / it.duration;
+        double rateBps = std::max(16e6, std::min(64e6, srcBps * 3.0));
+        rateBytes = (long long)(rateBps / 8.0);
+    } else if (it.uploading) {
+        rateBytes = 4LL * 1024 * 1024;  // unknown bitrate: 32 Mbps pace
     }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
-                             OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{}; si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = nul;
-    si.hStdInput = nul;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = BuildCmd(StreamArgs(it, mode, startSec, audioIdx));
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(L'\0');
-    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) {
-        CloseHandle(rd);
-        SendText(s, 500, "Internal Server Error", "ffmpeg start failed", "text/plain");
-        return;
-    }
-    CloseHandle(pi.hThread);
-    {
-        std::lock_guard<std::mutex> lk(g_streamMutex);
-        g_itemProc[idx] = pi.hProcess;
-    }
-    const char* hdr =
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
-    bool alive = SendAll(s, hdr, strlen(hdr));
-    std::vector<char> buf(128 * 1024);
-    while (alive) {
-        DWORD got = 0;
-        if (!ReadFile(rd, buf.data(), (DWORD)buf.size(), &got, nullptr) || got == 0)
-            break;
-        alive = SendAll(s, buf.data(), got);
-    }
-    if (!alive) TerminateProcess(pi.hProcess, 1);  // client left: stop converting
-    WaitForSingleObject(pi.hProcess, 3000);
-    {
-        std::lock_guard<std::mutex> lk(g_streamMutex);
-        auto f = g_itemProc.find(idx);
-        if (f != g_itemProc.end() && f->second == pi.hProcess) {
-            g_itemProc.erase(f);
-            CloseHandle(pi.hProcess);
+    const long long burst = 4LL * 1024 * 1024;
+    long long streamT0 = (long long)GetTickCount64();
+
+    for (;;) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE rd = nullptr, wr = nullptr;
+        if (!CreatePipe(&rd, &wr, &sa, 0)) {
+            SendText(s, 500, "Internal Server Error", "pipe failed", "text/plain");
+            return;
         }
-        // If another stream replaced us, KillItemProc owns the handle.
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, nullptr);
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = wr;
+        si.hStdError = nul;
+        si.hStdInput = nul;
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = BuildCmd(StreamArgs(it, mode, startSec, audioIdx));
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+                                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(wr);
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        if (!ok) {
+            CloseHandle(rd);
+            SendText(s, 500, "Internal Server Error", "ffmpeg start failed", "text/plain");
+            return;
+        }
+        CloseHandle(pi.hThread);
+        {
+            std::lock_guard<std::mutex> lk(g_streamMutex);
+            g_itemProc[idx] = pi.hProcess;
+        }
+        // Accumulate a playable amount before sending headers. On a
+        // still-growing file ffmpeg can emit only the fMP4 header and
+        // then hit the copy frontier and exit; sending that would end
+        // playback immediately. Instead wait for more copy and respawn
+        // inside the same response until real media data exists.
+        std::vector<char> buf(128 * 1024);
+        std::vector<char> first;
+        size_t firstNeed = (it.videoIndex >= 0) ? 65536 : 16384;
+        while (first.size() < firstNeed) {
+            DWORD got = 0;
+            if (!ReadFile(rd, buf.data(), (DWORD)buf.size(), &got, nullptr) || got == 0)
+                break;
+            first.insert(first.end(), buf.data(), buf.data() + got);
+        }
+        bool haveFirst = first.size() >= firstNeed;
+        if (!haveFirst) {
+            MediaItem cur0;
+            bool stillCopying = SnapshotItem(idx, cur0) && cur0.uploading &&
+                                !cur0.released;
+            if (!stillCopying && !first.empty())
+                haveFirst = true;  // short remainder: send what exists
+        }
+        if (!haveFirst) {
+            // ffmpeg produced nothing: on a still-growing file this is
+            // usually "header/index not copied yet". Wait for more of
+            // the copy and respawn inside the same response instead of
+            // failing playback that a dialog-opened file would get.
+            WaitForSingleObject(pi.hProcess, 3000);
+            {
+                std::lock_guard<std::mutex> lk(g_streamMutex);
+                auto f = g_itemProc.find(idx);
+                if (f != g_itemProc.end() && f->second == pi.hProcess) {
+                    g_itemProc.erase(f);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            CloseHandle(rd);
+            MediaItem cur;
+            if (SnapshotItem(idx, cur) && cur.uploading && !cur.released &&
+                (long long)GetTickCount64() - streamT0 < 180000) {
+                Sleep(500);
+                WaitForUploadData(idx, startSec);
+                if (!GetItem(idx, it)) return;
+                mode = ModeFor(it, audioIdx);
+                if (mode == "direct") mode = "remux";
+                continue;
+            }
+            SendText(s, 500, "Internal Server Error", "conversion produced no data", "text/plain");
+            return;
+        }
+        const char* hdr =
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+        bool alive = SendAll(s, hdr, strlen(hdr)) &&
+                     SendAll(s, first.data(), first.size());
+        long long sent = (long long)first.size();
+        long long pumpT0 = (long long)GetTickCount64();
+        while (alive) {
+            DWORD got = 0;
+            if (!ReadFile(rd, buf.data(), (DWORD)buf.size(), &got, nullptr) || got == 0)
+                break;
+            alive = SendAll(s, buf.data(), got);
+            sent += got;
+            if (alive && rateBytes > 0 && sent > burst) {
+                MediaItem cur;
+                if (SnapshotItem(idx, cur) && cur.uploading) {
+                    long long expectMs = (sent - burst) * 1000 / rateBytes;
+                    long long elapsed = (long long)GetTickCount64() - pumpT0;
+                    if (expectMs > elapsed)
+                        Sleep((DWORD)std::min<long long>(expectMs - elapsed, 1000));
+                }
+            }
+        }
+        if (!alive) TerminateProcess(pi.hProcess, 1);  // client left: stop converting
+        WaitForSingleObject(pi.hProcess, 3000);
+        {
+            std::lock_guard<std::mutex> lk(g_streamMutex);
+            auto f = g_itemProc.find(idx);
+            if (f != g_itemProc.end() && f->second == pi.hProcess) {
+                g_itemProc.erase(f);
+                CloseHandle(pi.hProcess);
+            }
+            // If another stream replaced us, KillItemProc owns the handle.
+        }
+        CloseHandle(rd);
+        return;
     }
-    CloseHandle(rd);
 }
 static void ServeSubtitle(SOCKET s, size_t idx, int streamIdx) {
+    // Embedded subtitle extraction reads the whole file; if this is a
+    // dropped file still being copied in the background, wait for the
+    // copy to finish instead of extracting a truncated track.
+    {
+        long long t0 = (long long)GetTickCount64();
+        MediaItem cur;
+        while (SnapshotItem(idx, cur) && cur.uploading && !cur.released &&
+               (long long)GetTickCount64() - t0 < 180000)
+            Sleep(200);
+    }
     MediaItem it;
     if (!GetItem(idx, it)) { SendText(s, 404, "Not Found", "not found", "text/plain"); return; }
     bool textOk = false;
@@ -1130,23 +1334,159 @@ static std::string OpenDialogJson() {
     return o;
 }
 
-// ---------- upload (drag & drop of files that need conversion) ----------
-static std::wstring TempDir() {
+// ---------- dropped-file background copy (temp files) ----------
+// Temp copy lifecycle (user-visible guarantee):
+// - A dropped conversion-needed file is copied to
+//   %TEMP%\EasyPlayer\<token>\<n>_<name> in the background while
+//   playback already runs from the growing file. The original file
+//   is only read, never modified.
+// - Conversion output is streamed to the player only; it is never
+//   saved as a file, so converted files do not accumulate anywhere.
+// - The temp copy is deleted when the file is replaced by another
+//   one (/release), when the program exits (CleanupTempFiles), and
+//   leftovers from a crash are removed on the next launch
+//   (CleanupStaleTempDirs). At most the currently playing dropped
+//   file plus queued playlist copies exist at a time.
+static std::wstring TempRoot() {
     wchar_t tmp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tmp);
-    std::wstring d = std::wstring(tmp) + L"EasyPlayer\\" + Utf8ToWide(g_token);
+    return std::wstring(tmp) + L"EasyPlayer";
+}
+static std::wstring TempDir() {
+    std::wstring d = TempRoot() + L"\\" + Utf8ToWide(g_token);
     SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
     return d;
 }
+static void DeleteTreeW(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            std::wstring p = dir + L"\\" + name;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTreeW(p);
+            else DeleteFileW(p.c_str());
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+// Remove temp copies left behind by a crashed/killed previous run.
+// Only this program's own %TEMP%\EasyPlayer subfolders are touched,
+// and never the running instance's folder. Called only by the primary
+// instance (a second launch forwards and exits before this point, and
+// --selftest bypasses the single-instance mutex so it must not clean
+// up a real running player's copies).
+static void CleanupStaleTempDirs() {
+    std::wstring root = TempRoot();
+    std::wstring mine = Utf8ToWide(g_token);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring name = fd.cFileName;
+        if (name == L"." || name == L".." || name == mine) continue;
+        std::wstring p = root + L"\\" + name;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DeleteTreeW(p);
+        else DeleteFileW(p.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
 static std::atomic<int> g_uploadCounter{0};
 static void CleanupTempFiles() {
-    std::vector<std::wstring> temps;
+    DeleteTreeW(TempDir());
+    RemoveDirectoryW(TempRoot().c_str());  // succeeds only if empty
+}
+// Create the playlist item for a dropped file before its bytes arrive,
+// so playback can start immediately while the copy runs behind it.
+static bool CreateUploadItem(const std::wstring& name, long long size,
+                             size_t& idxOut, std::wstring& destOut) {
+    std::wstring dest = TempDir() + L"\\" +
+        std::to_wstring(g_uploadCounter++) + L"_" + name;
+    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    std::lock_guard<std::mutex> lk(g_itemsMutex);
+    MediaItem it;
+    it.path = dest;
+    it.displayName = name;
+    it.tempFile = true;
+    it.uploading = true;
+    it.uploadTotal = size;
+    it.uploadReceived = 0;
+    g_items.push_back(it);
+    idxOut = g_items.size() - 1;
+    destOut = dest;
+    return true;
+}
+// Receive the dropped file's bytes into its temp copy, updating the
+// copy frontier as they arrive. The writer shares read/delete access
+// so ffprobe/ffmpeg can already read the growing file. On failure or
+// cancellation the partial copy is deleted immediately.
+static bool WriteUploadBody(SOCKET s, size_t idx, const std::wstring& dest,
+                            const std::string& bodySoFar, long long total) {
+    int rcvBuf = 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvBuf, sizeof(rcvBuf));
+    HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE || total <= 0) {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        std::lock_guard<std::mutex> lk(g_itemsMutex);
+        if (idx < g_items.size()) {
+            g_items[idx].uploading = false;
+            g_items[idx].uploadFailed = true;
+        }
+        return false;
+    }
+    long long remain = total;
+    long long received = 0;
+    bool okWrite = true;
+    auto writeChunk = [&](const char* data, DWORD want) {
+        DWORD written = 0;
+        if (!WriteFile(h, data, want, &written, nullptr) || written != want)
+            return false;
+        received += want;
+        remain -= want;
+        std::lock_guard<std::mutex> lk(g_itemsMutex);
+        if (idx < g_items.size()) g_items[idx].uploadReceived = received;
+        return true;
+    };
+    if (!bodySoFar.empty()) {
+        DWORD want = (DWORD)std::min<long long>(remain, (long long)bodySoFar.size());
+        okWrite = writeChunk(bodySoFar.data(), want);
+    }
+    std::vector<char> chunk(1024 * 1024);
+    while (okWrite && remain > 0) {
+        {
+            std::lock_guard<std::mutex> lk(g_itemsMutex);
+            if (idx < g_items.size() &&
+                (g_items[idx].uploadCancelled || g_items[idx].released))
+                okWrite = false;
+        }
+        if (!okWrite) break;
+        int want = (int)std::min<long long>(remain, (long long)chunk.size());
+        int n = recv(s, chunk.data(), want, 0);
+        if (n <= 0) { okWrite = false; break; }
+        okWrite = writeChunk(chunk.data(), (DWORD)n);
+    }
+    CloseHandle(h);
     {
         std::lock_guard<std::mutex> lk(g_itemsMutex);
-        for (auto& it : g_items) if (it.tempFile) temps.push_back(it.path);
+        if (idx < g_items.size()) {
+            g_items[idx].uploading = false;
+            g_items[idx].uploadDone = okWrite;
+            g_items[idx].uploadFailed = !okWrite;
+            if (okWrite) ResetProbe(g_items[idx]);  // exact re-probe
+        }
     }
-    for (auto& p : temps) DeleteFileW(p.c_str());
-    RemoveDirectoryW(TempDir().c_str());
+    if (!okWrite) DeleteFileW(dest.c_str());
+    return okWrite;
 }
 
 // ---------- request routing ----------
@@ -1199,7 +1539,8 @@ static void HandleClient(SOCKET s) {
         path = req.substr(sp1 + 1, sp2 - sp1 - 1);
     }
     // Complete the body for small requests (upload streams separately).
-    if (path.find("/upload") == std::string::npos) {
+    if (path.find("/upload-data/") == std::string::npos &&
+        path.find("/upload?") == std::string::npos) {
         long long cl = atoll(HeaderValue(req, "Content-Length").c_str());
         while (cl > 0 && cl <= 1048576 &&
                (long long)(req.size() - (headerEnd + 4)) < cl) {
@@ -1376,61 +1717,118 @@ static void HandleClient(SOCKET s) {
         } else {
             SendText(s, 200, "OK", OpenDialogJson(), "application/json; charset=utf-8");
         }
+    } else if (sub == "/upload-begin") {
+        // Dropped file: create the item first so the page can start
+        // playback immediately; bytes follow on /upload-data/<idx>
+        // in the background. Same immediate-play behavior as opening
+        // via the dialog or Explorer.
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            Json root;
+            std::wstring name;
+            long long size = 0;
+            if (JsonParser(bodySoFar).Parse(root)) {
+                name = BaseName(Utf8ToWide(root.S("name")));
+                size = (long long)root.N("size", 0);
+            }
+            size_t idx = 0;
+            std::wstring dest;
+            if (name.empty() || !IsMediaExt(name) || size <= 0 ||
+                !CreateUploadItem(name, size, idx, dest)) {
+                SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            } else {
+                std::string o;
+                {
+                    std::lock_guard<std::mutex> lk(g_itemsMutex);
+                    o = "{\"item\":" + ItemJson(idx, g_items[idx]) + "}";
+                }
+                SendText(s, 200, "OK", o, "application/json; charset=utf-8");
+            }
+        }
+    } else if (sub.rfind("/upload-data/", 0) == 0) {
+        size_t idx = (size_t)strtoull(sub.c_str() + 13, nullptr, 10);
+        MediaItem it;
+        if (method != "POST" || !SnapshotItem(idx, it) || !it.tempFile ||
+            !it.uploading || it.released) {
+            SendText(s, 400, "Bad Request", "{\"ok\":false}",
+                     "application/json; charset=utf-8");
+            shutdown(s, SD_SEND); closesocket(s); return;
+        }
+        long long total = atoll(HeaderValue(req, "Content-Length").c_str());
+        if (!WriteUploadBody(s, idx, it.path, bodySoFar, total)) {
+            SendText(s, 500, "Internal Server Error", "{\"ok\":false}",
+                     "application/json; charset=utf-8");
+            shutdown(s, SD_SEND); closesocket(s); return;
+        }
+        std::string o;
+        {
+            std::lock_guard<std::mutex> lk(g_itemsMutex);
+            o = "{\"item\":" + ItemJson(idx, g_items[idx]) + "}";
+        }
+        SendText(s, 200, "OK", o, "application/json; charset=utf-8");
+    } else if (sub.rfind("/item/", 0) == 0) {
+        size_t idx = (size_t)strtoull(sub.c_str() + 6, nullptr, 10);
+        std::string o;
+        {
+            std::lock_guard<std::mutex> lk(g_itemsMutex);
+            if (idx >= g_items.size()) {
+                SendText(s, 404, "Not Found", "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+                shutdown(s, SD_SEND); closesocket(s); return;
+            }
+            o = "{\"item\":" + ItemJson(idx, g_items[idx]) + "}";
+        }
+        SendText(s, 200, "OK", o, "application/json; charset=utf-8");
+    } else if (sub.rfind("/release/", 0) == 0) {
+        // The file was replaced by another one: delete its temp copy
+        // now instead of letting copies accumulate until exit.
+        size_t idx = (size_t)strtoull(sub.c_str() + 9, nullptr, 10);
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            KillItemProc(idx);
+            std::wstring path;
+            bool delNow = false;
+            {
+                std::lock_guard<std::mutex> lk(g_itemsMutex);
+                if (idx < g_items.size()) {
+                    g_items[idx].released = true;
+                    g_items[idx].uploadCancelled = true;
+                    path = g_items[idx].path;
+                    delNow = g_items[idx].tempFile && !g_items[idx].uploading;
+                }
+            }
+            // If the copy is still running, WriteUploadBody sees the
+            // cancellation and deletes the partial file itself.
+            if (delNow) DeleteFileW(path.c_str());
+            SendText(s, 200, "OK", "{\"ok\":true}", "application/json; charset=utf-8");
+        }
     } else if (sub == "/upload") {
+        // Legacy single-request upload (kept for tools/verify.py
+        // regressions); the player page uses upload-begin/data.
         if (method != "POST") {
             SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
             shutdown(s, SD_SEND); closesocket(s); return;
         }
         std::wstring name = BaseName(Utf8ToWide(query["name"]));
-        if (name.empty() || !IsMediaExt(name)) {
+        long long total = atoll(HeaderValue(req, "Content-Length").c_str());
+        size_t idx = 0;
+        std::wstring dest;
+        if (name.empty() || !IsMediaExt(name) || total <= 0 ||
+            !CreateUploadItem(name, total, idx, dest)) {
             SendText(s, 400, "Bad Request", "bad file name", "text/plain");
             shutdown(s, SD_SEND); closesocket(s); return;
         }
-        long long total = atoll(HeaderValue(req, "Content-Length").c_str());
-        std::wstring dest = TempDir() + L"\\" +
-            std::to_wstring(g_uploadCounter++) + L"_" + name;
-        int rcvBuf = 1024 * 1024;
-        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvBuf, sizeof(rcvBuf));
-        HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-                               nullptr);
-        if (h == INVALID_HANDLE_VALUE || total <= 0) {
-            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-            SendText(s, 500, "Internal Server Error", "temp file failed", "text/plain");
-            shutdown(s, SD_SEND); closesocket(s); return;
-        }
-        long long remain = total;
-        bool okWrite = true;
-        if (!bodySoFar.empty()) {
-            DWORD written = 0;
-            DWORD want = (DWORD)std::min<long long>(remain, (long long)bodySoFar.size());
-            okWrite = WriteFile(h, bodySoFar.data(), want, &written, nullptr) &&
-                      written == want;
-            remain -= want;
-        }
-        std::vector<char> chunk(1024 * 1024);
-        while (okWrite && remain > 0) {
-            int want = (int)std::min<long long>(remain, (long long)chunk.size());
-            int n = recv(s, chunk.data(), want, 0);
-            if (n <= 0) { okWrite = false; break; }
-            DWORD written = 0;
-            okWrite = WriteFile(h, chunk.data(), (DWORD)n, &written, nullptr) &&
-                      written == (DWORD)n;
-            remain -= n;
-        }
-        CloseHandle(h);
-        if (!okWrite) {
-            DeleteFileW(dest.c_str());
+        if (!WriteUploadBody(s, idx, dest, bodySoFar, total)) {
             SendText(s, 500, "Internal Server Error", "upload failed", "text/plain");
             shutdown(s, SD_SEND); closesocket(s); return;
         }
         std::string o;
         {
             std::lock_guard<std::mutex> lk(g_itemsMutex);
-            MediaItem it; it.path = dest; it.tempFile = true;
-            g_items.push_back(it);
-            o = "{\"item\":" + ItemJson(g_items.size() - 1, g_items.back()) + "}";
+            o = "{\"item\":" + ItemJson(idx, g_items[idx]) + "}";
         }
         SendText(s, 200, "OK", o, "application/json; charset=utf-8");
     } else if (sub.rfind("/media/", 0) == 0) {
@@ -1666,6 +2064,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     g_ffmpegPath = FindTool(L"ffmpeg.exe");
     g_ffprobePath = FindTool(L"ffprobe.exe");
     g_token = MakeToken();
+    if (isPrimary && !g_selfTest) CleanupStaleTempDirs();
     if (!g_ffmpegPath.empty())
         std::thread(DetectEncoder).detach();  // warm up HW encoder choice
     int port = 0;

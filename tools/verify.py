@@ -1,5 +1,8 @@
-# EasyPlayer v1.1.2 selftest verification (no GUI)
-import json, os, subprocess, sys, time, urllib.request, urllib.error, winreg
+# EasyPlayer v1.1.3 selftest verification (no GUI)
+# NOTE: this Python script is a development test tool only. It is
+# not shipped in the installer and never runs at playback time;
+# runtime conversion is the C++ launcher spawning native ffmpeg.
+import glob, http.client, json, os, subprocess, sys, threading, time, urllib.request, urllib.error, winreg
 
 EXE = r"D:\coding\visualstudio\easyplayer\bin\Release\EasyPlayer.exe"
 FFPROBE = r"D:\coding\visualstudio\easyplayer\ffmpeg\ffprobe.exe"
@@ -71,10 +74,17 @@ check("page assoc toggle + events + sniff",
       b"assocBtn" in body and b"EventSource" in body and b"sniffDirect" in body)
 check("page drop plays immediately (no queue-only path)",
       b"started = true" in body and b"nowIdx < 0" not in body)
-check("page upload wording explains local copy, not download",
-      "가져오는 중".encode() in body and
+check("page drop plays immediately, copy in background",
+      b"upload-begin" in body and b"startUpload" in body and
+      "백그라운드로 가져오는 중".encode() in body and
       "인터넷 다운로드가 아닙니다".encode() in body and
-      "전송 중".encode() not in body)
+      "전송 중".encode() not in body and
+      "복사 없이 바로 재생".encode() not in body)
+check("page temp copy deletion explained",
+      "임시 복사본은 파일을 교체하거나 프로그램을 종료하면 삭제".encode() in body)
+bin_files = os.listdir(r"D:\coding\visualstudio\easyplayer\bin\Release")
+check("no python in shipped bin folder",
+      not any(f.lower().endswith((".py", ".pyc")) for f in bin_files), bin_files)
 check("page matroska codec scan for copy-free drop playback",
       b"V_MPEG4/ISO/AVC" in body and b"A_DTS" in body)
 exe_bytes = open(EXE,"rb").read()
@@ -156,14 +166,26 @@ st, hdr, body = req(f"/subtitle/{it['index']}/{sub['index']}")
 check("subtitle vtt", st == 200 and b"WEBVTT" in body and b"Hello subtitle" in body,
       body[:120])
 
-# upload path (drag & drop conversion-needed file)
+# upload path (drag & drop conversion-needed file): item is created
+# first (playback can start immediately), bytes copy in background.
 data = open(os.path.join(DIR, "xvid.avi"), "rb").read()
-st, _, body = req("/upload?name=up%20test.avi", method="POST", data=data, timeout=120)
+st, _, body = req("/upload-begin", method="POST",
+                  data=json.dumps({"name": "up test.avi", "size": len(data)}).encode(),
+                  headers={"Content-Type": "application/json"})
 up = json.loads(body).get("item", {}) if st == 200 else {}
-check("upload item", st == 200 and up.get("mode") == "fullconv", up.get("mode"))
+check("upload-begin item immediate", st == 200 and up.get("uploading") is True
+      and up.get("temp") is True and up.get("name") == "up test.avi", up)
+st, _, body = req(f"/upload-data/{up['index']}", method="POST", data=data, timeout=120)
+up2 = json.loads(body).get("item", {}) if st == 200 else {}
+check("upload-data completes + mode", st == 200 and up2.get("mode") == "fullconv"
+      and up2.get("uploading") is False, up2.get("mode"))
+temp_token_dir = os.path.join(os.environ.get("TEMP", ""), "EasyPlayer", token)
+check("temp copy exists while playing",
+      bool(glob.glob(os.path.join(temp_token_dir, "*up test.avi"))),
+      glob.glob(os.path.join(temp_token_dir, "*")))
 if up:
     # partial stream read then disconnect: ffmpeg must be cleaned up
-    r = urllib.request.Request(base + f"/stream/{up['index']}?t=0&a={up['defaultAudio']}")
+    r = urllib.request.Request(base + f"/stream/{up['index']}?t=0&a={up2['defaultAudio']}")
     with urllib.request.urlopen(r, timeout=60) as resp:
         chunk = resp.read(200000)
     check("upload stream partial", len(chunk) > 10000, len(chunk))
@@ -171,6 +193,109 @@ if up:
     st, _, _ = req("/heartbeat")
     check("server alive after disconnect", st == 200)
     check("no zombie ffmpeg", ffmpeg_count() == 0, ffmpeg_count())
+    # file replaced -> temp copy deleted immediately, not at exit
+    st, _, _ = req(f"/release/{up['index']}", method="POST", data=b"")
+    time.sleep(0.5)
+    check("release deletes temp copy on replacement", st == 200 and
+          not glob.glob(os.path.join(temp_token_dir, "*up test.avi")),
+          glob.glob(os.path.join(temp_token_dir, "*")))
+
+# Big dropped file: first playable stream data must arrive long before
+# the background copy finishes (identical behavior to dialog open).
+# Upload is throttled to ~10MB/s to simulate a slow copy; the file is
+# ~200MB of MPEG-TS (H.264+AAC, remux mode).
+big = os.path.join(DIR, "big.ts")
+if not os.path.exists(big) or os.path.getsize(big) < 150_000_000:
+    subprocess.run([ffmpeg_exe,"-hide_banner","-loglevel","error","-nostdin","-y",
+                    "-f","lavfi","-i","testsrc2=size=1920x1080:rate=30:duration=40",
+                    "-f","lavfi","-i","sine=frequency=440:duration=40",
+                    "-c:v","libx264","-preset","ultrafast","-b:v","40M",
+                    "-pix_fmt","yuv420p","-c:a","aac","-ac","2",
+                    "-shortest","-f","mpegts",big], check=True)
+big_data = open(big, "rb").read()
+big_total = len(big_data)
+st, _, body = req("/upload-begin", method="POST",
+                  data=json.dumps({"name": "big.ts", "size": big_total}).encode(),
+                  headers={"Content-Type": "application/json"})
+big_item = json.loads(body)["item"]
+sent = {"bytes": 0, "done_at": None, "status": None}
+def throttled_upload():
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+    conn.putrequest("POST", f"/{token}/upload-data/{big_item['index']}")
+    conn.putheader("Content-Length", str(big_total))
+    conn.endheaders()
+    view = memoryview(big_data)
+    for off in range(0, big_total, 1024*1024):
+        chunk = view[off:off+1024*1024]
+        conn.send(chunk)
+        sent["bytes"] += len(chunk)
+        time.sleep(0.1)  # ~10MB/s copy
+    resp = conn.getresponse()
+    sent["status"] = resp.status
+    resp.read()
+    sent["done_at"] = time.time()
+    conn.close()
+t_start = time.time()
+up_thread = threading.Thread(target=throttled_upload, daemon=True)
+up_thread.start()
+def stream_first_chunk(path, timeout=180):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    conn.request("GET", f"/{token}" + path)
+    resp = conn.getresponse()
+    # read1 may return a tiny first packet; accumulate a playable amount
+    chunk = b""
+    while len(chunk) < 65536:
+        part = resp.fp.read1(262144) if hasattr(resp.fp, "read1") else resp.read(262144)
+        if not part:
+            break
+        chunk += part
+    return conn, resp, chunk
+conn, resp, chunk = stream_first_chunk(f"/stream/{big_item['index']}?t=0&a=-1")
+t_first = time.time()
+sent_at_first = sent["bytes"]
+check("big drop: first stream data before copy done",
+      resp.status == 200 and len(chunk) > 1000 and sent["done_at"] is None,
+      f"first_byte_at={t_first-t_start:.2f}s sent={sent_at_first/1e6:.0f}MB/"
+      f"{big_total/1e6:.0f}MB chunk={len(chunk)}")
+check("big drop: copy fraction at first data < 50%",
+      sent_at_first < big_total * 0.5,
+      f"{sent_at_first/big_total*100:.0f}%")
+conn.close()
+time.sleep(1)
+# Seek to 20s while the copy frontier is still well before it: the
+# stream must buffer until the copy reaches there, then play, still
+# before the whole copy completes.
+conn, resp, chunk = stream_first_chunk(f"/stream/{big_item['index']}?t=20&a=-1")
+t_seek = time.time()
+sent_at_seek = sent["bytes"]
+check("big drop: seek beyond frontier buffers then plays before copy done",
+      resp.status == 200 and len(chunk) > 1000 and sent["done_at"] is None,
+      f"seek_first_at={t_seek-t_start:.2f}s sent={sent_at_seek/1e6:.0f}MB/"
+      f"{big_total/1e6:.0f}MB chunk={len(chunk)}")
+conn.close()
+up_thread.join(timeout=180)
+t_done = sent["done_at"] or time.time()
+print(f"MEASURE big.ts total={big_total} first_data={t_first-t_start:.2f}s "
+      f"seek20_data={t_seek-t_start:.2f}s copy_done={t_done-t_start:.2f}s")
+check("big upload completes", sent["status"] == 200, sent["status"])
+st, _, body = req(f"/item/{big_item['index']}")
+big_done = json.loads(body)["item"]
+check("big item after copy: mode/duration exact",
+      big_done.get("uploading") is False and big_done.get("mode") == "remux"
+      and 38 < big_done.get("duration", 0) < 42,
+      f"mode={big_done.get('mode')} dur={big_done.get('duration')}")
+# seek after copy complete still works
+st, _, body = req(f"/stream/{big_item['index']}?t=35&a={big_done['defaultAudio']}",
+                  timeout=120)
+outp = os.path.join(DIR, "out-big-seek35.mp4"); open(outp, "wb").write(body)
+dur = float(probe(outp).get("format", {}).get("duration", 0))
+check("big seek t=35 after copy duration~5", 3.5 < dur < 6.5,
+      f"dur={dur:.2f} bytes={len(body)}")
+st, _, _ = req(f"/release/{big_item['index']}", method="POST", data=b"")
+time.sleep(0.5)
+check("big temp copy deleted on release",
+      not glob.glob(os.path.join(temp_token_dir, "*big.ts")),
+      glob.glob(os.path.join(temp_token_dir, "*")))
 
 # file association: explicit opt-in only. POST off must remove only
 # EasyPlayer's own entries and leave the default program untouched.
@@ -248,6 +373,10 @@ check("no ffmpeg left", ffmpeg_count() == 0, ffmpeg_count())
 if easyplayer_count() == 0:
     inst_info = os.path.join(os.environ["LOCALAPPDATA"], "EasyPlayer", "instance.json")
     if os.path.exists(inst_info): os.remove(inst_info)
+    # leftover temp copy from a crashed previous run
+    stale_dir = os.path.join(os.environ.get("TEMP", ""), "EasyPlayer", "stale-verify")
+    os.makedirs(stale_dir, exist_ok=True)
+    open(os.path.join(stale_dir, "junk.bin"), "wb").write(b"x" * 1024)
     p1 = subprocess.Popen([EXE, "--instance-test", os.path.join(DIR, "direct.mp4")])
     inst = None
     for _ in range(100):
@@ -257,6 +386,7 @@ if easyplayer_count() == 0:
             if inst: break
         time.sleep(0.2)
     check("instance info published", bool(inst), inst and inst.get("pid"))
+    check("stale temp dir cleaned on launch", not os.path.exists(stale_dir), stale_dir)
     if inst:
         ibase = f"http://127.0.0.1:{inst['port']}/{inst['token']}"
         t0 = time.time()

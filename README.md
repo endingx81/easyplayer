@@ -29,7 +29,7 @@
 
 ## 기능
 
-- 드래그&드롭 / 파일 열기: 올린 파일은 바로 재생되고, 여러 개면 나머지는 재생목록에 들어갑니다
+- 드래그&드롭 / 파일 열기 / 탐색기에서 열기: 어떤 방식으로 열든 바로 재생되고, 여러 개면 나머지는 재생목록에 들어갑니다. 변환이 필요한 드롭 파일은 재생하면서 백그라운드로 복사해 오며, 임시 복사본은 파일 교체/프로그램 종료 시 삭제됩니다. 변환 결과물은 파일로 저장되지 않습니다
 - 재생/일시정지, 탐색, 배속(0.5~2x), 볼륨, 전체화면, 단축키(스페이스, ←/→ 10초, F, M)
 - 자막 파일(.srt/.vtt) 불러오기, 내장 텍스트 자막 트랙 선택
 - 오디오 트랙 선택
@@ -49,5 +49,5 @@
 
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe" easyplayer.vcxproj /p:Configuration=Release /p:Platform=x64
-& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.2" -MainExe "EasyPlayer.exe"
+& "D:\coding\visualstudio\package_dist.ps1" -InputPath "bin\Release" -ProjectDir "D:\coding\visualstudio\easyplayer" -Name "EasyPlayer" -Version "1.1.3" -MainExe "EasyPlayer.exe"
 ```
