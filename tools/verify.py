@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.6 selftest verification (no GUI)
+# EasyPlayer v1.1.7 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -87,8 +87,12 @@ check("ui no copy indicator or copy wording",
 bin_files = os.listdir(r"D:\coding\visualstudio\easyplayer\bin\Release")
 check("no python in shipped bin folder",
       not any(f.lower().endswith((".py", ".pyc")) for f in bin_files), bin_files)
-# v1.1.6 UI: compact icon-only main bar, CC subtitle toggle,
-# right-click program menu. v1.1.5: frequent playback controls on
+# v1.1.7 UI: standard player layout (open, play/pause, skip left;
+# rate, audio, one CC button, playlist, volume at the right end,
+# fullscreen, settings), all subtitle controls behind the CC menu,
+# first text subtitle track auto-selected, subtitles cleared on
+# file switch. v1.1.6: compact icon-only main bar, right-click
+# program menu. v1.1.5: frequent playback controls on
 # the main bar; the
 # settings window holds true settings only (file association, skip
 # interval, Chrome caption settings, shortcut help) and looks like
@@ -98,23 +102,42 @@ import re as _re
 _page = body.decode("utf-8", "replace")
 _btn_row = _page.split('id="btnRow"', 1)[1].split('id="settingsMenuBtn"', 1)[0]
 check("ui main bar has frequent playback controls",
-      all(x in _btn_row for x in ("openBtn", "skipBackBtn", "skipFwdBtn",
-                                  "muteBtn", "vol", "rate", "audioSel",
-                                  "subToggleBtn", "subSel", "subBtn",
+      all(x in _btn_row for x in ("openBtn", "playBtn", "skipBackBtn",
+                                  "skipFwdBtn", "muteBtn", "vol", "rate",
+                                  "audioSel", "subToggleBtn",
                                   "playlistBtn", "fsBtn")) and
-      not any(x in _btn_row for x in ("prevBtn", "nextBtn", "playBtn",
-                                      "assocChk", "captionBtn", "skipSel")),
+      not any(x in _btn_row for x in ("prevBtn", "nextBtn", "subSel",
+                                      "subBtn", "assocChk", "captionBtn",
+                                      "skipSel")),
       len(_btn_row))
-check("ui no prev/next/play buttons anywhere",
-      b"prevBtn" not in body and b"nextBtn" not in body and b"playBtn" not in body)
+check("ui no prev/next buttons anywhere",
+      b"prevBtn" not in body and b"nextBtn" not in body)
+_order = [_btn_row.index('id="%s"' % x) for x in
+          ("openBtn", "playBtn", "skipBackBtn", "skipFwdBtn", "rate",
+           "audioSel", "subToggleBtn", "playlistBtn", "muteBtn", "vol",
+           "fsBtn")]
+check("ui standard layout order, volume at right end",
+      _order == sorted(_order), _order)
+check("ui play/pause button toggles icon",
+      b"renderPlayBtn" in body and "⏸".encode() in body and
+      b"$('playBtn').onclick = togglePlay" in body)
+check("ui subtitle controls only behind CC menu",
+      b"ccMenu" in body and b"renderCcMenu" in body and
+      b"subSel" not in body and b"subBtn" not in body)
+check("ui subtitle auto-select first text track",
+      b"firstTextSub" in body and
+      "curSub = { type: 'track', stream: first.index }".encode() in body)
+check("ui subtitles cleared on file switch (no lingering)",
+      b"curSub = null;" in body and b"applySubSeq" in body and
+      b"clearSubEl();" in body)
 _settings = _page.split('id="settingsMenu"', 1)[1].split('id="playlist"', 1)[0]
 check("ui settings window holds true settings only",
       all(x in _settings for x in ("assocChk", "skipSel", "captionBtn",
                                    "settingsOk", "settingsCancel",
                                    "settingsClose", "fieldset")) and
       not any(('id="%s"' % x) in _settings for x in
-              ("openBtn", "rate", "vol", "muteBtn", "audioSel", "subSel",
-               "subBtn", "fsBtn", "playlistBtn")))
+              ("openBtn", "playBtn", "rate", "vol", "muteBtn", "audioSel",
+               "subToggleBtn", "fsBtn", "playlistBtn")))
 check("ui settings window windows-dialog look",
       b"settingsDlg" in body and b"dlgTitle" in body and
       b"#f0f0f0" in body and "확인".encode() in body and
@@ -143,10 +166,11 @@ check("ui main bar compact icon-only buttons",
       "설정</button>" not in _btn_row and
       'title="파일 열기"' in _btn_row and
       'title="설정"' in _page)
-check("ui subtitle CC toggle, no off item in select",
+check("ui subtitle CC button + menu, no off item in select",
       b"subToggleBtn" in body and b"toggleSubtitles" in body and
       b"epSubOn" in body and b"aria-pressed" in body and
-      "자막 끄기';".encode() not in body and
+      "자막 켜기".encode() in body and
+      "자막 파일 불러오기".encode() in body and
       "off.textContent = '자막 끄기'".encode() not in body)
 check("ui right-click program menu replaces browser menu",
       b"ctxMenu" in body and b"contextmenu" in body and

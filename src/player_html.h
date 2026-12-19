@@ -1,5 +1,13 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.7: main bar follows the standard player layout (open, play/
+// pause, skip, seek/time on the left; rate, audio, one CC button,
+// playlist, volume at the right end, fullscreen, settings). All
+// subtitle controls live behind that single CC button menu, the
+// first text subtitle track is auto-selected when subtitles are on
+// (CC on with no track selected showed nothing), and switching
+// files clears every subtitle (external file subs included) so the
+// previous video's captions never linger.
 // v1.1.6: subtitle on/off is a CC toggle button (not a select-list
 // item), right-click opens the program menu instead of the browser
 // menu, the main bar is compact icon-only buttons with tooltips,
@@ -84,7 +92,6 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     border-radius: 6px; padding: 2px 2px; font-size: 12.5px; height: 28px; }
   #rate { width: 56px; }
   #audioSel { width: 92px; }
-  #subSel { width: 92px; }
   #vol { width: 56px; accent-color: #2dd4bf; }
   #title { flex: 1; font-size: 12.5px; color: #c9d6e2; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; min-width: 40px; }
@@ -146,13 +153,14 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   #settingsDlg .winBtn.default { border-color: #0078d7; box-shadow: inset 0 0 0 1px #0078d7; }
   .dlgRow { display: flex; align-items: center; gap: 10px; }
   .dlgFoot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px 14px; }
-  /* Right-click program menu, Windows menu look (never the browser's). */
-  #ctxMenu { position: fixed; z-index: 60; display: none; min-width: 220px;
+  /* Right-click program menu + CC subtitle menu, Windows menu look
+     (never the browser's). */
+  #ctxMenu, #ccMenu { position: fixed; z-index: 60; display: none; min-width: 220px;
     background: #f9f9f9; color: #000; border: 1px solid #999;
     box-shadow: 2px 2px 8px rgba(0,0,0,.45); padding: 2px;
     font-family: "Malgun Gothic", "Segoe UI", sans-serif; font-size: 13px;
     user-select: none; }
-  #ctxMenu.open { display: block; }
+  #ctxMenu.open, #ccMenu.open { display: block; }
   .ctxItem { position: relative; display: flex; align-items: center;
     padding: 5px 10px 5px 30px; cursor: default; white-space: nowrap; }
   .ctxItem:hover { background: #e5f1fb; outline: 1px solid #cce8ff; }
@@ -160,6 +168,8 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   .ctxLabel { flex: 1; }
   .ctxKey { color: #666; margin-left: 28px; font-size: 12px; }
   .ctxSep { height: 1px; background: #d6d6d6; margin: 3px 2px 3px 28px; }
+  .ctxItem.disabled { color: #999; }
+  .ctxItem.disabled:hover { background: transparent; outline: none; }
 </style>
 </head>
 <body>
@@ -197,7 +207,7 @@ R"EPHTML(    <div id="guide">
         원하면 설정 창의 <b>파일 연결</b> 항목으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
         <p>파일은 어떤 방식으로 열든(끌어다 놓기, 파일 열기 버튼, 탐색기) 바로 재생됩니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
-        실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래쪽 바에서 바꿀 수 있습니다.
+        실시간으로 변환해서 재생합니다. 오디오 트랙은 아래쪽 바에서, 자막은 CC 버튼 메뉴에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
         <div id="guideBtns">
           <label class="chk"><input type="checkbox" id="guideNever"> 다시 보지 않기</label>
@@ -251,24 +261,23 @@ R"EPHTML(    <div id="guide">
     </div>
     <div id="btnRow">
       <button id="openBtn" class="iconBtn" title="파일 열기">📂</button>
-      <button id="skipBackBtn" class="iconBtn primary" title="뒤로 스킵 (←)">⏪</button>
-      <button id="skipFwdBtn" class="iconBtn primary" title="앞으로 스킵 (→)">⏩</button>
-      <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
-        <input type="range" id="vol" min="0" max="100" value="100" title="볼륨">
-        <span id="volVal">100%</span></span>
+      <button id="playBtn" class="iconBtn primary" title="재생 (스페이스)">▶</button>
+      <button id="skipBackBtn" class="iconBtn" title="뒤로 스킵 (←)">⏪</button>
+      <button id="skipFwdBtn" class="iconBtn" title="앞으로 스킵 (→)">⏩</button>
+      <span id="title"></span>
+      <span id="modeBadge"></span>
       <select id="rate" title="재생 속도">
         <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
         <option value="1" selected>1x</option><option value="1.25">1.25x</option>
         <option value="1.5">1.5x</option><option value="2">2x</option>
       </select>
       <select id="audioSel" title="오디오 트랙"></select>
-      <button id="subToggleBtn" class="iconBtn ccBtn toggleBtn on" title="자막 켜기/끄기" aria-pressed="true">CC</button>
-      <select id="subSel" title="자막 트랙"></select>
-      <button id="subBtn" class="iconBtn" title="자막 파일 불러오기">📄</button>
+      <button id="subToggleBtn" class="iconBtn ccBtn toggleBtn on" title="자막" aria-pressed="true" aria-haspopup="menu">CC</button>
       <button id="playlistBtn" class="iconBtn" title="재생목록">☰</button>
+      <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
+        <input type="range" id="vol" min="0" max="100" value="100" title="볼륨">
+        <span id="volVal">100%</span></span>
       <button id="fsBtn" class="iconBtn" title="전체화면 (F)">⛶</button>
-      <span id="title"></span>
-      <span id="modeBadge"></span>
       <button id="settingsMenuBtn" class="iconBtn" title="설정">⚙</button>
     </div>
   </div>
@@ -283,6 +292,7 @@ R"EPHTML(    <div id="guide">
   <div class="ctxSep"></div>
   <div class="ctxItem" data-act="settings"><span class="ctxCheck"></span><span class="ctxLabel">설정</span></div>
 </div>
+<div id="ccMenu" role="menu"></div>
 <input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.avi,.wmv,.ts,.m2ts,.flv,.mpg,.mpeg,.vob,.srt,.vtt" multiple hidden>
 <input type="file" id="subInput" accept=".srt,.vtt" hidden>
 <script>
@@ -365,8 +375,8 @@ function trackTitle(t, kind) {
   return s;
 }
 function renderTrackSelectors(it) {
-  const as = $('audioSel'), ss = $('subSel');
-  as.innerHTML = ''; ss.innerHTML = '';
+  const as = $('audioSel');
+  as.innerHTML = '';
   if (it && it.kind === 'server' && it.audios && it.audios.length > 1) {
     for (const a of it.audios) {
       const o = document.createElement('option');
@@ -382,30 +392,58 @@ function renderTrackSelectors(it) {
     as.appendChild(o);
     as.disabled = true;
   }
-  // On/off is the CC toggle button, never an item in this list.
-  if (!curSub) {
-    const none = document.createElement('option');
-    none.value = ''; none.textContent = '자막 없음';
-    ss.appendChild(none);
+  renderCcMenu();
+}
+// Every subtitle control lives behind the single CC button: on/off
+// check, embedded track list, external subtitle file. No separate
+// subtitle select/button cluttering the main bar.
+function ccItem(act, label, checked, disabled, title) {
+  const d = document.createElement('div');
+  d.className = 'ctxItem' + (disabled ? ' disabled' : '');
+  d.dataset.act = act;
+  if (title) d.title = title;
+  const c = document.createElement('span');
+  c.className = 'ctxCheck'; c.textContent = checked ? '✓' : '';
+  const l = document.createElement('span');
+  l.className = 'ctxLabel'; l.textContent = label;
+  d.appendChild(c); d.appendChild(l);
+  return d;
+}
+function renderCcMenu() {
+  const m = $('ccMenu');
+  m.innerHTML = '';
+  m.appendChild(ccItem('toggle', '자막 켜기', subOn, false, ''));
+  const sep1 = document.createElement('div'); sep1.className = 'ctxSep';
+  m.appendChild(sep1);
+  const it = curItem();
+  const subs = (it && it.kind === 'server' && it.subs) ? it.subs : [];
+  if (curSub && curSub.type === 'file')
+    m.appendChild(ccItem('file-current', '파일 자막: ' + curSub.name,
+                         true, false, ''));
+  for (const t of subs) {
+    const label = trackTitle(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
+    m.appendChild(ccItem('track:' + t.index, label,
+      !!(curSub && curSub.type === 'track' && curSub.stream === t.index),
+      !t.text, ''));
   }
-  if (curSub && curSub.type === 'file') {
-    const fo = document.createElement('option');
-    fo.value = 'file'; fo.textContent = '파일 자막';
-    fo.title = '자막 파일: ' + curSub.name;
-    ss.appendChild(fo);
-  }
-  if (it && it.kind === 'server' && it.subs) {
-    for (const t of it.subs) {
-      const o = document.createElement('option');
-      o.value = t.index;
-      o.textContent = trackLabel(t, '자막') + (t.text ? '' : ' (이미지)');
-      o.title = trackTitle(t, '자막') + (t.text ? '' : ' (이미지 자막, 표시 불가)');
-      o.disabled = !t.text;
-      ss.appendChild(o);
-    }
-  }
-  ss.value = !curSub ? '' :
-    (curSub.type === 'file' ? 'file' : String(curSub.stream));
+  if (!subs.length && !(curSub && curSub.type === 'file'))
+    m.appendChild(ccItem('none', '자막 트랙 없음', false, true, ''));
+  const sep2 = document.createElement('div'); sep2.className = 'ctxSep';
+  m.appendChild(sep2);
+  m.appendChild(ccItem('load-file', '자막 파일 불러오기…', false, false, ''));
+}
+function closeCcMenu() { $('ccMenu').classList.remove('open'); }
+function openCcMenu() {
+  renderCcMenu();
+  const m = $('ccMenu'), b = $('subToggleBtn').getBoundingClientRect();
+  m.classList.add('open');
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = Math.max(0, Math.min(b.right - w, innerWidth - w - 2)) + 'px';
+  m.style.top = Math.max(0, b.top - h - 4) + 'px';
+}
+function firstTextSub(it) {
+  return (it && it.kind === 'server' && it.subs)
+    ? it.subs.find(t => t.text) : null;
 }
 function playAt(i, startAt, autoplay) {
   if (i < 0 || i >= playlist.length) return;
@@ -415,7 +453,18 @@ function playAt(i, startAt, autoplay) {
   nowIdx = i;
   if (!sameItem) {
     curAudio = (it.kind === 'server') ? it.defaultAudio : -1;
-    if (curSub && curSub.type === 'track') curSub = null;
+    // Switching files clears every subtitle, external file subs
+    // included: the previous video's captions must never linger on
+    // the next one. An external subtitle applies to its file only.
+    curSub = null;
+    clearSubEl();
+    for (const t of v.textTracks) t.mode = 'disabled';
+    // Subtitles on means a track is actually selected: CC on with
+    // nothing selected showed nothing at all ("작동도 안 한다").
+    if (subOn) {
+      const first = firstTextSub(it);
+      if (first) curSub = { type: 'track', stream: first.index };
+    }
   }
   offset = 0;
   const mode = effMode(it);
@@ -507,10 +556,14 @@ function shiftVtt(text, bySec) {
     (all, a, arrow, b) => toTs(toSec(a) - bySec) + arrow + toTs(toSec(b) - bySec))
   ).join('\n\n');
 }
+let subTrackUrl = null;
+let applySubSeq = 0;
 function clearSubEl() {
   if (subTrackEl) { subTrackEl.remove(); subTrackEl = null; }
+  if (subTrackUrl) { URL.revokeObjectURL(subTrackUrl); subTrackUrl = null; }
 }
 async function applySub() {
+  const seq = ++applySubSeq;
   clearSubEl();
   for (const t of v.textTracks) t.mode = 'disabled';
   if (!subOn || !curSub) return;
@@ -524,19 +577,28 @@ async function applySub() {
       text = await r.text();
     } catch (e) { toast('내장 자막을 불러오지 못했습니다'); return; }
   }
+  // A newer applySub (file switch, toggle, track change) superseded
+  // this fetch: never resurrect the previous file's captions.
+  if (seq !== applySubSeq || !subOn || !curSub) return;
   if (text == null) return;
   const shifted = shiftVtt(text, offset);
-  const url = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
+  subTrackUrl = URL.createObjectURL(new Blob([shifted], { type: 'text/vtt' }));
   subTrackEl = document.createElement('track');
   subTrackEl.kind = 'subtitles'; subTrackEl.label = '자막';
-  subTrackEl.srclang = 'ko'; subTrackEl.src = url; subTrackEl.default = true;
+  subTrackEl.srclang = 'ko'; subTrackEl.src = subTrackUrl;
+  subTrackEl.default = true;
   v.appendChild(subTrackEl);
-  subTrackEl.addEventListener('load', () => {
-    for (const t of v.textTracks) t.mode = 'showing';
-  });
+  const show = () => { if (subTrackEl && subTrackEl.track)
+                         subTrackEl.track.mode = 'showing'; };
+  subTrackEl.addEventListener('load', show);
+  show();
 }
 async function loadSubFile(f) {
-  let text = await f.text();
+  let text;
+  const buf = await f.arrayBuffer();
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch (e) { text = new TextDecoder('euc-kr').decode(buf); }
+  text = text.replace(/^\uFEFF/, '');
   if (/\.srt$/i.test(f.name)) {
     text = 'WEBVTT\n\n' + text.replace(/\r+/g, '')
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
@@ -549,42 +611,48 @@ async function loadSubFile(f) {
   applySub();
   toast('자막 불러옴: ' + f.name);
 }
-$('subSel').onchange = e => {
-  const val = e.target.value;
-  if (val === 'file') return;  // external subtitle file already active
-  curSub = val === '' ? null : { type: 'track', stream: parseInt(val, 10) };
-  if (curSub && !subOn) {  // picking a track means showing it
-    subOn = true;
-    localStorage.setItem('epSubOn', '1');
-    renderSubToggle();
-  }
-  applySub();
-};
 // Subtitle on/off is a toggle button with a visible state, persisted.
 function renderSubToggle() {
   const b = $('subToggleBtn');
   b.classList.toggle('on', subOn);
   b.setAttribute('aria-pressed', subOn ? 'true' : 'false');
-  b.title = subOn ? '자막 끄기' : '자막 켜기';
+  b.title = subOn ? '자막 (켜짐)' : '자막 (꺼짐)';
   $('ctxSubCheck').textContent = subOn ? '✓' : '';
+  if ($('ccMenu').classList.contains('open')) renderCcMenu();
 }
 function toggleSubtitles() {
   subOn = !subOn;
   localStorage.setItem('epSubOn', subOn ? '1' : '0');
   if (subOn && !curSub) {
-    const it = curItem();
-    const first = it && it.kind === 'server' && it.subs &&
-                  it.subs.find(t => t.text);
-    if (first) {
-      curSub = { type: 'track', stream: first.index };
-      renderTrackSelectors(it);
-    }
+    const first = firstTextSub(curItem());
+    if (first) curSub = { type: 'track', stream: first.index };
   }
   renderSubToggle();
   applySub();
   toast(subOn ? '자막 켬' : '자막 끔', 1500);
 }
-$('subToggleBtn').onclick = toggleSubtitles;
+$('subToggleBtn').onclick = () => {
+  if ($('ccMenu').classList.contains('open')) closeCcMenu();
+  else openCcMenu();
+};
+$('ccMenu').addEventListener('click', e => {
+  const item = e.target.closest ? e.target.closest('.ctxItem') : null;
+  if (!item || item.classList.contains('disabled')) return;
+  const act = item.dataset.act;
+  closeCcMenu();
+  if (act === 'toggle') toggleSubtitles();
+  else if (act === 'load-file') $('subInput').click();
+  else if (act && act.startsWith('track:')) {
+    curSub = { type: 'track', stream: parseInt(act.slice(6), 10) };
+    if (!subOn) {
+      subOn = true;
+      localStorage.setItem('epSubOn', '1');
+      renderSubToggle();
+    }
+    renderCcMenu();
+    applySub();
+  }
+});
 renderSubToggle();
 $('audioSel').onchange = e => {
   curAudio = parseInt(e.target.value, 10);
@@ -609,6 +677,13 @@ function mergeServerItem(item, data) {
 }
 function refreshCurrentItem(item) {
   if (curItem() !== item) return;
+  if (subOn && !curSub) {
+    const first = firstTextSub(item);
+    if (first) {
+      curSub = { type: 'track', stream: first.index };
+      applySub();
+    }
+  }
   const mode = effMode(item);
   $('modeBadge').textContent = MODE_LABEL[mode] || mode;
   $('dur').textContent = fmt(item.duration || 0);
@@ -761,9 +836,20 @@ async function openViaDialog() {
 }
 
 )EPHTML"
-R"EPHTML(// controls. Main bar is deliberately minimal: open file, skip
-// back/forward, settings button. Play/pause is spacebar only.
+R"EPHTML(// controls. Standard player layout: open, play/pause, skip on the
+// left; rate, audio, CC, playlist, volume (right end), fullscreen,
+// settings on the right. Clicking the video never pauses; the
+// play/pause button and spacebar toggle.
 function togglePlay() { if (v.src) (v.paused ? v.play() : v.pause()); }
+function renderPlayBtn() {
+  const b = $('playBtn');
+  b.textContent = v.paused ? '▶' : '⏸';
+  b.title = v.paused ? '재생 (스페이스)' : '일시정지 (스페이스)';
+}
+$('playBtn').onclick = togglePlay;
+v.addEventListener('play', renderPlayBtn);
+v.addEventListener('pause', renderPlayBtn);
+renderPlayBtn();
 let skipSec = parseInt(localStorage.getItem('epSkipSec') || '10', 10);
 if (![5, 10, 30].includes(skipSec)) skipSec = 10;
 function renderSkip() {
@@ -887,7 +973,6 @@ $('playlistBtn').onclick = () => {
   el.classList.toggle('open');
 };
 $('fileInput').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
-$('subBtn').onclick = () => $('subInput').click();
 $('subInput').onchange = e => { if (e.target.files[0]) loadSubFile(e.target.files[0]); e.target.value = ''; };
 $('rate').onchange = e => v.playbackRate = parseFloat(e.target.value);
 function renderVolume() {
@@ -981,7 +1066,7 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   const menuOpen = $('settingsMenu').classList.contains('open') ||
                    $('guide').classList.contains('open');
-  if (k === 'escape') { closeCtxMenu(); closeSettings(); $('guide').classList.remove('open'); return; }
+  if (k === 'escape') { closeCtxMenu(); closeCcMenu(); closeSettings(); $('guide').classList.remove('open'); return; }
   // Inside the settings menu, let focused controls behave natively
   // (arrows change the select/slider, space presses the button).
   if (menuOpen && t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' ||
@@ -1019,9 +1104,12 @@ window.addEventListener('contextmenu', e => {
 }, true);
 document.addEventListener('pointerdown', e => {
   if (!e.target.closest || !e.target.closest('#ctxMenu')) closeCtxMenu();
+  if (!e.target.closest ||
+      (!e.target.closest('#ccMenu') && !e.target.closest('#subToggleBtn')))
+    closeCcMenu();
 }, true);
-window.addEventListener('resize', closeCtxMenu);
-window.addEventListener('blur', closeCtxMenu);
+window.addEventListener('resize', () => { closeCtxMenu(); closeCcMenu(); });
+window.addEventListener('blur', () => { closeCtxMenu(); closeCcMenu(); });
 $('ctxMenu').addEventListener('click', e => {
   const item = e.target.closest ? e.target.closest('.ctxItem') : null;
   if (!item) return;
