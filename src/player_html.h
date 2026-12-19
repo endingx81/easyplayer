@@ -1,5 +1,11 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.2: dropped files that need conversion are copied to the local
+// server first (the browser never reveals a dropped file's path);
+// the progress UI now says so plainly instead of looking like an
+// internet download, and Matroska files whose CodecIDs Chrome can
+// play (H.264/VP9/AV1 + AAC/MP3/Opus/Vorbis) skip the copy entirely
+// and play as blobs.
 // v1.1.1: drop/open plays immediately, container sniffing for dropped
 // files (an .mp4 that is really MPEG-TS must go through the server),
 // blob playback error falls back to server conversion, file
@@ -48,6 +54,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   #upWrap.open { display: block; }
   #upBarOuter { height: 10px; background: #22303f; border-radius: 5px; margin-top: 8px; }
   #upBar { height: 100%; width: 0%; background: #2dd4bf; border-radius: 5px; }
+  #upNote { margin-top: 8px; font-size: 12.5px; color: #9fb3c8; line-height: 1.55; }
   #bar { background: #111820; border-top: 1px solid #22303f; padding: 8px 14px 12px; }
   #seekRow { display: flex; align-items: center; gap: 10px; }
   #seek { flex: 1; accent-color: #2dd4bf; height: 22px; cursor: pointer; }
@@ -93,13 +100,18 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     <div id="dropHint">
       <div class="big">EasyPlayer</div>
       <div class="sub">영상 파일을 여기에 끌어다 놓거나<br>아래 <b>파일 열기</b> 버튼을 누르세요.<br>
-      어떤 포맷이든 재생되고, 크롬 실시간 자막이 한국어로 자동 번역됩니다.</div>
+      어떤 포맷이든 재생되고, 크롬 실시간 자막이 한국어로 자동 번역됩니다.<br>
+      <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</div>
     </div>
     <div id="toast"></div>
     <div id="loading"><div class="spin"></div><div id="loadingText">불러오는 중…</div></div>
-    <div id="upWrap"><div id="upText">파일 전송 중…</div>
-      <div id="upBarOuter"><div id="upBar"></div></div></div>
-    <div id="guide">
+    <div id="upWrap"><div id="upText">파일을 플레이어로 가져오는 중…</div>
+      <div id="upBarOuter"><div id="upBar"></div></div>
+      <div id="upNote">인터넷 다운로드가 아닙니다. 끌어다 놓은 파일은 브라우저가
+      파일 위치를 알려주지 않아서, 변환을 위해 내 PC 안에서 플레이어로 복사하는 중입니다.
+      <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</div></div>
+)EPHTML"
+R"EPHTML(    <div id="guide">
       <div id="guideCard">
         <h2>자동 번역 자막 처음 설정 (한 번만)</h2>
         <p>EasyPlayer는 크롬의 <b>실시간 자막 + 실시간 번역</b> 기능으로 번역 자막을 띄웁니다.
@@ -117,6 +129,9 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
         자막 상자는 마우스로 끌어 위치를 옮길 수 있습니다.</p>
         <p>파일 연결(탐색기에서 EasyPlayer로 열기)은 기본으로 꺼져 있습니다.
         원하면 아래 <b>파일 연결</b> 버튼으로 직접 켜세요. 기본 프로그램은 바뀌지 않습니다.</p>
+        <p>끌어다 놓은 파일 중 변환이 필요한 파일은, 브라우저가 파일 위치를 알려주지 않아서
+        먼저 플레이어로 복사한 뒤 재생합니다(인터넷 다운로드가 아닙니다).
+        <b>파일 열기</b> 버튼이나 탐색기에서 열면 복사 없이 바로 재생됩니다.</p>
         <p>AVI·WMV·HEVC·AC3/DTS 등 크롬이 직접 못 여는 파일은 내장 ffmpeg가
         실시간으로 변환해서 재생합니다. 오디오/자막 트랙이 여러 개면 아래 선택 상자에서 바꿀 수 있습니다.
         (이미지 자막 PGS/VobSub은 표시할 수 없습니다)</p>
@@ -386,8 +401,9 @@ $('audioSel').onchange = e => {
   playAt(nowIdx, p, !v.paused);
 };
 
-// ----- opening files -----
-const DIRECT_EXT = /\.(mp4|m4v|webm|mov|mp3|wav|ogg|oga|ogv|flac|m4a|aac|opus)$/i;
+)EPHTML"
+R"EPHTML(// ----- opening files -----
+const DIRECT_EXT = /\.(mp4|m4v|webm|mov|mkv|mka|mp3|wav|ogg|oga|ogv|flac|m4a|aac|opus)$/i;
 function uploadFile(f) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -395,7 +411,7 @@ function uploadFile(f) {
     xhr.upload.onprogress = e => {
       if (e.lengthComputable) {
         $('upWrap').classList.add('open');
-        $('upText').textContent = f.name + ' 전송 중… ' +
+        $('upText').textContent = f.name + ' 가져오는 중… ' +
           Math.round(e.loaded / e.total * 100) + '%';
         $('upBar').style.width = (e.loaded / e.total * 100) + '%';
       }
@@ -417,13 +433,33 @@ function uploadFile(f) {
 // everything else goes to the server for probing/conversion.
 async function sniffDirect(f) {
   try {
-    const buf = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
+    const buf = new Uint8Array(await f.slice(0, 524288).arrayBuffer());
     const ascii = (o, n) => String.fromCharCode(...buf.slice(o, o + n));
     if (buf[0] === 0x47 && buf[188] === 0x47 && buf[376] === 0x47)
       return false;  // MPEG-TS whatever the extension says
     if (ascii(4, 4) === 'ftyp') return true;              // MP4/MOV/M4V
-    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3)
-      return /\.webm$/i.test(f.name);                    // EBML: WebM ok, MKV probe
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+      if (/\.webm$/i.test(f.name)) return true;
+      // Matroska: the track CodecIDs are plain ASCII in the header.
+      // Play as a blob (no copy) only when every codec found is one
+      // Chrome can decode; anything unknown goes to the server so
+      // AC3/DTS/HEVC never fail silently (e.g. video with no sound).
+      let head = '';
+      for (let i = 0; i < buf.length; i += 8192)
+        head += String.fromCharCode(...buf.subarray(i, i + 8192));
+      const okV = ['V_MPEG4/ISO/AVC', 'V_VP8', 'V_VP9', 'V_AV1'];
+      const okA = ['A_AAC', 'A_MPEG/L3', 'A_OPUS', 'A_VORBIS'];
+      const bad = ['V_MPEGH', 'V_MPEG4/ISO/SP', 'V_MPEG4/ISO/ASP', 'V_MPEG2',
+                   'V_MPEG1', 'V_MS/VFW', 'V_REAL', 'V_QUICKTIME', 'V_PRORES',
+                   'A_AC3', 'A_EAC3', 'A_DTS', 'A_TRUEHD', 'A_FLAC', 'A_PCM',
+                   'A_MS/ACM', 'A_MPEG/L2', 'A_MPEG/L1'];
+      if (bad.some(c => head.includes(c))) return false;
+      const hasV = okV.some(c => head.includes(c));
+      const hasA = okA.some(c => head.includes(c));
+      f._hasSubs = head.includes('S_TEXT/') || head.includes('S_ASS') ||
+                   head.includes('S_SSA');
+      return hasV || hasA;
+    }
     if (ascii(0, 4) === 'OggS' || ascii(0, 4) === 'fLaC' ||
         ascii(0, 3) === 'ID3') return true;
     if (ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WAVE') return true;
@@ -443,10 +479,12 @@ async function addFiles(files) {
     let item = null;
     if (DIRECT_EXT.test(f.name) && await sniffDirect(f)) {
       item = { kind: 'blob', name: f.name, src: URL.createObjectURL(f), file: f };
+      if (f._hasSubs)
+        toast('내장 자막은 파일 열기 버튼으로 열면 선택할 수 있습니다', 5000);
     } else {
       // Needs probing/conversion: upload to the local server first.
       try {
-        toast(f.name + ' 분석 중…');
+        toast(f.name + ' 가져오는 중…');
         item = await uploadFile(f);
         item.kind = 'server';
       } catch (e) {

@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.1 selftest verification (no GUI)
+# EasyPlayer v1.1.2 selftest verification (no GUI)
 import json, os, subprocess, sys, time, urllib.request, urllib.error, winreg
 
 EXE = r"D:\coding\visualstudio\easyplayer\bin\Release\EasyPlayer.exe"
@@ -71,6 +71,12 @@ check("page assoc toggle + events + sniff",
       b"assocBtn" in body and b"EventSource" in body and b"sniffDirect" in body)
 check("page drop plays immediately (no queue-only path)",
       b"started = true" in body and b"nowIdx < 0" not in body)
+check("page upload wording explains local copy, not download",
+      "가져오는 중".encode() in body and
+      "인터넷 다운로드가 아닙니다".encode() in body and
+      "전송 중".encode() not in body)
+check("page matroska codec scan for copy-free drop playback",
+      b"V_MPEG4/ISO/AVC" in body and b"A_DTS" in body)
 exe_bytes = open(EXE,"rb").read()
 check("exe autoplay policy flag",
       "autoplay-policy=no-user-gesture-required".encode("utf-16le") in exe_bytes)

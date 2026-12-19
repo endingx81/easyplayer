@@ -1,4 +1,4 @@
-// EasyPlayer v1.1.1
+// EasyPlayer v1.1.2
 // Native launcher: local HTTP server + real Google Chrome in --app mode
 // with a dedicated profile, so Chrome Live Caption + Live Translate
 // shows auto-translated captions inside the player window.
@@ -1389,8 +1389,12 @@ static void HandleClient(SOCKET s) {
         long long total = atoll(HeaderValue(req, "Content-Length").c_str());
         std::wstring dest = TempDir() + L"\\" +
             std::to_wstring(g_uploadCounter++) + L"_" + name;
+        int rcvBuf = 1024 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&rcvBuf, sizeof(rcvBuf));
         HANDLE h = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                               CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                               nullptr);
         if (h == INVALID_HANDLE_VALUE || total <= 0) {
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
             SendText(s, 500, "Internal Server Error", "temp file failed", "text/plain");
@@ -1405,7 +1409,7 @@ static void HandleClient(SOCKET s) {
                       written == want;
             remain -= want;
         }
-        std::vector<char> chunk(256 * 1024);
+        std::vector<char> chunk(1024 * 1024);
         while (okWrite && remain > 0) {
             int want = (int)std::min<long long>(remain, (long long)chunk.size());
             int n = recv(s, chunk.data(), want, 0);
