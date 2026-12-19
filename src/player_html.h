@@ -74,8 +74,11 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
         <p>EasyPlayer는 크롬의 <b>실시간 자막 + 실시간 번역</b> 기능으로 번역 자막을 띄웁니다.
         처음 한 번만 아래 설정을 켜 주세요. (전용 프로필에 저장되어 다음부터는 자동으로 켜집니다)</p>
         <ol>
-          <li>크롬 주소창에 <b>chrome://settings/accessibility</b> 입력 (또는 크롬 설정 &gt; 접근성)</li>
-          <li><b>실시간 자막</b> 켜기</li>
+          <li>아래 <b>자막 설정 열기</b> 버튼을 누르면 EasyPlayer 전용 크롬 프로필의
+              접근성 설정 창이 따로 열립니다.
+              (이 플레이어 창에는 주소창이 없고, 평소 쓰는 크롬에서 설정해도
+              프로필이 달라서 적용되지 않습니다)</li>
+          <li>그 창에서 <b>실시간 자막</b> 켜기</li>
           <li><b>실시간 번역</b> 켜고, 번역 언어를 <b>한국어</b>로 선택</li>
           <li>자막 언어 관리에서 영상 언어(일본어/영어 등) <b>언어 팩 추가</b></li>
         </ol>
@@ -85,7 +88,8 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
         MP4/MKV(H.264+AAC) 파일이 가장 잘 됩니다.</p>
         <div id="guideBtns">
           <label class="chk"><input type="checkbox" id="guideNever"> 다시 보지 않기</label>
-          <button id="guideClose" class="primary">확인</button>
+          <button id="guideSettingsBtn" class="primary">자막 설정 열기</button>
+          <button id="guideClose">확인</button>
         </div>
       </div>
     </div>
@@ -105,6 +109,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
       <button id="subBtn">자막 파일</button>
       <button id="listBtn">재생목록</button>
       <button id="guideBtn">번역 설정 안내</button>
+      <button id="settingsBtn">자막 설정 열기</button>
       <span id="title"></span>
       <select id="rate">
         <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
@@ -249,6 +254,20 @@ document.addEventListener('keydown', e => {
   else if (k === 'f') toggleFs();
   else if (k === 'm') $('muteBtn').click();
 });
+
+// caption settings: the launcher opens a normal Chrome window with the
+// same dedicated profile at chrome://settings/accessibility.
+// (This --app window has no address bar, so there is no other way in.)
+function openCaptionSettings() {
+  fetch('open-caption-settings', { method: 'POST' })
+    .then(r => {
+      if (!r.ok) throw new Error(r.status);
+      toast('자막 설정 창을 열었습니다. 실시간 자막/실시간 번역 토글과 언어 팩을 확인하세요.', 6000);
+    })
+    .catch(() => toast('자막 설정 창을 열지 못했습니다. 크롬이 설치되어 있는지 확인하세요.', 6000));
+}
+$('settingsBtn').onclick = openCaptionSettings;
+$('guideSettingsBtn').onclick = openCaptionSettings;
 
 // guide overlay
 function showGuide() { $('guide').classList.add('open'); }

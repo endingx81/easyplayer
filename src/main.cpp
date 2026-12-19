@@ -30,6 +30,9 @@ static std::atomic<long long> g_lastBeat{0};   // GetTickCount64 of last heartbe
 static std::atomic<long long> g_byeAt{0};      // tick when page said bye (0 = none)
 static bool g_selfTest = false;
 static std::wstring g_selfTestInfoPath;
+static std::wstring g_chromePath;    // resolved before server starts
+static std::wstring g_profileDir;    // dedicated Chrome profile
+static std::atomic<long long> g_lastSettingsOpen{0};
 
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return "";
@@ -145,6 +148,38 @@ static void SeedProfileIfNew(const std::wstring& profileDir) {
         WriteFile(h, json, (DWORD)strlen(json), &written, nullptr);
         CloseHandle(h);
     }
+}
+
+// ---------- Caption settings window ----------
+// The player runs in Chrome --app mode (no address bar) with a dedicated
+// profile, so the user has no way to reach chrome://settings/accessibility
+// for that profile on their own. This opens a normal Chrome window with the
+// SAME dedicated profile at that one fixed settings page. The URL is
+// hard-coded here on purpose: the HTTP endpoint must never accept a URL or
+// command from the request.
+static bool OpenCaptionSettings() {
+    long long now = (long long)GetTickCount64();
+    long long last = g_lastSettingsOpen.load();
+    if (last != 0 && now - last < 2000) return true;  // double-click guard
+    std::wstring chrome = g_chromePath.empty() ? FindChrome() : g_chromePath;
+    if (chrome.empty()) return false;
+    std::wstring profile = g_profileDir.empty() ? ProfileDir() : g_profileDir;
+    SeedProfileIfNew(profile);
+    std::wstring cmd = L"\"" + chrome + L"\" --user-data-dir=\"" + profile +
+        L"\" --no-first-run --no-default-browser-check"
+        L" --new-window chrome://settings/accessibility";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        0, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    g_lastSettingsOpen = now;
+    return true;
 }
 
 // ---------- OpenWith registration (HKCU, no default-app hijack) ----------
@@ -351,6 +386,17 @@ static void HandleClient(SOCKET s) {
     } else if (sub == "/bye") {
         if (g_byeAt == 0) g_byeAt = (long long)GetTickCount64();
         SendText(s, 200, "OK", "bye", "text/plain");
+    } else if (sub == "/open-caption-settings") {
+        // Token already verified above. POST only, fixed target page only:
+        // no URL/command parameters are read from the request at all.
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else if (OpenCaptionSettings()) {
+            SendText(s, 200, "OK", "{\"ok\":true}", "application/json; charset=utf-8");
+        } else {
+            SendText(s, 500, "Internal Server Error", "{\"ok\":false}",
+                     "application/json; charset=utf-8");
+        }
     } else if (sub.rfind("/media/", 0) == 0) {
         size_t idx = (size_t)strtoull(sub.c_str() + 7, nullptr, 10);
         ServeMedia(s, idx, HeaderValue(req, "Range"), headOnly);
@@ -414,6 +460,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (IsMediaExt(a) && FileExistsW(a)) g_files.push_back(a);
     }
 
+    g_chromePath = FindChrome();
+    g_profileDir = ProfileDir();
     g_token = MakeToken();
     int port = 0;
     SOCKET server = StartServer(port);
@@ -445,7 +493,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     } else {
         RegisterOpenWith();
-        std::wstring chrome = FindChrome();
+        std::wstring chrome = g_chromePath;
         if (chrome.empty()) {
             MessageBoxW(nullptr,
                 L"Google Chrome을 찾을 수 없습니다.\n\n"
@@ -455,7 +503,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 L"EasyPlayer - 크롬이 필요합니다", MB_OK | MB_ICONWARNING);
             return 2;
         }
-        std::wstring profile = ProfileDir();
+        std::wstring profile = g_profileDir;
         SeedProfileIfNew(profile);
         std::wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/" +
                            Utf8ToWide(g_token) + L"/";
