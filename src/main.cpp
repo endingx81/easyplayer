@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.14";
+static const wchar_t* kAppVersion = L"2.0.15";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -407,9 +407,16 @@ struct Settings {
     int brightness = 0;        // -100..100 (mpv)
     int contrast = 0;
     int saturation = 0;
+    int gamma = 0;             // -100..100 (mpv)
+    bool flipH = false;        // 좌우 반전 (vf hflip)
+    bool flipV = false;        // 상하 반전 (vf vflip)
+    bool deinterlace = false;
+    int toneMapping = 0;       // HDR: 0 auto 1 clip 2 mobius 3 hable 4 reinhard
     // 소리
     bool loudnorm = true;      // ffmpeg loudnorm for the Chrome audio stream
     int audioDelayMs = 0;      // -2000..2000, positive = audio later
+    int eqPreset = 0;          // 0 off, 1 bass, 2 treble, 3 voice, 4 rock
+    int channelMix = 0;        // 0 original, 1 mono mix, 2 swap L/R
     // 자막 (내장)
     bool subAutoLoad = true;   // same-name subtitle file auto-load
     int subFontSize = 55;      // mpv sub-font-size
@@ -500,8 +507,15 @@ static void LoadSettings() {
     g_set.brightness = std::clamp(getI("brightness", 0), -100, 100);
     g_set.contrast = std::clamp(getI("contrast", 0), -100, 100);
     g_set.saturation = std::clamp(getI("saturation", 0), -100, 100);
+    g_set.gamma = std::clamp(getI("gamma", 0), -100, 100);
+    g_set.flipH = getB("flipH", false);
+    g_set.flipV = getB("flipV", false);
+    g_set.deinterlace = getB("deinterlace", false);
+    g_set.toneMapping = std::clamp(getI("toneMapping", 0), 0, 4);
     g_set.loudnorm = getB("loudnorm", true);
     g_set.audioDelayMs = std::clamp(getI("audioDelayMs", 0), -2000, 2000);
+    g_set.eqPreset = std::clamp(getI("eqPreset", 0), 0, 4);
+    g_set.channelMix = std::clamp(getI("channelMix", 0), 0, 2);
     g_set.subAutoLoad = getB("subAutoLoad", true);
     g_set.subFontSize = std::clamp(getI("subFontSize", 55), 20, 100);
     g_set.subPos = std::clamp(getI("subPos", 100), 50, 110);
@@ -587,8 +601,15 @@ static void SaveSettings() {
     integer("brightness", g_set.brightness);
     integer("contrast", g_set.contrast);
     integer("saturation", g_set.saturation);
+    integer("gamma", g_set.gamma);
+    boolean("flipH", g_set.flipH);
+    boolean("flipV", g_set.flipV);
+    boolean("deinterlace", g_set.deinterlace);
+    integer("toneMapping", g_set.toneMapping);
     boolean("loudnorm", g_set.loudnorm);
     integer("audioDelayMs", g_set.audioDelayMs);
+    integer("eqPreset", g_set.eqPreset);
+    integer("channelMix", g_set.channelMix);
     boolean("subAutoLoad", g_set.subAutoLoad);
     integer("subFontSize", g_set.subFontSize);
     integer("subPos", g_set.subPos);
@@ -907,6 +928,42 @@ static std::string GetQueryParam(const std::string& path, const std::string& key
     return path.substr(p, e == std::string::npos ? std::string::npos : e - p);
 }
 
+// Equalizer / channel-mix filters (v2.0.15). The same ffmpeg filter
+// syntax is used for the Chrome audio stream (-af) and for native
+// playback (mpv af=lavfi=[...]), so both sound outputs match.
+static std::string EqFilter(int preset) {
+    auto band = [](int f, int g) {
+        return "equalizer=f=" + std::to_string(f) +
+               ":width_type=o:width=2:g=" + std::to_string(g);
+    };
+    switch (preset) {
+    case 1: return band(60, 8) + "," + band(150, 5);            // 저음 강조
+    case 2: return band(6000, 6) + "," + band(12000, 8);        // 고음 강조
+    case 3: return band(300, -3) + "," + band(3000, 6) + "," +
+                   band(6000, 4);                                // 음성 선명
+    case 4: return band(60, 6) + "," + band(400, -3) + "," +
+                   band(6000, 5);                                // 록
+    default: return "";
+    }
+}
+static std::string ChannelFilter(int mix) {
+    if (mix == 1) return "pan=mono|c0=0.5*c0+0.5*c1";
+    if (mix == 2) return "pan=stereo|c0=c1|c1=c0";
+    return "";
+}
+static std::string AudioFilterChain(bool includeLoudnorm) {
+    std::string chain;
+    auto add = [&](const std::string& f) {
+        if (f.empty()) return;
+        if (!chain.empty()) chain += ",";
+        chain += f;
+    };
+    add(EqFilter(g_set.eqPreset));
+    add(ChannelFilter(g_set.channelMix));
+    if (includeLoudnorm && g_set.loudnorm)
+        add("loudnorm=I=-16:TP=-1.5:LRA=11");
+    return chain;
+}
 // Stream audio-only MP3 from ffmpeg (loudnorm) starting at `start` seconds.
 // Loudness normalization is always applied: quiet sources (-37 LUFS class)
 // are not recognized by Live Caption at all (measured 2026-12-20).
@@ -931,8 +988,11 @@ static void ServeAudio(SOCKET s, double start) {
     if (ffIndex >= 0) cmd += L" -map 0:" + std::to_wstring(ffIndex);
     // loudnorm can be turned off in settings (소리 tab); quiet sources
     // then may not be recognized by Live Caption at all (see above).
-    if (g_set.loudnorm) cmd += L" -af loudnorm=I=-16:TP=-1.5:LRA=11";
-    cmd += L" -ac 2 -ar 48000 -c:a libmp3lame -b:a 192k -f mp3 -";
+    // EQ/channel-mix ride the same chain so Chrome sound matches native.
+    std::string chain = AudioFilterChain(true);
+    if (!chain.empty()) cmd += L" -af " + Utf8ToWide(chain);
+    cmd += (g_set.channelMix == 1 ? L" -ac 1" : L" -ac 2");
+    cmd += L" -ar 48000 -c:a libmp3lame -b:a 192k -f mp3 -";
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
@@ -3021,6 +3081,23 @@ static void ApplyMpvSettings() {
     g_mpv.SetProp("contrast", b);
     snprintf(b, sizeof b, "%d", g_set.saturation);
     g_mpv.SetProp("saturation", b);
+    snprintf(b, sizeof b, "%d", g_set.gamma);
+    g_mpv.SetProp("gamma", b);
+    {
+        std::string vf;
+        if (g_set.flipH) vf += "hflip";
+        if (g_set.flipV) vf += (vf.empty() ? "" : ",") + std::string("vflip");
+        g_mpv.SetProp("vf", vf);
+    }
+    g_mpv.SetProp("deinterlace", g_set.deinterlace ? "yes" : "no");
+    static const char* kTone[] = {"auto", "clip", "mobius", "hable",
+                                  "reinhard"};
+    g_mpv.SetProp("tone-mapping",
+                  kTone[std::clamp(g_set.toneMapping, 0, 4)]);
+    {
+        std::string chain = AudioFilterChain(false);
+        g_mpv.SetProp("af", chain.empty() ? "" : "lavfi=[" + chain + "]");
+    }
     // 내장 자막 스타일/지연
     snprintf(b, sizeof b, "%d", g_set.subFontSize);
     g_mpv.SetProp("sub-font-size", b);
@@ -3121,6 +3198,7 @@ static std::wstring TrackLabel(const Track& t) {
 static void ApplySubtitleSelection() {
     if (!g_set.ccOn) {
         g_mpv.SetProp("sid", "no");
+        g_mpv.SetProp("secondary-sid", "no");  // 이중 자막도 같이 끔
         return;
     }
     std::wstring file;
@@ -3785,11 +3863,17 @@ enum {
     ID_MENU_AUDIO_DELAY_DOWN, ID_MENU_AUDIO_DELAY_UP,
     ID_MENU_AUDIO_DELAY_RESET,
     ID_MENU_HOTKEYS, ID_MENU_FILE_INFO,
+    ID_MENU_FLIP_H, ID_MENU_FLIP_V, ID_MENU_DEINTERLACE,
+    ID_MENU_SHOT_SUB, ID_MENU_SHOT_VIDEO, ID_MENU_SHOT_FOLDER,
+    ID_MENU_SECONDARY_OFF,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
     ID_THEME_BASE = 3550, ID_WHISPER_MODEL_BASE = 3560,
-    ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700
+    ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700,
+    ID_EQ_BASE = 3730, ID_CHANNEL_BASE = 3740, ID_TONE_BASE = 3750,
+    ID_COLOR_PRESET_BASE = 3760, ID_SUBSTYLE_BASE = 3770,
+    ID_SECONDARY_BASE = 3780
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -7248,7 +7332,9 @@ static void StopPlayback() {
 // 화면 캡처: current frame as PNG via mpv screenshot-to-file.
 // "subtitles" includes the embedded subtitle; if that fails (no VO,
 // e.g. selftest vo=null) retry with the raw video frame.
-static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath) {
+static std::wstring g_lastCaptureDir;
+static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath,
+                                int mode = 0) {  // 0 자막 포함, 1 영상만 원본
     if (!HasFileNow() || !g_mpv.h) return false;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -7271,29 +7357,46 @@ static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath) 
                                     &fad) &&
                (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0);
     };
-    if (tryShot("subtitles") || tryShot("video")) {
+    bool ok = mode == 1 ? tryShot("video")
+                        : (tryShot("subtitles") || tryShot("video"));
+    if (ok) {
         outPath = path;
+        g_lastCaptureDir = dir;
         return true;
     }
     DeleteFileW(path.c_str());
     return false;
 }
-static void CaptureScreenshot() {
+static std::wstring PicturesDir() {
     wchar_t pics[MAX_PATH] = {};
-    std::wstring dir;
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYPICTURES, nullptr, 0,
                                    pics)) &&
         pics[0])
-        dir = pics;
+        return pics;
+    return L"";
+}
+static void CaptureScreenshot(int mode = 0) {
+    std::wstring dir = PicturesDir();
     std::wstring file;
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
     std::wstring out;
-    if ((!dir.empty() && CaptureScreenshotTo(dir, out)) ||
-        (!file.empty() && CaptureScreenshotTo(DirName(file), out))) {
-        SetStatusNote(L"화면 캡처 저장: " + out);
+    if ((!dir.empty() && CaptureScreenshotTo(dir, out, mode)) ||
+        (!file.empty() && CaptureScreenshotTo(DirName(file), out, mode))) {
+        SetStatusNote(std::wstring(mode == 1 ? L"영상만 원본 크기 캡처 저장: "
+                                             : L"화면 캡처 저장: ") + out);
     } else {
         SetStatusNote(L"화면 캡처 실패 (저장할 영상 프레임이 없습니다)");
     }
+}
+static void OpenCaptureFolder() {
+    std::wstring dir = !g_lastCaptureDir.empty() ? g_lastCaptureDir
+                                                  : PicturesDir();
+    if (dir.empty() ||
+        (INT_PTR)ShellExecuteW(g_main, L"open", dir.c_str(), nullptr,
+                               nullptr, SW_SHOWNORMAL) <= 32)
+        SetStatusNote(L"캡처 폴더를 열지 못했습니다: " + dir);
+    else
+        SetStatusNote(L"캡처 폴더 열기: " + dir);
 }
 static void OpenFolderDialog() {
     BROWSEINFOW bi{};
@@ -7585,18 +7688,66 @@ static HMENU BuildRotateMenu() {
     }
     return m;
 }
+static const wchar_t* kColorPresetLabels[] = {
+    L"원본", L"선명하게", L"영화", L"밝게", L"흑백"};
+static const int kColorPresets[][4] = {  // 밝기/대비/채도/감마
+    {0, 0, 0, 0}, {0, 15, 25, 0}, {-5, 10, -10, 5},
+    {20, -5, 5, 10}, {0, 10, -100, 0}};
+static int CurrentColorPreset() {
+    for (int i = 0; i < 5; i++)
+        if (g_set.brightness == kColorPresets[i][0] &&
+            g_set.contrast == kColorPresets[i][1] &&
+            g_set.saturation == kColorPresets[i][2] &&
+            g_set.gamma == kColorPresets[i][3])
+            return i;
+    return -1;
+}
 static HMENU BuildVideoMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAspectMenu(), L"화면 비율");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRotateMenu(), L"회전");
+    {
+        HMENU f = CreatePopupMenu();
+        AppendMenuW(f, MF_STRING | (g_set.flipH ? MF_CHECKED : 0),
+                    ID_MENU_FLIP_H, L"좌우 반전");
+        AppendMenuW(f, MF_STRING | (g_set.flipV ? MF_CHECKED : 0),
+                    ID_MENU_FLIP_V, L"상하 반전");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)f, L"반전");
+    }
+    {
+        HMENU c = CreatePopupMenu();
+        int cur = CurrentColorPreset();
+        for (int i = 0; i < 5; i++)
+            AppendMenuW(c, MF_STRING | (cur == i ? MF_CHECKED : 0),
+                        ID_COLOR_PRESET_BASE + i, kColorPresetLabels[i]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)c, L"색상 프리셋");
+    }
+    AppendMenuW(m, MF_STRING | (g_set.deinterlace ? MF_CHECKED : 0),
+                ID_MENU_DEINTERLACE, L"디인터레이스");
+    {
+        static const wchar_t* labels[] = {
+            L"자동", L"끄기 (clip)", L"부드럽게 (mobius)",
+            L"영화처럼 (hable)", L"밝게 (reinhard)"};
+        HMENU t = CreatePopupMenu();
+        for (int i = 0; i < 5; i++)
+            AppendMenuW(t, MF_STRING | (g_set.toneMapping == i ? MF_CHECKED : 0),
+                        ID_TONE_BASE + i, labels[i]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)t, L"HDR 톤매핑");
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_fullscreen ? MF_CHECKED : 0),
                 ID_MENU_FULL, L"전체화면\tEnter");
     RefreshTracks();
     bool hasVideo = false;
     for (auto& t : g_tracks) if (t.type == "video") hasVideo = true;
-    AppendMenuW(m, MF_STRING | (HasFileNow() && hasVideo ? 0 : MF_GRAYED),
-                ID_MENU_SCREENSHOT, L"화면 캡처 (PNG 저장)");
+    {
+        HMENU shot = CreatePopupMenu();
+        UINT f = MF_STRING | (HasFileNow() && hasVideo ? 0 : MF_GRAYED);
+        AppendMenuW(shot, f, ID_MENU_SHOT_SUB, L"자막 포함 캡처 (PNG)");
+        AppendMenuW(shot, f, ID_MENU_SHOT_VIDEO, L"영상만 원본 크기 캡처 (PNG)");
+        AppendMenuW(shot, MF_STRING, ID_MENU_SHOT_FOLDER, L"캡처 폴더 열기");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)shot, L"화면 캡처");
+    }
     return m;
 }
 static HMENU BuildSoundOutputMenu() {
@@ -7627,6 +7778,24 @@ static HMENU BuildSoundMenu() {
         wchar_t label[96];
         swprintf(label, 96, L"오디오 지연 (현재 %+dms)", g_set.audioDelayMs);
         AppendMenuW(m, MF_POPUP, (UINT_PTR)d, label);
+    }
+    {
+        static const wchar_t* labels[] = {L"끄기", L"저음 강조", L"고음 강조",
+                                          L"음성 선명", L"록"};
+        HMENU e = CreatePopupMenu();
+        for (int i = 0; i < 5; i++)
+            AppendMenuW(e, MF_STRING | (g_set.eqPreset == i ? MF_CHECKED : 0),
+                        ID_EQ_BASE + i, labels[i]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)e, L"이퀄라이저");
+    }
+    {
+        static const wchar_t* labels[] = {L"원본 (스테레오)", L"모노로 합치기",
+                                          L"좌우 바꾸기"};
+        HMENU c = CreatePopupMenu();
+        for (int i = 0; i < 3; i++)
+            AppendMenuW(c, MF_STRING | (g_set.channelMix == i ? MF_CHECKED : 0),
+                        ID_CHANNEL_BASE + i, labels[i]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)c, L"채널");
     }
     return m;
 }
@@ -7677,6 +7846,37 @@ static HMENU BuildCaptionMenu() {
                 ID_MENU_SUB_PREV, L"이전 대사\tShift+←");
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
                 ID_MENU_SUB_NEXT, L"다음 대사\tShift+→");
+    {
+        // 이중 자막: 보조 트랙을 주 자막과 함께 표시 (mpv secondary-sid)
+        RefreshTracks();
+        HMENU sec = CreatePopupMenu();
+        std::string curSec = g_mpv.GetString("secondary-sid");
+        AppendMenuW(sec, MF_STRING |
+                             ((curSec.empty() || curSec == "no")
+                                  ? MF_CHECKED : 0),
+                    ID_MENU_SECONDARY_OFF, L"끄기");
+        int idx = 0;
+        for (auto& t : g_tracks) {
+            if (t.type != "sub") continue;
+            AppendMenuW(sec, MF_STRING |
+                                 (curSec == std::to_string(t.id)
+                                      ? MF_CHECKED : 0),
+                        ID_SECONDARY_BASE + idx, TrackLabel(t).c_str());
+            idx++;
+        }
+        if (idx == 0)
+            AppendMenuW(sec, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sec, L"이중 자막 (보조 자막)");
+    }
+    {
+        static const wchar_t* labels[] = {
+            L"기본 (흰색·보통 크기)", L"크게·노란색", L"작게",
+            L"위쪽에 표시"};
+        HMENU st = CreatePopupMenu();
+        for (int i = 0; i < 4; i++)
+            AppendMenuW(st, MF_STRING, ID_SUBSTYLE_BASE + i, labels[i]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)st, L"자막 스타일 프리셋");
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
     return m;
@@ -7789,6 +7989,77 @@ static void HandleMenuCommand(int id) {
         GoChapter(id - ID_CHAPTER_BASE);
         return;
     }
+    if (id >= ID_EQ_BASE && id < ID_EQ_BASE + 5) {
+        g_set.eqPreset = id - ID_EQ_BASE;
+        SaveSettings();
+        ApplyMpvSettings();
+        if (HasFileNow())
+            SendLoadCmd(g_mpv.GetDouble("time-pos", 0),
+                        !g_mpv.GetFlag("pause", false));
+        static const wchar_t* labels[] = {L"끄기", L"저음 강조", L"고음 강조",
+                                          L"음성 선명", L"록"};
+        SetStatusNote(std::wstring(L"이퀄라이저: ") + labels[g_set.eqPreset]);
+        return;
+    }
+    if (id >= ID_CHANNEL_BASE && id < ID_CHANNEL_BASE + 3) {
+        g_set.channelMix = id - ID_CHANNEL_BASE;
+        SaveSettings();
+        ApplyMpvSettings();
+        if (HasFileNow())
+            SendLoadCmd(g_mpv.GetDouble("time-pos", 0),
+                        !g_mpv.GetFlag("pause", false));
+        static const wchar_t* labels[] = {L"원본 (스테레오)",
+                                          L"모노로 합치기", L"좌우 바꾸기"};
+        SetStatusNote(std::wstring(L"채널: ") + labels[g_set.channelMix]);
+        return;
+    }
+    if (id >= ID_TONE_BASE && id < ID_TONE_BASE + 5) {
+        g_set.toneMapping = id - ID_TONE_BASE;
+        SaveSettings();
+        ApplyMpvSettings();
+        SetStatusNote(L"HDR 톤매핑 변경 (HDR 영상에서 차이 확인)");
+        return;
+    }
+    if (id >= ID_COLOR_PRESET_BASE && id < ID_COLOR_PRESET_BASE + 5) {
+        int i = id - ID_COLOR_PRESET_BASE;
+        g_set.brightness = kColorPresets[i][0];
+        g_set.contrast = kColorPresets[i][1];
+        g_set.saturation = kColorPresets[i][2];
+        g_set.gamma = kColorPresets[i][3];
+        SaveSettings();
+        ApplyMpvSettings();
+        SetStatusNote(std::wstring(L"색상 프리셋: ") +
+                      kColorPresetLabels[i]);
+        return;
+    }
+    if (id >= ID_SUBSTYLE_BASE && id < ID_SUBSTYLE_BASE + 4) {
+        // 크기/색/위치 프리셋 (설정 자막 탭과 같은 값)
+        static const int presets[][3] = {  // 크기/색/위치
+            {55, 0, 100}, {75, 1, 100}, {40, 0, 100}, {55, 0, 75}};
+        int i = id - ID_SUBSTYLE_BASE;
+        g_set.subFontSize = presets[i][0];
+        g_set.subColor = presets[i][1];
+        g_set.subPos = presets[i][2];
+        SaveSettings();
+        ApplyMpvSettings();
+        SetStatusNote(L"자막 스타일 프리셋 적용");
+        return;
+    }
+    if (id >= ID_SECONDARY_BASE && id < ID_SECONDARY_BASE + 100) {
+        int want = id - ID_SECONDARY_BASE, idx = 0;
+        for (auto& t : g_tracks) {
+            if (t.type != "sub") continue;
+            if (idx++ == want) {
+                g_set.ccOn = true;
+                SaveSettings();
+                g_mpv.SetProp("secondary-sid", std::to_string(t.id));
+                g_mpv.SetProp("secondary-sub-visibility", "yes");
+                SetStatusNote(L"이중 자막: " + TrackLabel(t));
+                return;
+            }
+        }
+        return;
+    }
     if (id >= ID_BOOKMARK_BASE && id < ID_BOOKMARK_BASE + 30) {
         GoBookmark(id - ID_BOOKMARK_BASE);
         return;
@@ -7826,7 +8097,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_STOP: StopPlayback(); break;
     case ID_MENU_BACK: SeekRel(-g_set.skipSec); break;
     case ID_MENU_FWD: SeekRel(g_set.skipSec); break;
-    case ID_MENU_SCREENSHOT: CaptureScreenshot(); break;
+    case ID_MENU_SCREENSHOT: CaptureScreenshot(0); break;
     case ID_MENU_MUTE: ToggleMute(); break;
     case ID_MENU_PLAYLIST: TogglePlaylistWindow(); break;
     case ID_MENU_FULL: SetFullscreen(!g_fullscreen); break;
@@ -7864,6 +8135,29 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_AUDIO_DELAY_UP: AdjustAudioDelay(100); break;
     case ID_MENU_AUDIO_DELAY_RESET: AdjustAudioDelay(-g_set.audioDelayMs); break;
     case ID_MENU_HOTKEYS: ShowHotkeys(); break;
+    case ID_MENU_FLIP_H:
+        g_set.flipH = !g_set.flipH;
+        SaveSettings(); ApplyMpvSettings();
+        SetStatusNote(g_set.flipH ? L"좌우 반전 켜짐" : L"좌우 반전 꺼짐");
+        break;
+    case ID_MENU_FLIP_V:
+        g_set.flipV = !g_set.flipV;
+        SaveSettings(); ApplyMpvSettings();
+        SetStatusNote(g_set.flipV ? L"상하 반전 켜짐" : L"상하 반전 꺼짐");
+        break;
+    case ID_MENU_DEINTERLACE:
+        g_set.deinterlace = !g_set.deinterlace;
+        SaveSettings(); ApplyMpvSettings();
+        SetStatusNote(g_set.deinterlace ? L"디인터레이스 켜짐"
+                                        : L"디인터레이스 꺼짐");
+        break;
+    case ID_MENU_SHOT_SUB: CaptureScreenshot(0); break;
+    case ID_MENU_SHOT_VIDEO: CaptureScreenshot(1); break;
+    case ID_MENU_SHOT_FOLDER: OpenCaptureFolder(); break;
+    case ID_MENU_SECONDARY_OFF:
+        g_mpv.SetProp("secondary-sid", "no");
+        SetStatusNote(L"이중 자막 끄기");
+        break;
     case ID_MENU_FILE_INFO: ShowFileInfo(); break;
     }
 }
@@ -8104,7 +8398,9 @@ enum {
     SID_UPDATE_INSTALL,
     SID_SUB_TR_SOURCE, SID_SUB_TRANSLATE,  // after assoc bases (4100/4200)
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
-    SID_WHISPER_GENERATE, SID_SUB_FORMAT
+    SID_WHISPER_GENERATE, SID_SUB_FORMAT,
+    SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
+    SID_EQ, SID_CHANNEL
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -8123,6 +8419,9 @@ struct SetCtls {
     HWND aspect = nullptr, rotation = nullptr;
     HWND bright = nullptr, contrast = nullptr, saturation = nullptr;
     HWND brightVal = nullptr, contrastVal = nullptr, saturationVal = nullptr;
+    HWND gamma = nullptr, gammaVal = nullptr;
+    HWND flipH = nullptr, flipV = nullptr, deinterlace = nullptr;
+    HWND tone = nullptr, eq = nullptr, channel = nullptr;
     HWND sound = nullptr, loudnorm = nullptr;
     HWND audioDelay = nullptr, audioDelayVal = nullptr;
     HWND cc = nullptr, subAuto = nullptr;
@@ -8223,6 +8522,7 @@ static void UpdateSliderLabels() {
     setVal(g_ctl.brightVal, g_ctl.bright, L"");
     setVal(g_ctl.contrastVal, g_ctl.contrast, L"");
     setVal(g_ctl.saturationVal, g_ctl.saturation, L"");
+    setVal(g_ctl.gammaVal, g_ctl.gamma, L"");
     setVal(g_ctl.audioDelayVal, g_ctl.audioDelay, L" ms");
     setVal(g_ctl.subSizeVal, g_ctl.subSize, L"");
     setVal(g_ctl.subPosVal, g_ctl.subPos, L"");
@@ -8259,6 +8559,13 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.brightness = CtlSlider(g_ctl.bright, d.brightness);
     d.contrast = CtlSlider(g_ctl.contrast, d.contrast);
     d.saturation = CtlSlider(g_ctl.saturation, d.saturation);
+    d.gamma = CtlSlider(g_ctl.gamma, d.gamma);
+    d.flipH = CtlChecked(g_ctl.flipH);
+    d.flipV = CtlChecked(g_ctl.flipV);
+    d.deinterlace = CtlChecked(g_ctl.deinterlace);
+    d.toneMapping = CtlSel(g_ctl.tone, d.toneMapping);
+    d.eqPreset = CtlSel(g_ctl.eq, d.eqPreset);
+    d.channelMix = CtlSel(g_ctl.channel, d.channelMix);
     d.soundOutput = CtlSel(g_ctl.sound, d.soundOutput);
     d.loudnorm = CtlChecked(g_ctl.loudnorm);
     d.audioDelayMs = CtlSlider(g_ctl.audioDelay, d.audioDelayMs);
@@ -8338,7 +8645,9 @@ static void ApplySettingsDraft(const Settings& draft,
     bool hasFile;
     { std::lock_guard<std::mutex> lk(g_st.mu); hasFile = g_st.hasFile; }
     if (hasFile && (d.loudnorm != old.loudnorm ||
-                    d.audioDelayMs != old.audioDelayMs)) {
+                    d.audioDelayMs != old.audioDelayMs ||
+                    d.eqPreset != old.eqPreset ||
+                    d.channelMix != old.channelMix)) {
         // Restart the Chrome stream so the new filter/delay applies now
         // instead of at the next file.
         SendLoadCmd(g_mpv.GetDouble("time-pos", 0),
@@ -8529,11 +8838,27 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.saturation = slider(2, L"채도:", y, -100, 100,
                                       g_set.saturation, SID_SATURATION,
                                       g_ctl.saturationVal);
-            y += 52;
+            y += 40;
+            g_ctl.gamma = slider(2, L"감마:", y, -100, 100, g_set.gamma,
+                                 SID_GAMMA, g_ctl.gammaVal);
+            y += 40;
+            g_ctl.flipH = check(2, L"좌우 반전", y, g_set.flipH, SID_FLIP_H);
+            y += 30;
+            g_ctl.flipV = check(2, L"상하 반전", y, g_set.flipV, SID_FLIP_V);
+            y += 30;
+            g_ctl.deinterlace = check(2, L"디인터레이스 (방송/캠코더 영상)",
+                                      y, g_set.deinterlace, SID_DEINTERLACE);
+            y += 36;
+            g_ctl.tone = combo(2, L"HDR 톤매핑:", y,
+                {L"자동", L"끄기 (clip)", L"부드럽게 (mobius)",
+                 L"영화처럼 (hable)", L"밝게 (reinhard)"},
+                g_set.toneMapping, SID_TONE);
+            y += 48;
             button(2, L"영상 설정 초기화", IX, y, 180, SID_VIDEO_RESET);
             y += 44;
             note(2, L"초기화는 이 창의 값만 되돌립니다. 확인을 눌러야 "
-                    L"재생 중인 영상에 적용됩니다.", y);
+                    L"재생 중인 영상에 적용됩니다. 색상 프리셋은 우클릭 "
+                    L"영상 메뉴에도 있습니다.", y);
         }
         // ---- 3 소리 ----
         group(3);
@@ -8551,6 +8876,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.audioDelay = slider(3, L"오디오 지연:", y, -2000, 2000,
                                       g_set.audioDelayMs, SID_AUDIO_DELAY,
                                       g_ctl.audioDelayVal);
+            y += 44;
+            g_ctl.eq = combo(3, L"이퀄라이저:", y,
+                {L"끄기", L"저음 강조", L"고음 강조", L"음성 선명", L"록"},
+                g_set.eqPreset, SID_EQ);
+            y += 40;
+            g_ctl.channel = combo(3, L"채널:", y,
+                {L"원본 (스테레오)", L"모노로 합치기", L"좌우 바꾸기"},
+                g_set.channelMix, SID_CHANNEL);
             y += 44;
             note(3, L"양수면 소리가 영상보다 늦게, 음수면 먼저 나옵니다. "
                     L"크롬 소리와 플레이어 소리 모두에 적용됩니다. "
@@ -8853,6 +9186,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SendMessageW(g_ctl.bright, TBM_SETPOS, TRUE, 0);
             SendMessageW(g_ctl.contrast, TBM_SETPOS, TRUE, 0);
             SendMessageW(g_ctl.saturation, TBM_SETPOS, TRUE, 0);
+            if (g_ctl.gamma) SendMessageW(g_ctl.gamma, TBM_SETPOS, TRUE, 0);
+            if (g_ctl.flipH) SendMessageW(g_ctl.flipH, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (g_ctl.flipV) SendMessageW(g_ctl.flipV, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (g_ctl.deinterlace) SendMessageW(g_ctl.deinterlace, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (g_ctl.tone) SendMessageW(g_ctl.tone, CB_SETCURSEL, 0, 0);
             UpdateSliderLabels();
         } else if (id == SID_ASSOC_VIDEO_ALL || id == SID_ASSOC_VIDEO_NONE ||
                    id == SID_ASSOC_AUDIO_ALL || id == SID_ASSOC_AUDIO_NONE) {
@@ -9707,7 +10045,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.14", std::wstring(kAppVersion) == L"2.0.14",
+    all &= check("version is 2.0.15", std::wstring(kAppVersion) == L"2.0.15",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -9718,6 +10056,8 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.resumePos = false; g_set.repeatMode = 2;
         g_set.aspectMode = 1; g_set.rotation = 90;
         g_set.brightness = 20; g_set.contrast = -10; g_set.saturation = 15;
+        g_set.gamma = 7; g_set.flipH = true; g_set.deinterlace = true;
+        g_set.toneMapping = 2; g_set.eqPreset = 3; g_set.channelMix = 1;
         g_set.loudnorm = false; g_set.audioDelayMs = 300;
         g_set.subAutoLoad = false; g_set.subFontSize = 70; g_set.subPos = 90;
         g_set.subColor = 1; g_set.subDelayMs = 250;
@@ -9745,7 +10085,10 @@ static int RunSelfTest(const std::wstring& file) {
                      !g_set.resumePos && g_set.repeatMode == 2 &&
                      g_set.aspectMode == 1 && g_set.rotation == 90 &&
                      g_set.brightness == 20 && g_set.contrast == -10 &&
-                     g_set.saturation == 15 && !g_set.loudnorm &&
+                     g_set.saturation == 15 && g_set.gamma == 7 &&
+                     g_set.flipH && !g_set.flipV && g_set.deinterlace &&
+                     g_set.toneMapping == 2 && g_set.eqPreset == 3 &&
+                     g_set.channelMix == 1 && !g_set.loudnorm &&
                      g_set.audioDelayMs == 300 && !g_set.subAutoLoad &&
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
@@ -10534,7 +10877,7 @@ static int RunSelfTest(const std::wstring& file) {
             const MItem* mute = findId(ID_MENU_MUTE);
             const MItem* play = findId(ID_MENU_PLAY);
             const MItem* back = findId(ID_MENU_BACK);
-            const MItem* shot = findId(ID_MENU_SCREENSHOT);
+            const MItem* shot = findId(ID_MENU_SHOT_SUB);
             const MItem* recent = findId(ID_RECENT_BASE);
             const MItem* delay = findText(L"자막 지연");
             const MItem* subTr = findId(ID_MENU_SUB_TRANSLATE);
@@ -10606,7 +10949,12 @@ static int RunSelfTest(const std::wstring& file) {
                 findId(ID_MENU_SPEED_UP) && findId(ID_MENU_BOOKMARK_ADD) &&
                 findId(ID_MENU_SUB_NEXT) && findId(ID_MENU_HOTKEYS) &&
                 findId(ID_MENU_FILE_INFO) && findText(L"챕터") &&
-                findText(L"구간 반복") && findText(L"북마크");
+                findText(L"구간 반복") && findText(L"북마크") &&
+                findId(ID_MENU_FLIP_H) && findId(ID_MENU_DEINTERLACE) &&
+                findId(ID_EQ_BASE) && findId(ID_CHANNEL_BASE) &&
+                findId(ID_TONE_BASE) && findId(ID_COLOR_PRESET_BASE) &&
+                findId(ID_SUBSTYLE_BASE) && findId(ID_MENU_SECONDARY_OFF) &&
+                findText(L"이중 자막") && findText(L"이퀄라이저");
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
                      WideToUtf8(top).c_str(), items.size(), subIdx,
@@ -10784,6 +11132,76 @@ static int RunSelfTest(const std::wstring& file) {
                              rateOk && abOk && bmOk && chOk && frameOk &&
                                  textOk,
                              vb);
+            }
+            // v2.0.15 video/sound/subtitle: flip/deinterlace/tone/EQ/
+            // channel/color preset/style preset/secondary/capture mode.
+            {
+                HandleMenuCommand(ID_MENU_FLIP_H);
+                bool flipOk = g_set.flipH &&
+                              g_mpv.GetString("vf").find("hflip") !=
+                                  std::string::npos;
+                HandleMenuCommand(ID_MENU_FLIP_H);
+                flipOk = flipOk && !g_set.flipH;
+                HandleMenuCommand(ID_MENU_DEINTERLACE);
+                bool deintOk = g_set.deinterlace &&
+                               g_mpv.GetFlag("deinterlace", false);
+                HandleMenuCommand(ID_MENU_DEINTERLACE);
+                HandleMenuCommand(ID_TONE_BASE + 2);
+                bool toneOk = g_set.toneMapping == 2 &&
+                              g_mpv.GetString("tone-mapping") == "mobius";
+                HandleMenuCommand(ID_TONE_BASE + 0);
+                HandleMenuCommand(ID_COLOR_PRESET_BASE + 4);  // 흑백
+                bool colorOk = g_set.saturation == -100 &&
+                               CurrentColorPreset() == 4 &&
+                               std::fabs(g_mpv.GetDouble("saturation", 0) +
+                                         100) < 0.5;
+                HandleMenuCommand(ID_COLOR_PRESET_BASE + 0);
+                colorOk = colorOk && CurrentColorPreset() == 0;
+                HandleMenuCommand(ID_EQ_BASE + 1);
+                bool eqOk = g_set.eqPreset == 1 &&
+                            EqFilter(1).find("equalizer=f=60") == 0 &&
+                            AudioFilterChain(true).find("loudnorm") !=
+                                std::string::npos &&
+                            g_mpv.GetString("af").find("equalizer") !=
+                                std::string::npos;
+                HandleMenuCommand(ID_EQ_BASE + 0);
+                HandleMenuCommand(ID_CHANNEL_BASE + 1);
+                bool chMixOk = g_set.channelMix == 1 &&
+                               ChannelFilter(1).find("pan=mono") == 0 &&
+                               ChannelFilter(2).find("c0=c1") !=
+                                   std::string::npos;
+                HandleMenuCommand(ID_CHANNEL_BASE + 0);
+                HandleMenuCommand(ID_SUBSTYLE_BASE + 1);
+                bool styleOk = g_set.subFontSize == 75 && g_set.subColor == 1;
+                HandleMenuCommand(ID_SUBSTYLE_BASE + 0);
+                styleOk = styleOk && g_set.subFontSize == 55 &&
+                          g_set.subColor == 0;
+                bool secOk = true;
+                if (subIdx >= 0) {
+                    HandleMenuCommand(ID_SECONDARY_BASE + subIdx);
+                    secOk = g_mpv.GetString("secondary-sid") ==
+                            std::to_string(subId);
+                    HandleMenuCommand(ID_MENU_SECONDARY_OFF);
+                    secOk = secOk &&
+                            g_mpv.GetString("secondary-sid") == "no";
+                }
+                std::wstring shot2;
+                bool shotOk2 = CaptureScreenshotTo(L"D:\\tmp", shot2, 1);
+                if (shotOk2) DeleteFileW(shot2.c_str());
+                char vb2[256];
+                snprintf(vb2, sizeof vb2,
+                         "flip=%d deint=%d tone=%d color=%d eq=%d ch=%d "
+                         "style=%d sec=%d shot=%d af=%s",
+                         flipOk, deintOk, toneOk, colorOk, eqOk, chMixOk,
+                         styleOk, secOk, shotOk2,
+                         g_mpv.GetString("af").c_str());
+                all &= check("video/sound/subtitle v2.0.15",
+                             flipOk && deintOk && toneOk && colorOk && eqOk &&
+                                 chMixOk && styleOk && secOk && shotOk2,
+                             vb2);
+                g_set = Settings();
+                SaveSettings();
+                ApplyMpvSettings();
             }
             DeleteFileW(srt.c_str());
             g_set = Settings();
