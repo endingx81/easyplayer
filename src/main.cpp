@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.15";
+static const wchar_t* kAppVersion = L"2.0.16";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -397,10 +397,12 @@ struct Settings {
     bool recentOn = true;
     bool updateAuto = true;
     bool singleInstance = true;
+    bool trayMinimize = false;  // 최소화 시 시스템 트레이 (기본 꺼짐)
     // 재생
     double defaultRate = 1.0;
     bool resumePos = true;     // remember position per file
     int repeatMode = 0;        // 0 none (playlist once), 1 one file, 2 all
+    bool shuffle = false;      // 끝나면 무작위 다음 파일
     // 영상
     int aspectMode = 0;        // 0 original, 1 16:9, 2 4:3, 3 fill (stretch)
     int rotation = 0;          // 0/90/180/270
@@ -441,7 +443,7 @@ struct Settings {
     std::wstring lastFile;
     double lastPos = 0;
     double lastDur = 0;
-    std::vector<std::wstring> recent;    // newest first, max 10
+    std::vector<std::wstring> recent;    // newest first, max 20
     std::vector<ResumeEntry> resume;     // newest first, max 20
     std::vector<ResumeEntry> bookmarks;  // newest first, max 30 (dur unused)
 };
@@ -497,6 +499,8 @@ static void LoadSettings() {
     g_set.recentOn = getB("recentOn", true);
     g_set.updateAuto = getB("updateAuto", true);
     g_set.singleInstance = getB("singleInstance", true);
+    g_set.trayMinimize = getB("trayMinimize", false);
+    g_set.shuffle = getB("shuffle", false);
     g_set.defaultRate = std::clamp(getD("defaultRate", 1.0), 0.25, 4.0);
     g_set.resumePos = getB("resumePos", true);
     g_set.repeatMode = std::clamp(getI("repeatMode", 0), 0, 2);
@@ -545,7 +549,7 @@ static void LoadSettings() {
     g_set.lastPos = getD("lastPos", 0);
     g_set.lastDur = getD("lastDur", 0);
     g_set.recent.clear();
-    for (int i = 1; i <= 10; i++) {
+    for (int i = 1; i <= 20; i++) {
         std::string v = getS(("recent" + std::to_string(i)).c_str(), "");
         if (!v.empty()) g_set.recent.push_back(Utf8ToWide(v));
     }
@@ -593,6 +597,8 @@ static void SaveSettings() {
     boolean("recentOn", g_set.recentOn);
     boolean("updateAuto", g_set.updateAuto);
     boolean("singleInstance", g_set.singleInstance);
+    boolean("trayMinimize", g_set.trayMinimize);
+    boolean("shuffle", g_set.shuffle);
     num("defaultRate", g_set.defaultRate);
     boolean("resumePos", g_set.resumePos);
     integer("repeatMode", g_set.repeatMode);
@@ -629,7 +635,7 @@ static void SaveSettings() {
     s += "lastFile=" + WideToUtf8(g_set.lastFile) + "\n";
     num("lastPos", g_set.lastPos);
     num("lastDur", g_set.lastDur);
-    for (size_t i = 0; i < g_set.recent.size() && i < 10; i++)
+    for (size_t i = 0; i < g_set.recent.size() && i < 20; i++)
         s += "recent" + std::to_string(i + 1) + "=" + WideToUtf8(g_set.recent[i]) + "\n";
     for (size_t i = 0; i < g_set.resume.size() && i < 20; i++) {
         std::string p = "pos" + std::to_string(i + 1);
@@ -729,6 +735,39 @@ static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) 
               });
     return out;
 }
+// Folder media including subfolders (폴더 열기 하위 포함), capped so a
+// whole drive does not hang the UI; natural order by full path.
+static std::vector<std::wstring> CollectFolderMediaRecursive(
+    const std::wstring& folder, size_t cap = 1000) {
+    std::vector<std::wstring> out;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             folder, std::filesystem::directory_options::skip_permission_denied,
+             ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (out.size() >= cap) break;
+        if (it->is_regular_file(ec) && IsMediaFile(it->path().wstring()))
+            out.push_back(it->path().wstring());
+    }
+    std::sort(out.begin(), out.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  int c = StrCmpLogicalW(BaseName(a).c_str(),
+                                         BaseName(b).c_str());
+                  return c != 0 ? c < 0 : a < b;
+              });
+    return out;
+}
+// Shuffle next index: random other file (repeat-one still wins).
+static int NextIndexShuffle(int index, int count, int repeatMode,
+                            int randVal) {
+    if (count <= 0 || index < 0) return -1;
+    if (repeatMode == 1) return index;
+    if (count == 1) return repeatMode == 2 ? index : -1;
+    int n = ((randVal % (count - 1)) + (count - 1)) % (count - 1);
+    if (n >= index) n++;
+    return n;
+}
 // Next playlist index at end of file; -1 = stop.
 static int NextIndexOnEof(int index, int count, int repeatMode) {
     if (count <= 0 || index < 0) return -1;
@@ -758,7 +797,7 @@ static void AddRecentFile(const std::wstring& path) {
     auto& r = g_set.recent;
     r.erase(std::remove(r.begin(), r.end(), path), r.end());
     r.insert(r.begin(), path);
-    if (r.size() > 10) r.resize(10);
+    if (r.size() > 20) r.resize(20);
 }
 static double SavedResumePos(const std::wstring& path) {
     for (auto& e : g_set.resume) {
@@ -3293,10 +3332,97 @@ static void LoadFileAt(int index) {
     }
     RefreshPlaylistUi();
 }
+static bool IsPlaylistFile(const std::wstring& path) {
+    std::wstring e = FileExtLower(path);
+    return e == L".m3u8" || e == L".m3u";
+}
+// Parse .m3u8/.m3u: one path per line, # lines are comments, relative
+// paths resolve against the playlist folder. Missing files are kept
+// out so playback does not stall on them.
+static std::vector<std::wstring> ParsePlaylistFile(const std::wstring& path) {
+    std::vector<std::wstring> out;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    std::string s;
+    char buf[65536];
+    DWORD got = 0;
+    while (s.size() < 4 * 1024 * 1024 &&
+           ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0)
+        s.append(buf, got);
+    CloseHandle(f);
+    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF &&
+        (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+        s.erase(0, 3);
+    std::wstring dir = DirName(path);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t eol = s.find('\n', pos);
+        std::string line = s.substr(
+            pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        pos = eol == std::string::npos ? s.size() : eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::wstring p = Utf8ToWide(line);
+        if (p.size() < 2 || p[1] != L':')  // relative (incl. \\server kept)
+            if (!(p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\'))
+                p = dir + L"\\" + p;
+        if (IsMediaFile(p) && FileExists(p)) out.push_back(p);
+        if (out.size() >= 2000) break;
+    }
+    return out;
+}
+static bool SavePlaylistTo(const std::wstring& path) {
+    std::string s = "#EXTM3U\n";
+    for (auto& f : g_playlist) s += WideToUtf8(f) + "\n";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr) &&
+              w == s.size();
+    CloseHandle(h);
+    return ok;
+}
 static void LoadFiles(const std::vector<std::wstring>& files) {
     if (files.empty()) return;
+    // A single .m3u8/.m3u opens as a playlist, not as media.
+    if (files.size() == 1 && IsPlaylistFile(files[0])) {
+        auto list = ParsePlaylistFile(files[0]);
+        if (list.empty()) {
+            SetStatusNote(L"재생목록 파일에 재생할 파일이 없습니다: " +
+                          BaseName(files[0]));
+            return;
+        }
+        g_playlist = list;
+        LoadFileAt(0);
+        SetStatusNote(L"재생목록 불러오기: " + std::to_wstring(list.size()) +
+                      L"개");
+        return;
+    }
     g_playlist = files;
     LoadFileAt(0);
+}
+// Sort the playlist by file name (natural order), keeping the current
+// file current. Returns false when there is nothing to sort.
+static bool SortPlaylist(bool reverse) {
+    if (g_playlist.size() < 2) return false;
+    std::wstring cur = (g_playIndex >= 0 &&
+                        g_playIndex < (int)g_playlist.size())
+                           ? g_playlist[g_playIndex] : L"";
+    std::stable_sort(g_playlist.begin(), g_playlist.end(),
+                     [&](const std::wstring& a, const std::wstring& b) {
+                         int c = StrCmpLogicalW(BaseName(a).c_str(),
+                                                BaseName(b).c_str());
+                         if (c == 0) c = a.compare(b);
+                         return reverse ? c > 0 : c < 0;
+                     });
+    if (!cur.empty())
+        for (size_t i = 0; i < g_playlist.size(); i++)
+            if (g_playlist[i] == cur) { g_playIndex = (int)i; break; }
+    RefreshPlaylistUi();
+    return true;
 }
 
 static void TogglePlay() {
@@ -3539,6 +3665,7 @@ static std::wstring HotkeyHelpText() {
         L"Z / X\t자막 지연 0.1초씩\n"
         L"Shift+Z / X\t오디오 지연 100ms씩\n"
         L"M\t음소거\n"
+        L"T\t항상 위에 켜기/끄기\n"
         L"마우스 휠\t볼륨 (표시는 슬라이더로만)\n"
         L"Enter / F / F11 / 더블클릭\t전체화면 켜기/끄기\n"
         L"Esc\t전체화면 끄기\n"
@@ -3688,6 +3815,10 @@ static void SyncTick() {
         RefreshTracks();
         bool known = !g_tracks.empty() || g_mpv.GetDouble("duration", 0) > 0;
         if (known || now - g_pendingSubMs > 5000) {
+            if (!known)
+                SetStatusNote(
+                    L"이 파일을 재생할 수 없습니다. 파일이 손상됐거나 "
+                    L"지원하지 않는 형식일 수 있습니다.");
             ApplySubtitleSelection();
             g_pendingSubApply = false;
         }
@@ -3772,8 +3903,11 @@ static void SyncTick() {
         ClearResumePos(file);  // finished: next open starts from the top
         g_set.lastPos = 0;
         SaveSettings();
-        int next = NextIndexOnEof(g_playIndex, (int)g_playlist.size(),
-                                  g_set.repeatMode);
+        int next = g_set.shuffle
+            ? NextIndexShuffle(g_playIndex, (int)g_playlist.size(),
+                               g_set.repeatMode, (int)NowMs() ^ rand())
+            : NextIndexOnEof(g_playIndex, (int)g_playlist.size(),
+                             g_set.repeatMode);
         if (next >= 0 && next != g_playIndex) {
             LoadFileAt(next);
         } else if (next == g_playIndex) {
@@ -3866,6 +4000,10 @@ enum {
     ID_MENU_FLIP_H, ID_MENU_FLIP_V, ID_MENU_DEINTERLACE,
     ID_MENU_SHOT_SUB, ID_MENU_SHOT_VIDEO, ID_MENU_SHOT_FOLDER,
     ID_MENU_SECONDARY_OFF,
+    ID_MENU_OPEN_FOLDER_REC, ID_MENU_PLAYLIST_SAVE, ID_MENU_PLAYLIST_LOAD,
+    ID_MENU_SORT_ASC, ID_MENU_SORT_DESC, ID_MENU_SHUFFLE,
+    ID_MENU_ALWAYS_TOP, ID_MENU_WINSIZE_100, ID_MENU_WINSIZE_50,
+    ID_MENU_WINSIZE_FIT, ID_PL_PLAY, ID_PL_REMOVE, ID_PL_EXPLORER,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
@@ -4090,7 +4228,7 @@ static std::vector<std::wstring> OpenFilesDialog(bool subtitleOnly,
     ofn.hwndOwner = g_main;
     ofn.lpstrFilter = subtitleOnly
         ? L"자막 파일\0*.srt;*.vtt;*.ass;*.ssa;*.smi\0모든 파일\0*.*\0"
-        : L"영상 파일\0*.mp4;*.mkv;*.avi;*.mpg;*.mpeg;*.ts;*.m2ts;*.wmv;*.mov;*.webm;*.m4v;*.flv;*.vob;*.3gp;*.ogv;*.mp3;*.wav;*.ogg;*.flac;*.m4a;*.wma;*.mka\0모든 파일\0*.*\0";
+        : L"미디어 파일\0*.m3u8;*.m3u;*.mp4;*.mkv;*.avi;*.mpg;*.mpeg;*.ts;*.m2ts;*.wmv;*.mov;*.webm;*.m4v;*.flv;*.vob;*.3gp;*.ogv;*.mp3;*.wav;*.ogg;*.flac;*.m4a;*.wma;*.mka\0모든 파일\0*.*\0";
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = (DWORD)buf.size();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
@@ -7398,10 +7536,12 @@ static void OpenCaptureFolder() {
     else
         SetStatusNote(L"캡처 폴더 열기: " + dir);
 }
-static void OpenFolderDialog() {
+static void OpenFolderDialog(bool recursive = false) {
     BROWSEINFOW bi{};
     bi.hwndOwner = g_main;
-    bi.lpszTitle = L"폴더 열기 — 폴더 안 미디어 파일을 재생목록에 넣고 첫 파일을 재생합니다";
+    bi.lpszTitle = recursive
+        ? L"폴더 열기 (하위 폴더 포함) — 미디어 파일을 재생목록에 넣고 첫 파일을 재생합니다"
+        : L"폴더 열기 — 폴더 안 미디어 파일을 재생목록에 넣고 첫 파일을 재생합니다";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
@@ -7409,7 +7549,8 @@ static void OpenFolderDialog() {
     bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
     CoTaskMemFree(pidl);
     if (!ok || !path[0]) return;
-    auto files = CollectFolderMedia(path);
+    auto files = recursive ? CollectFolderMediaRecursive(path)
+                           : CollectFolderMedia(path);
     if (files.empty()) {
         SetStatusNote(L"폴더에 미디어 파일이 없습니다: " + std::wstring(path));
         return;
@@ -7417,6 +7558,90 @@ static void OpenFolderDialog() {
     LoadFiles(files);
 }
 
+static void SavePlaylistDialog() {
+    if (g_playlist.empty()) {
+        SetStatusNote(L"저장할 재생목록이 비어 있습니다");
+        return;
+    }
+    wchar_t buf[MAX_PATH] = L"EasyPlayer 재생목록.m3u8";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"재생목록 (*.m3u8)\0*.m3u8\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"m3u8";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+    if (SavePlaylistTo(buf))
+        SetStatusNote(L"재생목록 저장: " + std::wstring(buf) + L" (" +
+                      std::to_wstring(g_playlist.size()) + L"개)");
+    else
+        SetStatusNote(L"재생목록 저장 실패: " + std::wstring(buf));
+}
+static void LoadPlaylistDialog() {
+    wchar_t buf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"재생목록 (*.m3u8;*.m3u)\0*.m3u8;*.m3u\0모든 파일\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+    LoadFiles({buf});
+}
+static void ToggleAlwaysOnTop() {
+    g_set.alwaysOnTop = !g_set.alwaysOnTop;
+    SaveSettings();
+    if (g_main && !g_fullscreen)
+        SetWindowPos(g_main,
+                     g_set.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetStatusNote(g_set.alwaysOnTop ? L"항상 위에 켜짐 (T 키)"
+                                    : L"항상 위에 꺼짐 (T 키)");
+}
+static void ResizeWindowToVideo(int mode) {  // 0 원본 1 50% 2 화면 맞춤
+    if (!g_main || g_fullscreen) return;
+    int vw = (int)g_mpv.GetDouble("width", 0);
+    int vh = (int)g_mpv.GetDouble("height", 0);
+    if (vw <= 0 || vh <= 0) {
+        SetStatusNote(L"영상 크기를 알 수 없습니다 (음악 파일이거나 파일 없음)");
+        return;
+    }
+    HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    int workW = mi.rcWork.right - mi.rcWork.left;
+    int workH = mi.rcWork.bottom - mi.rcWork.top;
+    double scale = mode == 1 ? 0.5 : 1.0;
+    if (mode == 2)
+        scale = std::min((double)workW / vw,
+                         (double)(workH - 88) / vh);
+    // Even 원본/50% must fit the work area.
+    scale = std::min(scale, std::min((double)workW / vw,
+                                     (double)(workH - 88) / vh));
+    int clientW = std::max(480, (int)(vw * scale));
+    int clientH = std::max(320, (int)(vh * scale)) + 88;
+    RECT rc{0, 0, clientW, clientH};
+    DWORD style = (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE);
+    DWORD ex = (DWORD)GetWindowLongPtrW(g_main, GWL_EXSTYLE);
+    AdjustWindowRectEx(&rc, style, FALSE, ex);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    RECT wr;
+    GetWindowRect(g_main, &wr);
+    int x = std::clamp((int)wr.left, (int)mi.rcWork.left,
+                       std::max((int)mi.rcWork.left,
+                                (int)mi.rcWork.right - w));
+    int y = std::clamp((int)wr.top, (int)mi.rcWork.top,
+                       std::max((int)mi.rcWork.top,
+                                (int)mi.rcWork.bottom - h));
+    SetWindowPos(g_main, nullptr, x, y, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    SetStatusNote(mode == 0 ? L"창 크기: 영상 원본 크기"
+                            : (mode == 1 ? L"창 크기: 영상 50%"
+                                         : L"창 크기: 화면에 맞춤"));
+}
 static HMENU BuildSpeedMenu() {
     HMENU m = CreatePopupMenu();
     for (int i = 0; i < kRateCount; i++) {
@@ -7556,9 +7781,10 @@ static HMENU BuildRecentMenu() {
     } else if (g_set.recent.empty()) {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"최근 파일 없음");
     } else {
-        for (size_t i = 0; i < g_set.recent.size() && i < 10; i++) {
+        for (size_t i = 0; i < g_set.recent.size() && i < 20; i++) {
             bool exists = FileExists(g_set.recent[i]);
-            std::wstring label = BaseName(g_set.recent[i]);
+            std::wstring label = BaseName(g_set.recent[i]) + L"  (" +
+                                 DirName(g_set.recent[i]) + L")";
             if (!exists) label += L" (없음)";
             AppendMenuW(m, MF_STRING | (exists ? 0 : MF_GRAYED),
                         ID_RECENT_BASE + (int)i, label.c_str());
@@ -7570,6 +7796,10 @@ static HMENU BuildOpenMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN, L"파일 열기\tCtrl+O");
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER, L"폴더 열기");
+    AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER_REC,
+                L"폴더 열기 (하위 폴더 포함)");
+    AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_LOAD,
+                L"재생목록 불러오기 (.m3u8)…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRecentMenu(), L"최근 파일");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
@@ -7737,6 +7967,15 @@ static HMENU BuildVideoMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_fullscreen ? MF_CHECKED : 0),
                 ID_MENU_FULL, L"전체화면\tEnter");
+    AppendMenuW(m, MF_STRING | (g_set.alwaysOnTop ? MF_CHECKED : 0),
+                ID_MENU_ALWAYS_TOP, L"항상 위에\tT");
+    {
+        HMENU ws = CreatePopupMenu();
+        AppendMenuW(ws, MF_STRING, ID_MENU_WINSIZE_100, L"영상 원본 크기");
+        AppendMenuW(ws, MF_STRING, ID_MENU_WINSIZE_50, L"영상 50% 크기");
+        AppendMenuW(ws, MF_STRING, ID_MENU_WINSIZE_FIT, L"화면에 맞춤");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)ws, L"창 크기");
+    }
     RefreshTracks();
     bool hasVideo = false;
     for (auto& t : g_tracks) if (t.type == "video") hasVideo = true;
@@ -7898,6 +8137,21 @@ static HMENU BuildPlaylistMenu() {
         ? L"재생목록 비어 있음"
         : L"재생목록 " + std::to_wstring(g_playlist.size()) + L"개";
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, info.c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    {
+        HMENU sort = CreatePopupMenu();
+        UINT f = MF_STRING | (g_playlist.size() < 2 ? MF_GRAYED : 0);
+        AppendMenuW(sort, f, ID_MENU_SORT_ASC, L"이름순 (ep2 < ep10)");
+        AppendMenuW(sort, f, ID_MENU_SORT_DESC, L"이름 역순");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sort, L"정렬");
+    }
+    AppendMenuW(m, MF_STRING | (g_set.shuffle ? MF_CHECKED : 0),
+                ID_MENU_SHUFFLE, L"섞기 (끝나면 무작위 다음)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_playlist.empty() ? MF_GRAYED : 0),
+                ID_MENU_PLAYLIST_SAVE, L"재생목록 저장 (.m3u8)…");
+    AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_LOAD,
+                L"재생목록 불러오기 (.m3u8)…");
     return m;
 }
 static HMENU BuildContextMenu() {
@@ -7940,7 +8194,7 @@ static void HandleMenuCommand(int id) {
         }
         return;
     }
-    if (id >= ID_RECENT_BASE && id < ID_RECENT_BASE + 10) {
+    if (id >= ID_RECENT_BASE && id < ID_RECENT_BASE + 20) {
         int idx = id - ID_RECENT_BASE;
         if (idx < (int)g_set.recent.size() &&
             FileExists(g_set.recent[idx]))
@@ -8079,6 +8333,25 @@ static void HandleMenuCommand(int id) {
     switch (id) {
     case ID_MENU_OPEN: OpenDialog(); break;
     case ID_MENU_OPEN_FOLDER: OpenFolderDialog(); break;
+    case ID_MENU_OPEN_FOLDER_REC: OpenFolderDialog(true); break;
+    case ID_MENU_PLAYLIST_SAVE: SavePlaylistDialog(); break;
+    case ID_MENU_PLAYLIST_LOAD: LoadPlaylistDialog(); break;
+    case ID_MENU_SORT_ASC:
+        if (SortPlaylist(false)) SetStatusNote(L"재생목록 이름순 정렬");
+        break;
+    case ID_MENU_SORT_DESC:
+        if (SortPlaylist(true)) SetStatusNote(L"재생목록 이름 역순 정렬");
+        break;
+    case ID_MENU_SHUFFLE:
+        g_set.shuffle = !g_set.shuffle;
+        SaveSettings();
+        SetStatusNote(g_set.shuffle ? L"섞기 켜짐 (끝나면 무작위 다음)"
+                                    : L"섞기 꺼짐");
+        break;
+    case ID_MENU_ALWAYS_TOP: ToggleAlwaysOnTop(); break;
+    case ID_MENU_WINSIZE_100: ResizeWindowToVideo(0); break;
+    case ID_MENU_WINSIZE_50: ResizeWindowToVideo(1); break;
+    case ID_MENU_WINSIZE_FIT: ResizeWindowToVideo(2); break;
     case ID_MENU_CC_TOGGLE: ToggleCc(); break;
     case ID_MENU_SUB_OFF:
         if (g_set.ccOn) ToggleCc();
@@ -8330,6 +8603,55 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (!files.empty()) LoadFiles(files);
         return 0;
     }
+    case WM_RBUTTONUP: {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        LRESULT hit = SendMessageW(g_playlistList, LB_ITEMFROMPOINT, 0,
+                                   MAKELPARAM(pt.x, pt.y));
+        int sel = (int)LOWORD(hit);
+        bool outside = HIWORD(hit) != 0;
+        if (!outside && sel >= 0 && sel < (int)g_playlist.size())
+            SendMessageW(g_playlistList, LB_SETCURSEL, sel, 0);
+        else
+            sel = -1;
+        HMENU m = CreatePopupMenu();
+        UINT f = MF_STRING | (sel < 0 ? MF_GRAYED : 0);
+        AppendMenuW(m, f, ID_PL_PLAY, L"재생");
+        AppendMenuW(m, f, ID_PL_REMOVE, L"목록에서 제거");
+        AppendMenuW(m, f, ID_PL_EXPLORER, L"파일 위치 탐색기로 열기");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_MENU_SORT_ASC, L"이름순 정렬");
+        AppendMenuW(m, MF_STRING, ID_MENU_SORT_DESC, L"이름 역순 정렬");
+        AppendMenuW(m, MF_STRING | (g_set.shuffle ? MF_CHECKED : 0),
+                    ID_MENU_SHUFFLE, L"섞기 (끝나면 무작위 다음)");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_SAVE,
+                    L"재생목록 저장 (.m3u8)…");
+        POINT sp = pt;
+        ClientToScreen(hwnd, &sp);
+        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                 sp.x, sp.y, 0, hwnd, nullptr);
+        DestroyMenu(m);
+        if (cmd == ID_PL_PLAY && sel >= 0) {
+            LoadFileAt(sel);
+        } else if (cmd == ID_PL_REMOVE && sel >= 0) {
+            if (sel == g_playIndex) {
+                SetStatusNote(L"재생 중인 항목은 목록에서 제거할 수 없습니다");
+            } else {
+                std::wstring removed = g_playlist[sel];
+                g_playlist.erase(g_playlist.begin() + sel);
+                if (sel < g_playIndex) g_playIndex--;
+                RefreshPlaylistUi();
+                SetStatusNote(L"목록에서 제거: " + BaseName(removed));
+            }
+        } else if (cmd == ID_PL_EXPLORER && sel >= 0) {
+            std::wstring arg = L"/select,\"" + g_playlist[sel] + L"\"";
+            ShellExecuteW(hwnd, L"open", L"explorer.exe", arg.c_str(),
+                          nullptr, SW_SHOWNORMAL);
+        } else if (cmd) {
+            HandleMenuCommand(cmd);
+        }
+        return 0;
+    }
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         g_dockSide = 0;
@@ -8400,7 +8722,7 @@ enum {
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
     SID_WHISPER_GENERATE, SID_SUB_FORMAT,
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
-    SID_EQ, SID_CHANNEL
+    SID_EQ, SID_CHANNEL, SID_TRAY
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -8422,6 +8744,7 @@ struct SetCtls {
     HWND gamma = nullptr, gammaVal = nullptr;
     HWND flipH = nullptr, flipV = nullptr, deinterlace = nullptr;
     HWND tone = nullptr, eq = nullptr, channel = nullptr;
+    HWND tray = nullptr;
     HWND sound = nullptr, loudnorm = nullptr;
     HWND audioDelay = nullptr, audioDelayVal = nullptr;
     HWND cc = nullptr, subAuto = nullptr;
@@ -8566,6 +8889,7 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.toneMapping = CtlSel(g_ctl.tone, d.toneMapping);
     d.eqPreset = CtlSel(g_ctl.eq, d.eqPreset);
     d.channelMix = CtlSel(g_ctl.channel, d.channelMix);
+    d.trayMinimize = CtlChecked(g_ctl.tray);
     d.soundOutput = CtlSel(g_ctl.sound, d.soundOutput);
     d.loudnorm = CtlChecked(g_ctl.loudnorm);
     d.audioDelayMs = CtlSlider(g_ctl.audioDelay, d.audioDelayMs);
@@ -8782,6 +9106,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.singleInstance = check(0,
                 L"단일 인스턴스 (끄면 파일을 열 때 새 창 허용)",
                 y, g_set.singleInstance, SID_SINGLE_INSTANCE);
+            y += 32;
+            g_ctl.tray = check(0,
+                L"최소화하면 시스템 트레이로 숨기기 (트레이 아이콘 눌러서 열기)",
+                y, g_set.trayMinimize, SID_TRAY);
             y += 36;
             note(0, L"단일 인스턴스 변경은 다음 실행부터 적용됩니다. "
                     L"새 창은 크롬 자막용 프로필을 따로 쓰므로 처음 한 번 "
@@ -9350,6 +9678,57 @@ static void OpenSettingsDialog(int initialTab) {
     g_lastMouseMs = NowMs();
     Layout();
 }
+
+// ---------- tray + crash recovery (v2.0.16) ----------
+#define WM_APP_TRAY (WM_APP + 11)
+static bool g_trayIconShown = false;
+static bool AddTrayIcon() {
+    if (g_selfTest || !g_main || g_trayIconShown) return g_trayIconShown;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_main;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
+    wcscpy_s(nid.szTip, L"EasyPlayer (눌러서 열기)");
+    g_trayIconShown = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    return g_trayIconShown;
+}
+static void RemoveTrayIcon() {
+    if (!g_trayIconShown || !g_main) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_main;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayIconShown = false;
+}
+static void RestoreFromTray() {
+    RemoveTrayIcon();
+    if (!g_main) return;
+    ShowWindow(g_main, SW_RESTORE);
+    SetForegroundWindow(g_main);
+    SetFocus(g_main);
+}
+// Running flag: created at startup, deleted on clean exit. If it is
+// still there at the next start, the previous run ended abnormally.
+static std::wstring RunningFlagPath() {
+    return AppDataDir() + L"\\running.flag";
+}
+static bool WasRunningFlag(const std::wstring& path) {
+    return FileExists(path);
+}
+static void MarkRunningFlag(const std::wstring& path) {
+    SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+}
+static void ClearRunningFlag(const std::wstring& path) {
+    DeleteFileW(path.c_str());
+}
+static bool g_prevCrash = false;
 
 // ---------- main window ----------
 static void RefreshUi() {
@@ -9948,6 +10327,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case '2': if (ctrl) SetAbPoint(true); return 0;
         case '0': if (ctrl) ClearAbLoop(); return 0;
         case 'B': if (!alt) AddBookmark(); return 0;
+        case 'T': if (!ctrl && !alt) ToggleAlwaysOnTop(); return 0;
         case 'Z':
             if (!ctrl && !alt) {
                 if (shift) AdjustAudioDelay(-100); else AdjustSubDelay(-100);
@@ -9991,8 +10371,40 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!files.empty()) LoadFiles(files);
         return 0;
     }
+    case WM_SYSCOMMAND:
+        if ((wp & 0xFFF0) == SC_MINIMIZE && g_set.trayMinimize &&
+            !g_fullscreen) {
+            if (AddTrayIcon()) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_APP_TRAY:
+        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+            RestoreFromTray();
+        } else if (lp == WM_RBUTTONUP) {
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, 1, L"열기");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, MF_STRING, 2, L"종료");
+            POINT pt;
+            GetCursorPos(&pt);
+            SetForegroundWindow(hwnd);
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                     pt.x, pt.y, 0, hwnd, nullptr);
+            DestroyMenu(m);
+            if (cmd == 1) RestoreFromTray();
+            else if (cmd == 2) {
+                RemoveTrayIcon();
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        return 0;
     case WM_DESTROY: {
         g_running = false;
+        RemoveTrayIcon();
+        ClearRunningFlag(RunningFlagPath());
         SetCursorHidden(false);
         SaveCurrentPosition();
         SaveSettings();
@@ -10045,7 +10457,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.15", std::wstring(kAppVersion) == L"2.0.15",
+    all &= check("version is 2.0.16", std::wstring(kAppVersion) == L"2.0.16",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -10053,6 +10465,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.soundOutput = 1; g_set.ccOn = false; g_set.fileAssoc = 0;
         g_set.startMode = 1; g_set.recentOn = false; g_set.updateAuto = false;
         g_set.singleInstance = false; g_set.defaultRate = 1.5;
+        g_set.trayMinimize = true; g_set.shuffle = true;
         g_set.resumePos = false; g_set.repeatMode = 2;
         g_set.aspectMode = 1; g_set.rotation = 90;
         g_set.brightness = 20; g_set.contrast = -10; g_set.saturation = 15;
@@ -10081,6 +10494,7 @@ static int RunSelfTest(const std::wstring& file) {
                      !g_set.ccOn && g_set.fileAssoc == 0 &&
                      g_set.startMode == 1 && !g_set.recentOn &&
                      !g_set.updateAuto && !g_set.singleInstance &&
+                     g_set.trayMinimize && g_set.shuffle &&
                      std::fabs(g_set.defaultRate - 1.5) < 0.01 &&
                      !g_set.resumePos && g_set.repeatMode == 2 &&
                      g_set.aspectMode == 1 && g_set.rotation == 90 &&
@@ -10922,7 +11336,7 @@ static int RunSelfTest(const std::wstring& file) {
                 !checked(ID_MENU_SUB_OFF) &&
                 checked(ID_AUDIO_BASE) &&
                 (subIdx < 0 || checked(ID_SUB_BASE + subIdx)) &&
-                recent && recent->text == BaseName(file) &&
+                recent && recent->text.find(BaseName(file)) == 0 &&
                 delay && delay->text.find(L"+0.50초") != std::wstring::npos &&
                 subTr && subTr->text.find(L"번역") != std::wstring::npos &&
                 !(subTr->state & MF_GRAYED) &&
@@ -10954,7 +11368,11 @@ static int RunSelfTest(const std::wstring& file) {
                 findId(ID_EQ_BASE) && findId(ID_CHANNEL_BASE) &&
                 findId(ID_TONE_BASE) && findId(ID_COLOR_PRESET_BASE) &&
                 findId(ID_SUBSTYLE_BASE) && findId(ID_MENU_SECONDARY_OFF) &&
-                findText(L"이중 자막") && findText(L"이퀄라이저");
+                findText(L"이중 자막") && findText(L"이퀄라이저") &&
+                findId(ID_MENU_OPEN_FOLDER_REC) &&
+                findId(ID_MENU_PLAYLIST_SAVE) && findId(ID_MENU_SHUFFLE) &&
+                findId(ID_MENU_ALWAYS_TOP) && findId(ID_MENU_WINSIZE_FIT) &&
+                findText(L"하위 폴더 포함") && findText(L"섞기");
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
                      WideToUtf8(top).c_str(), items.size(), subIdx,
@@ -11202,6 +11620,81 @@ static int RunSelfTest(const std::wstring& file) {
                 g_set = Settings();
                 SaveSettings();
                 ApplyMpvSettings();
+            }
+            // v2.0.16 playlist/convenience: sort, shuffle logic, m3u8
+            // roundtrip, recursive collect, recent cap, running flag.
+            {
+                auto savedList = g_playlist;
+                int savedIndex = g_playIndex;
+                g_playlist = {L"D:\\tmp\\ep10.mkv", L"D:\\tmp\\ep2.mkv",
+                              L"D:\\tmp\\ep1.mkv"};
+                g_playIndex = 0;  // ep10
+                bool sortOk = SortPlaylist(false) &&
+                              BaseName(g_playlist[0]) == L"ep1.mkv" &&
+                              BaseName(g_playlist[1]) == L"ep2.mkv" &&
+                              g_playIndex == 2;
+                sortOk = sortOk && SortPlaylist(true) &&
+                         BaseName(g_playlist[0]) == L"ep10.mkv" &&
+                         g_playIndex == 0;
+                bool shuffleOk =
+                    NextIndexShuffle(0, 3, 0, 0) == 1 &&
+                    NextIndexShuffle(0, 3, 0, 1) == 2 &&
+                    NextIndexShuffle(2, 3, 1, 0) == 2 &&
+                    NextIndexShuffle(0, 1, 0, 5) == -1 &&
+                    NextIndexShuffle(0, 1, 2, 5) == 0;
+                std::wstring dir = L"D:\\tmp\\easyplayer_selftest_m3u";
+                SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+                auto writeBytes = [&](const std::wstring& path) {
+                    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0,
+                                           nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr);
+                    DWORD w = 0;
+                    if (f != INVALID_HANDLE_VALUE) {
+                        WriteFile(f, "x", 1, &w, nullptr);
+                        CloseHandle(f);
+                    }
+                };
+                writeBytes(dir + L"\\a.mkv");
+                writeBytes(dir + L"\\b.mp3");
+                SHCreateDirectoryExW(nullptr, (dir + L"\\sub").c_str(),
+                                     nullptr);
+                writeBytes(dir + L"\\sub\\c.mkv");
+                g_playlist = {dir + L"\\a.mkv", dir + L"\\b.mp3"};
+                std::wstring m3u = dir + L"\\list.m3u8";
+                bool m3uOk = SavePlaylistTo(m3u);
+                auto parsed = ParsePlaylistFile(m3u);
+                m3uOk = m3uOk && parsed.size() == 2 &&
+                        parsed[0] == dir + L"\\a.mkv" &&
+                        IsPlaylistFile(L"x.M3U8") && !IsPlaylistFile(L"x.mkv");
+                auto rec = CollectFolderMediaRecursive(dir);
+                bool recOk = rec.size() == 3;
+                g_set.recent.clear();
+                g_set.recentOn = true;
+                for (int i = 0; i < 25; i++)
+                    AddRecentFile(L"D:\\tmp\\r" + std::to_wstring(i) +
+                                  L".mkv");
+                bool recentOk = g_set.recent.size() == 20 &&
+                                g_set.recent[0] == L"D:\\tmp\\r24.mkv";
+                std::wstring flag = dir + L"\\running.flag";
+                ClearRunningFlag(flag);
+                bool flagOk = !WasRunningFlag(flag);
+                MarkRunningFlag(flag);
+                flagOk = flagOk && WasRunningFlag(flag);
+                ClearRunningFlag(flag);
+                flagOk = flagOk && !WasRunningFlag(flag);
+                char vb3[256];
+                snprintf(vb3, sizeof vb3,
+                         "sort=%d shuffle=%d m3u=%d rec=%d(%zu) recent=%d flag=%d",
+                         sortOk, shuffleOk, m3uOk, recOk, rec.size(),
+                         recentOk, flagOk);
+                all &= check("playlist/convenience v2.0.16",
+                             sortOk && shuffleOk && m3uOk && recOk &&
+                                 recentOk && flagOk,
+                             vb3);
+                g_playlist = savedList;
+                g_playIndex = savedIndex;
+                g_set = Settings();
+                SaveSettings();
             }
             DeleteFileW(srt.c_str());
             g_set = Settings();
@@ -11898,6 +12391,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     }
     (void)mutex;
 
+    g_prevCrash = WasRunningFlag(RunningFlagPath());
+    MarkRunningFlag(RunningFlagPath());
     // Never register/unregister on startup; only refresh our own ProgID
     // command path if the user already registered extensions.
     RefreshFileAssocOnStartup();
@@ -11975,6 +12470,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     StartUpdateLoop();  // honours updateAuto inside
     SetFocus(hwnd);
     RefreshUi();
+    if (g_prevCrash && files.empty() && g_set.startMode != 1 &&
+        !g_set.lastFile.empty() && FileExists(g_set.lastFile))
+        SetStatusNote(L"이전 실행이 비정상 종료됐습니다. 우클릭 > 열기 > "
+                      L"최근 파일에서 이어볼 수 있습니다: " +
+                      BaseName(g_set.lastFile));
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
