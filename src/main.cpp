@@ -1,4 +1,13 @@
-// EasyPlayer v1.1.10
+// EasyPlayer v1.1.11
+// v1.1.11: update check (launcher side, reusing the shared
+// AiOpenUpdater manifest/download/hash helpers). Checks
+// ai-open.kr/programs versions.json at startup and every 30 min;
+// a newer version only lights an update button on the main bar
+// (no popup during playback). The user starts the update from
+// the settings window; the launcher downloads Setup.exe, verifies
+// its SHA-256 against versions.json, runs the installer with
+// --update --wait-pid, closes the player windows, and exits.
+// Network failure is silent. UI in player_html.h.
 // v1.1.10: caption-settings button actually opens the accessibility
 // page. Chrome drops chrome:// URLs passed on the command line
 // (opens a new tab instead), so the dedicated profile now launches
@@ -59,6 +68,7 @@
 #include <cmath>
 #include <cstdio>
 #include "player_html.h"
+#include "../../common/AiOpenUpdater.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -119,6 +129,14 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
+static const wchar_t* kAppVersion = L"1.1.11";
+// Update test hooks (honored only in --selftest/--instance-test):
+// fake manifest URL, simulated current version, and download+verify
+// without launching the installer.
+static std::wstring g_updateManifestOverride;
+static std::wstring g_updateCurrentOverride;
+static bool g_updateNoLaunch = false;
+static std::atomic<bool> g_updateExit{false};  // installer launched: exit now
 static std::map<size_t, HANDLE> g_itemProc;  // item index -> ffmpeg process
 
 static std::string WideToUtf8(const std::wstring& w) {
@@ -1252,6 +1270,231 @@ static void KillAllStreams() {
         CloseHandle(kv.second);
     }
 }
+
+// ---------- update check / install (v1.1.11) ----------
+// The launcher owns this, not the page: the page cannot write the
+// downloaded installer, verify it, or execute it, and a browser
+// fetch of versions.json would be cross-origin. The shared
+// AiOpenUpdater helpers (same ones VolumeControl uses) do the
+// manifest fetch, version compare, download, and SHA-256 hashing;
+// its silent auto-install loop and MessageBox prompt are NOT used
+// here because EasyPlayer must not interrupt playback or exit
+// without the user pressing update. The page only renders state.
+struct UpdateState {
+    std::string state = "idle";  // idle|checking|uptodate|available|
+                                 // downloading|installing|ready|error
+    std::wstring latest;
+    std::string error;
+    long long downloaded = 0;
+    long long total = 0;
+    bool busy = false;
+};
+static UpdateState g_update;
+static std::mutex g_updateMutex;
+static AiOpenUpdater::ProgramUpdateInfo g_updateInfo;
+
+static std::wstring UpdateCurrentVersion() {
+    if ((g_selfTest || g_instanceTest) && !g_updateCurrentOverride.empty())
+        return g_updateCurrentOverride;
+    return kAppVersion;
+}
+static std::wstring UpdateManifestUrl() {
+    if ((g_selfTest || g_instanceTest) && !g_updateManifestOverride.empty())
+        return g_updateManifestOverride;
+    return AiOpenUpdater::kManifestUrl;
+}
+static void SetUpdateState(const std::string& state,
+                           const std::string& error = "") {
+    {
+        std::lock_guard<std::mutex> lk(g_updateMutex);
+        g_update.state = state;
+        g_update.error = error;
+        if (state != "downloading") {
+            g_update.downloaded = 0;
+            g_update.total = 0;
+        }
+    }
+    BroadcastEvent("{\"type\":\"update\"}");
+}
+static std::string UpdateStatusJson() {
+    std::lock_guard<std::mutex> lk(g_updateMutex);
+    long long pct = g_update.total > 0
+        ? (g_update.downloaded * 100 / g_update.total) : 0;
+    std::string o = "{\"ok\":true,\"current\":\"" +
+        JsonEscape(WideToUtf8(UpdateCurrentVersion())) +
+        "\",\"latest\":\"" + JsonEscape(WideToUtf8(g_update.latest)) +
+        "\",\"state\":\"" + g_update.state +
+        "\",\"available\":" +
+        std::string(g_update.state == "available" ||
+                    g_update.state == "downloading" ||
+                    g_update.state == "installing" ||
+                    g_update.state == "ready" ? "true" : "false") +
+        ",\"busy\":" + std::string(g_update.busy ? "true" : "false") +
+        ",\"downloaded\":" + std::to_string(g_update.downloaded) +
+        ",\"total\":" + std::to_string(g_update.total) +
+        ",\"percent\":" + std::to_string(pct) +
+        ",\"error\":\"" + JsonEscape(g_update.error) + "\"}";
+    return o;
+}
+// Same manifest shape AiOpenUpdater::CheckForUpdateSync reads, but
+// with a manifest URL parameter so --selftest can point at a fake
+// local versions.json. Parsing/compare/download/hash all come from
+// the shared header.
+static AiOpenUpdater::CheckStatus CheckUpdateSync(
+        AiOpenUpdater::ProgramUpdateInfo& info) {
+    std::string body;
+    if (!AiOpenUpdater::detail::httpGetToString(UpdateManifestUrl(), body))
+        return AiOpenUpdater::CheckStatus::Error;
+    std::string programsObj, appObj;
+    if (!AiOpenUpdater::detail::extractJsonObject(body, "programs", programsObj) ||
+        !AiOpenUpdater::detail::extractJsonObject(programsObj, "easyplayer", appObj))
+        return AiOpenUpdater::CheckStatus::Error;
+    info.version = AiOpenUpdater::detail::extractJsonString(appObj, "version");
+    info.setupUrl = AiOpenUpdater::detail::extractJsonString(appObj, "setup_url");
+    info.setupSha256 = AiOpenUpdater::detail::toLower(
+        AiOpenUpdater::detail::extractJsonString(appObj, "setup_sha256"));
+    if (info.version.empty()) return AiOpenUpdater::CheckStatus::Error;
+    if (AiOpenUpdater::detail::compareVersions(UpdateCurrentVersion(),
+                                               info.version) < 0)
+        return AiOpenUpdater::CheckStatus::UpdateAvailable;
+    return AiOpenUpdater::CheckStatus::UpToDate;
+}
+static bool BeginUpdateBusy() {
+    std::lock_guard<std::mutex> lk(g_updateMutex);
+    if (g_update.busy) return false;
+    g_update.busy = true;
+    return true;
+}
+static void EndUpdateBusy() {
+    std::lock_guard<std::mutex> lk(g_updateMutex);
+    g_update.busy = false;
+}
+static void StartUpdateCheck() {
+    if (!BeginUpdateBusy()) return;
+    SetUpdateState("checking");
+    std::thread([]() {
+        AiOpenUpdater::ProgramUpdateInfo info;
+        AiOpenUpdater::CheckStatus st = CheckUpdateSync(info);
+        {
+            std::lock_guard<std::mutex> lk(g_updateMutex);
+            if (st != AiOpenUpdater::CheckStatus::Error) {
+                g_updateInfo = info;
+                g_update.latest = info.version;
+            }
+        }
+        EndUpdateBusy();
+        if (st == AiOpenUpdater::CheckStatus::UpdateAvailable)
+            SetUpdateState("available");
+        else if (st == AiOpenUpdater::CheckStatus::UpToDate)
+            SetUpdateState("uptodate");
+        else
+            // Network failure: silent. The main-bar button stays
+            // hidden; only the settings window shows the error when
+            // the user asked for a manual check.
+            SetUpdateState("error",
+                "서버에서 최신 버전 정보를 가져오지 못했습니다.");
+    }).detach();
+}
+static void StartUpdateInstall() {
+    AiOpenUpdater::ProgramUpdateInfo info;
+    {
+        std::lock_guard<std::mutex> lk(g_updateMutex);
+        if (g_update.busy || g_update.state != "available") return;
+        info = g_updateInfo;
+    }
+    if (info.setupUrl.empty() || info.setupSha256.empty()) {
+        // No hash in the manifest means nothing to verify against:
+        // refuse to download/execute rather than trusting blindly.
+        SetUpdateState("error",
+            "업데이트 파일 정보(다운로드 주소/해시)가 없어 중단했습니다.");
+        return;
+    }
+    if (!BeginUpdateBusy()) return;
+    SetUpdateState("downloading");
+    std::thread([info]() {
+        wchar_t tempDir[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempDir);
+        std::wstring tempFile = std::wstring(tempDir) +
+            L"aiopen_easyplayer_v" + info.version + L"_Setup.exe";
+        std::wstring actualHash;
+        long long lastPct = -1;
+        bool dlOk = AiOpenUpdater::detail::httpDownloadToFileAndHash(
+            info.setupUrl, tempFile, actualHash,
+            [&lastPct](uint64_t d, uint64_t t) {
+                long long pct = t > 0 ? (long long)(d * 100 / t) : 0;
+                if (pct == lastPct) return;
+                lastPct = pct;
+                {
+                    std::lock_guard<std::mutex> lk(g_updateMutex);
+                    g_update.downloaded = (long long)d;
+                    g_update.total = (long long)t;
+                }
+                BroadcastEvent("{\"type\":\"update\"}");
+            });
+        if (!dlOk) {
+            DeleteFileW(tempFile.c_str());
+            EndUpdateBusy();
+            SetUpdateState("error", "업데이트 파일 다운로드에 실패했습니다.");
+            return;
+        }
+        if (actualHash != info.setupSha256) {
+            // Hash mismatch: never execute, remove the bad file.
+            DeleteFileW(tempFile.c_str());
+            EndUpdateBusy();
+            SetUpdateState("error",
+                "다운로드한 파일의 무결성(SHA-256) 검증에 실패해 실행하지 않았습니다.");
+            return;
+        }
+        if ((g_selfTest || g_instanceTest) && g_updateNoLaunch) {
+            // Test hook: download+verify proven, installer not run.
+            EndUpdateBusy();
+            SetUpdateState("ready");
+            return;
+        }
+        std::wstring exeDir = AiOpenUpdater::detail::getCurrentExeDir();
+        bool isInstalled = AiOpenUpdater::detail::isInstalledInRegistryOrDir(
+            L"EasyPlayer", exeDir);
+        std::wstring params = L"--update --wait-pid " +
+            std::to_wstring(GetCurrentProcessId());
+        if (!isInstalled) params += L" --dir \"" + exeDir + L"\"";
+        SHELLEXECUTEINFOW sei = { sizeof(sei) };
+        sei.lpVerb = L"open";
+        sei.lpFile = tempFile.c_str();
+        sei.lpParameters = params.c_str();
+        sei.lpDirectory = tempDir;
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei)) {
+            EndUpdateBusy();
+            SetUpdateState("error", "설치 프로그램을 실행하지 못했습니다.");
+            return;
+        }
+        // Installer waits for this process (--wait-pid), then replaces
+        // the files. Close the player/playlist windows and exit so
+        // nothing locks EasyPlayer.exe/ffmpeg during install.
+        SetUpdateState("installing");
+        Sleep(600);  // let the page show the installing notice
+        KillAllStreams();
+        HWND playlist = FindWindowByTitle(L"재생목록", nullptr);
+        if (playlist) PostMessageW(playlist, WM_CLOSE, 0, 0);
+        HWND player = FindPlayerWindow();
+        if (player) PostMessageW(player, WM_CLOSE, 0, 0);
+        EndUpdateBusy();
+        g_updateExit = true;
+    }).detach();
+}
+// Startup + every 30 minutes, quietly. A found update only lights
+// the main-bar button via the page's update-status refresh; no
+// popup and nothing is downloaded until the user asks.
+static void StartUpdateLoop() {
+    std::thread([]() {
+        Sleep(10000);
+        for (;;) {
+            StartUpdateCheck();
+            Sleep(30 * 60 * 1000);
+        }
+    }).detach();
+}
+
 static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::string& mode,
                                             double startSec, int audioIdx) {
     wchar_t ss[64];
@@ -2167,6 +2410,29 @@ static void HandleClient(SOCKET s) {
                 SendText(s, 200, "OK", vtt, "text/vtt; charset=utf-8");
             }
         }
+    } else if (sub == "/update-status") {
+        if (method != "GET") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            SendText(s, 200, "OK", UpdateStatusJson(),
+                     "application/json; charset=utf-8");
+        }
+    } else if (sub == "/update-check") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            StartUpdateCheck();
+            SendText(s, 200, "OK", UpdateStatusJson(),
+                     "application/json; charset=utf-8");
+        }
+    } else if (sub == "/update-install") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            StartUpdateInstall();
+            SendText(s, 200, "OK", UpdateStatusJson(),
+                     "application/json; charset=utf-8");
+        }
     } else if (sub == "/open-caption-settings") {
         if (method != "POST") {
             SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
@@ -2491,6 +2757,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         if (a == L"--selftest") { g_selfTest = true; continue; }
         if (a == L"--instance-test") { g_instanceTest = true; continue; }
+        if (a.rfind(L"--update-manifest=", 0) == 0) {
+            g_updateManifestOverride = a.substr(18); continue;
+        }
+        if (a.rfind(L"--update-current=", 0) == 0) {
+            g_updateCurrentOverride = a.substr(17); continue;
+        }
+        if (a == L"--update-no-launch") { g_updateNoLaunch = true; continue; }
         if (a.rfind(L"--selftest-info=", 0) == 0) {
             if (!g_instanceTest) g_selfTest = true;
             g_selfTestInfoPath = a.substr(16);
@@ -2585,11 +2858,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
+    if (!g_selfTest && !g_instanceTest && isPrimary) StartUpdateLoop();
+
     // Lifetime: page heartbeat every 5s. Exit when the page is gone.
     for (;;) {
         Sleep(500);
         long long now = (long long)GetTickCount64();
         long long bye = g_byeAt.load();
+        if (g_updateExit.load()) break;
         if (bye != 0 && now - bye > 3000) break;
         if (now - startTick > 60000 && now - g_lastBeat.load() > 45000) break;
         if ((g_selfTest || g_instanceTest) && now - startTick > 600000) break;

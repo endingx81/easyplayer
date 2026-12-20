@@ -1,8 +1,8 @@
-# EasyPlayer v1.1.10 selftest verification (no GUI)
+# EasyPlayer v1.1.11 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
-import glob, http.client, json, os, subprocess, sys, threading, time, urllib.request, urllib.error, winreg
+import glob, hashlib, http.client, http.server, json, os, subprocess, sys, threading, time, urllib.request, urllib.error, winreg
 
 EXE = r"D:\coding\visualstudio\easyplayer\bin\Release\EasyPlayer.exe"
 FFPROBE = r"D:\coding\visualstudio\easyplayer\ffmpeg\ffprobe.exe"
@@ -218,6 +218,21 @@ check("exe remote debugging port for caption settings",
 check("exe cdp caption settings open",
       b"/json/new?chrome://settings/accessibility" in exe_bytes and
       "DevToolsActivePort".encode("utf-16le") in exe_bytes)
+# v1.1.11: update notice. Launcher checks versions.json (startup +
+# 30 min), main-bar button appears only when a newer version exists
+# (no popup), settings window holds current version/manual check/
+# install, download is SHA-256 verified before the installer runs.
+check("ui update button hidden until update available",
+      'id="updateBtn"' in _btn_row and b"#updateBtn { display: none" in body and
+      b"updateBtn" in body and b"refreshUpdate" in body)
+check("ui settings update section",
+      all(x in _settings for x in ("curVer", "updateStatus",
+                                   "updateCheckBtn", "updateInstallBtn")) and
+      "업데이트 확인".encode() in body)
+check("exe update manifest + endpoints",
+      "ai-open.kr/programs/versions.json".encode("utf-16le") in exe_bytes and
+      b"update-status" in exe_bytes and b"update-install" in exe_bytes and
+      "--wait-pid".encode("utf-16le") in exe_bytes)
 st, _, body = req("/playlist.json")
 items = json.loads(body)
 check("playlist count", len(items) == len(FILES), len(items))
@@ -593,6 +608,118 @@ if easyplayer_count() == 0:
         check("instance info removed", not os.path.exists(inst_info))
 else:
     print("SKIP single-instance test: EasyPlayer already running")
+
+
+# v1.1.11 update flow against a fake local versions.json: simulated
+# current version 1.0.0, --update-no-launch so the installer is
+# downloaded+verified but never executed.
+_upd_setup = b"FAKE-EASYPLAYER-SETUP-" + b"x" * 4096
+_upd = {"version": "9.9.9", "sha": hashlib.sha256(_upd_setup).hexdigest(),
+        "fail": False}
+class _UpdHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/versions.json" and not _upd["fail"]:
+            body = json.dumps({"programs": {"easyplayer": {
+                "version": _upd["version"],
+                "setup_url": f"http://127.0.0.1:{_upd_port}/setup.exe",
+                "setup_sha256": _upd["sha"],
+                "setup_size": len(_upd_setup)}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+        elif self.path == "/setup.exe":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(_upd_setup)))
+            self.end_headers(); self.wfile.write(_upd_setup)
+        else:
+            self.send_response(404); self.end_headers()
+_upd_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _UpdHandler)
+_upd_port = _upd_srv.server_address[1]
+threading.Thread(target=_upd_srv.serve_forever, daemon=True).start()
+_upd_info = os.path.join(DIR, "upd-info.txt")
+if os.path.exists(_upd_info): os.remove(_upd_info)
+_up = subprocess.Popen([EXE, "--selftest-info=" + _upd_info,
+                        f"--update-manifest=http://127.0.0.1:{_upd_port}/versions.json",
+                        "--update-current=1.0.0", "--update-no-launch"])
+_ubase = None
+for _ in range(100):
+    if os.path.exists(_upd_info):
+        for line in open(_upd_info).read().splitlines():
+            if line.startswith("PORT="):
+                kv = dict(x.split("=", 1) for x in line.split())
+                _ubase = f"http://127.0.0.1:{kv['PORT']}/{kv['TOKEN']}"
+        if _ubase: break
+    time.sleep(0.2)
+check("update selftest server starts", bool(_ubase))
+def _ureq(path, method="GET"):
+    r = urllib.request.Request(_ubase + path, method=method,
+                               data=b"{}" if method == "POST" else None)
+    try:
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            raw = resp.read()
+            try: return resp.status, json.loads(raw or b"{}")
+            except Exception: return resp.status, {}
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+def _uwait(states, timeout=30):
+    t0 = time.time(); d = {}
+    while time.time() - t0 < timeout:
+        _, d = _ureq("/update-status")
+        if d.get("state") in states: return d
+        time.sleep(0.3)
+    return d
+if _ubase:
+    st, d = _ureq("/update-status")
+    check("update status current version", st == 200 and
+          d.get("current") == "1.0.0", d)
+    st, _ = _ureq("/update-check")
+    check("update-check GET 405", st == 405)
+    _ureq("/update-check", "POST")
+    d = _uwait({"available", "uptodate", "error"})
+    check("update detects newer version", d.get("state") == "available" and
+          d.get("latest") == "9.9.9" and d.get("available"), d)
+    _ureq("/update-install", "POST")
+    d = _uwait({"ready", "error"})
+    _tmp_setup = os.path.join(os.environ.get("TEMP", ""),
+                              "aiopen_easyplayer_v9.9.9_Setup.exe")
+    check("update download+hash ok, installer not launched (test)",
+          d.get("state") == "ready" and os.path.exists(_tmp_setup) and
+          open(_tmp_setup, "rb").read() == _upd_setup, d)
+    if os.path.exists(_tmp_setup): os.remove(_tmp_setup)
+    # hash mismatch: must refuse and delete the downloaded file
+    _upd["version"] = "9.9.10"; _upd["sha"] = "0" * 64
+    _ureq("/update-check", "POST")
+    d = _uwait({"available", "error"})
+    check("update detects 9.9.10", d.get("state") == "available", d)
+    _ureq("/update-install", "POST")
+    d = _uwait({"ready", "error"})
+    _bad_setup = os.path.join(os.environ.get("TEMP", ""),
+                              "aiopen_easyplayer_v9.9.10_Setup.exe")
+    check("update hash mismatch refuses + deletes file",
+          d.get("state") == "error" and not os.path.exists(_bad_setup) and
+          "검증" in d.get("error", ""), d)
+    # older manifest version: up to date, no update offered
+    _upd["version"] = "0.9.0"
+    _upd["sha"] = hashlib.sha256(_upd_setup).hexdigest()
+    _ureq("/update-check", "POST")
+    d = _uwait({"uptodate", "available", "error"})
+    check("update older manifest is uptodate",
+          d.get("state") == "uptodate" and not d.get("available"), d)
+    # server error: quiet error state, nothing offered
+    _upd["fail"] = True
+    _ureq("/update-check", "POST")
+    d = _uwait({"error", "available", "uptodate"})
+    check("update server error is quiet error state",
+          d.get("state") == "error" and not d.get("available"), d)
+    _ureq("/bye")
+    try:
+        _up.wait(timeout=15)
+        check("update selftest exits after bye", True, _up.returncode)
+    except subprocess.TimeoutExpired:
+        check("update selftest exits after bye", False); _up.kill()
+_upd_srv.shutdown()
 
 print("RESULT", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

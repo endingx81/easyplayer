@@ -1,5 +1,11 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.11: update notice. The launcher checks versions.json at
+// startup and every 30 min; a newer version only shows an update
+// button on the main bar (no popup during playback). Clicking it
+// opens the settings window's update section (current version,
+// manual check, install button); the launcher downloads, verifies
+// SHA-256, runs the installer, and exits.
 // v1.1.9: no volume OSD (slider position only), playlist in its own
 // window (state synced through the local server), dragging the video
 // moves the window like a title bar (deltas go to the launcher,
@@ -109,6 +115,12 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     background: #0c2a33; border-radius: 20px; padding: 1px 7px; white-space: nowrap;
     display: none; }
   .volGroup { display: flex; align-items: center; gap: 3px; }
+  /* Update notice: hidden unless the launcher found a newer
+     version. Teal highlight so it is noticed without a popup. */
+  #updateBtn { display: none; background: #0e7490; border-color: #2dd4bf;
+    color: #fff; font-weight: 700; }
+  #updateBtn.show { display: inline-flex; }
+  #updateBtn:hover { background: #0891b2; }
   #guide { position: absolute; inset: 0; background: rgba(4,8,12,.72);
     display: none; align-items: center; justify-content: center; z-index: 40; padding: 20px; }
   #guide.open { display: flex; }
@@ -234,6 +246,16 @@ R"EPHTML(    <div id="guide">
           <div class="dlgNote">EasyPlayer 전용 크롬 프로필의 접근성 설정 창이 따로 열립니다.
             실시간 자막/실시간 번역 토글과 언어 팩은 거기서 확인하세요.</div>
         </fieldset>
+        <fieldset><legend>업데이트</legend>
+          <div class="dlgRow"><span>현재 버전</span>
+            <b id="curVer">-</b></div>
+          <div class="dlgNote" id="updateStatus">최신 버전을 확인하는 중…</div>
+          <div class="dlgRow" style="margin-top:8px">
+            <button id="updateCheckBtn" class="winBtn">업데이트 확인</button>
+            <button id="updateInstallBtn" class="winBtn default"
+              style="display:none">지금 업데이트</button>
+          </div>
+        </fieldset>
         <fieldset><legend>단축키</legend>
           <div class="dlgNote" style="margin-top:0;color:#000">스페이스 재생/일시정지 · ←/→ 스킵 ·
             마우스 휠/↑/↓ 볼륨 · M 음소거 · F 전체화면 · Esc 설정 닫기<br>
@@ -270,6 +292,7 @@ R"EPHTML(    <div id="guide">
       <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
         <input type="range" id="vol" min="0" max="100" value="100" title="볼륨"></span>
       <button id="fsBtn" class="iconBtn" title="전체화면 (F)">⛶</button>
+      <button id="updateBtn" class="iconBtn" title="새 버전 업데이트">⬆</button>
       <button id="settingsMenuBtn" class="iconBtn" title="설정">⚙</button>
     </div>
   </div>
@@ -1228,6 +1251,80 @@ $('ctxMenu').addEventListener('click', e => {
   else if (act === 'settings') openSettings();
 });
 
+// ----- update notice (v1.1.11) -----
+// The launcher checks versions.json (startup + every 30 min) and
+// owns download/hash/install; this page only renders the state.
+// A newer version lights the main-bar update button; no popup
+// interrupts playback. Installing starts only from the settings
+// window's update section.
+let updateState = null, updatePoll = null, updateErrShown = '';
+function renderUpdate(d) {
+  updateState = d;
+  $('curVer').textContent = 'v' + d.current;
+  const btn = $('updateBtn'), st = $('updateStatus'),
+        inst = $('updateInstallBtn'), chk = $('updateCheckBtn');
+  const showBtn = d.available || d.state === 'downloading' ||
+                  d.state === 'installing';
+  btn.classList.toggle('show', !!showBtn);
+  btn.title = d.latest ? ('새 버전 v' + d.latest + ' 업데이트') : '새 버전 업데이트';
+  inst.style.display = d.state === 'available' ? '' : 'none';
+  if (d.state === 'available')
+    inst.textContent = 'v' + d.latest + '로 업데이트';
+  chk.disabled = !!d.busy;
+  inst.disabled = !!d.busy;
+  if (d.state === 'checking') st.textContent = '최신 버전을 확인하는 중…';
+  else if (d.state === 'available')
+    st.textContent = '새 버전 v' + d.latest + '이(가) 있습니다. 업데이트하면 설치 파일을 내려받아 확인한 뒤 설치가 시작되고 플레이어는 종료됩니다.';
+  else if (d.state === 'downloading')
+    st.textContent = '업데이트 파일 다운로드 중… ' + d.percent + '%';
+  else if (d.state === 'installing') {
+    st.textContent = '설치 프로그램을 실행했습니다. 플레이어가 종료됩니다.';
+    toast('업데이트 설치를 시작합니다. 플레이어가 종료됩니다.', 6000);
+    setTimeout(() => { try { window.close(); } catch (e) {} }, 1500);
+  }
+  else if (d.state === 'uptodate')
+    st.textContent = '최신 버전입니다.';
+  else if (d.state === 'error') {
+    st.textContent = d.error || '업데이트 확인에 실패했습니다.';
+    // Toast only for a failed install attempt, once; a failed
+    // background check stays silent (settings text is enough).
+    if (d.error && d.error !== updateErrShown &&
+        (d.error.includes('다운로드') || d.error.includes('검증') ||
+         d.error.includes('실행'))) {
+      updateErrShown = d.error;
+      toast(d.error, 7000);
+    }
+  }
+  else st.textContent = '업데이트 확인을 눌러 최신 버전을 확인할 수 있습니다.';
+  const busy = d.state === 'checking' || d.state === 'downloading';
+  if (busy && !updatePoll)
+    updatePoll = setInterval(refreshUpdate, 700);
+  if (!busy && updatePoll) { clearInterval(updatePoll); updatePoll = null; }
+}
+async function refreshUpdate() {
+  try {
+    const r = await fetch('update-status');
+    renderUpdate(await r.json());
+  } catch (e) { /* launcher gone or busy: keep last state */ }
+}
+$('updateBtn').onclick = () => { openSettings(); refreshUpdate(); };
+$('updateCheckBtn').onclick = async () => {
+  updateErrShown = '';
+  try {
+    const r = await fetch('update-check', { method: 'POST' });
+    renderUpdate(await r.json());
+  } catch (e) { toast('업데이트 확인을 시작하지 못했습니다', 6000); }
+};
+$('updateInstallBtn').onclick = async () => {
+  updateErrShown = '';
+  try {
+    const r = await fetch('update-install', { method: 'POST' });
+    renderUpdate(await r.json());
+  } catch (e) { toast('업데이트를 시작하지 못했습니다', 6000); }
+};
+refreshUpdate();
+setInterval(refreshUpdate, 5 * 60 * 1000);
+
 // caption settings (dedicated profile; this --app window has no address bar)
 function openCaptionSettings() {
   fetch('open-caption-settings', { method: 'POST' })
@@ -1284,6 +1381,7 @@ try {
     let d = null;
     try { d = JSON.parse(e.data); } catch (err) { return; }
     if (!d) return;
+    if (d.type === 'update') { refreshUpdate(); return; }
     if (d.type === 'play-pos') {
       // Clicked in the separate playlist window.
       if (d.pos >= 0 && d.pos < playlist.length) playAt(d.pos, 0, true);
