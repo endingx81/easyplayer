@@ -416,3 +416,46 @@ versions.json `easyplayer` 항목, GitHub `endingx81/easyplayer` 저장소를 �
 - 검증용 CLI: `EasyPlayer.exe --translate-subtitle <입력> <출력.srt>
   [원본] [대상]` (입력은 자막 파일 또는 내장 자막 있는 영상).
   종료 코드 0=번역, 4=이미 대상 언어, 1=실패.
+
+## 단계 5 기록 (2026-12-21, v2.0.9): 음성인식 자막 생성 (whisper.cpp)
+- 우클릭 자막 메뉴/CC 메뉴와 설정창 음성인식·번역 탭에 "음성인식 자막
+  생성". 선택 오디오 트랙을 동봉 ffmpeg로 16kHz 모노 WAV 추출
+  (`%TEMP%\EasyPlayer`, 종료/취소 시 삭제) → whisper.cpp 로컬 엔진으로
+  인식 → 영상 옆 `movie.srt` 저장+즉시 적용. `movie.srt`가 이미 있으면
+  덮어쓰지 않고 `movie.whisper.srt`로 저장하고, 영상 폴더에 쓸 수 없으면
+  `%LOCALAPPDATA%\EasyPlayer\generated\`에 저장한다. 생성 자막 언어와
+  번역 대상이 다르면 완료 창에서 번역할지 묻고, 설정
+  "생성 후 자동 번역"을 켜면 단계 4 번역으로 바로 이어진다.
+- 엔진: 공식 릴리스 b5907 `whisper-bin-x64.zip`(CPU 빌드, zip SHA-256이
+  GitHub digest와 일치 확인)에서 `whisper-cli.exe`+`whisper.dll`+
+  `ggml.dll`/`ggml-base.dll`/`ggml-cpu-*.dll`(런타임 CPU 디스패치)
+  최소 셋만 exe 옆에 동봉하고 `LICENSE-whisper.txt`(MIT)를 함께 배포한다.
+  CUDA 빌드는 700MB+라 동봉하지 않음 — CPU 전용이 한계다.
+- 모델은 설치 파일에 넣지 않고 처음 쓸 때
+  `%LOCALAPPDATA%\EasyPlayer\models\`로 다운로드한다 (WinHTTP, 진행률
+  표시, 정확한 크기+SHA-256 검증, 실패 시 .part 삭제+재시도 안내).
+  기본 small(다국어, 487,601,967B), 선택 base(147,951,465B, 빠름).
+  설정에서 모델/언어(자동 감지 기본)/자동 번역을 고른다.
+- 진행 대화상자: 모델 다운로드 %/음성 추출/인식 진행(whisper `-pp`
+  콜백+세그먼트 종료 시각 중 앞선 쪽), 경과 시간, 긴 파일 경고,
+  취소 시 자식 프로세스 종료+임시 파일 정리.
+- 실측 (2026-12-21, 사용자 PC 6코어/12스레드, 8스레드):
+  - PC에서 Hugging Face 모델 직접 다운로드 정상 (curl 488MB 18초,
+    해시 일치; 프로그램 WinHTTP 경로도 모델 없는 상태에서 전체
+    20.3초에 다운로드+인식 완료, 크기/해시 검증 통과).
+  - small: 한국어/일본어/영어 샘플(TTS) 사실상 완벽 인식, 자동 감지
+    p>0.99. 속도 대략 실시간 4~5배 (2시간 영화면 약 25분 안팎).
+    base는 깨끗한 음성은 역시 정확하고 small보다 약 7배 빠르지만
+    소음 있는 실제 영화 음성에서는 small이 낫다고 보고 기본값으로 둠.
+  - Windows 기본 한국어 TTS(Heami) 샘플은 인식이 깨졌다 — 모델 문제가
+    아니라 그 합성 음성 품질 문제였다 (같은 문장 다른 TTS는 완벽).
+    검증 샘플을 만들 때 Heami를 쓰지 말 것.
+  - GUI 실측: 설정 탭 레이아웃, 진행 대화상자, 완료 후 번역 묻기 →
+    일본어 생성 자막을 한국어로 번역해 적용까지 확인. selftest에
+    모델 표/언어 매핑/로그 파싱/이름 규칙/SHA-256/설정 왕복/엔진 실행/
+    16kHz 추출/다운로드 헬퍼(로컬+실패) 검사를 추가했다.
+- 검증용 CLI: `EasyPlayer.exe --whisper-subtitle <영상> [출력.srt]
+  [언어] [모델]`. 종료 코드 0=생성, 2=취소, 1=실패.
+- 배포: 공용 `deploy_programs.ps1`이 snapalarm APK 부재로 막혀
+  EasyPlayer만 수동 배포했다 (업로드+카드/versions.json 갱신+구버전
+  삭제+라이브 200/크기/해시 확인). 다른 프로그램은 건드리지 않았다.

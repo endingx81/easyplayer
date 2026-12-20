@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.8";
+static const wchar_t* kAppVersion = L"2.0.9";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -421,6 +421,10 @@ struct Settings {
     bool translateOn = true;
     std::string captionLang = "ko-KR";   // live_caption_language
     std::string translateLang = "ko";    // live_translate_target_language
+    // 음성인식 자막 생성 (whisper.cpp 로컬 엔진, stage 5)
+    std::string whisperModel = "small";  // "small" (accurate) / "base" (fast)
+    std::string whisperLang = "auto";    // "auto" or whisper code (ko/en/ja/...)
+    bool whisperAutoTranslate = false;   // translate generated subs at once
     // 스킨·화면
     std::string theme = "dark";  // kThemes id, saved by name
     bool barAutoHide = true;   // fullscreen menu bar auto-hide
@@ -506,6 +510,11 @@ static void LoadSettings() {
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
     g_set.translateLang = getS("translateLang", "ko");
+    g_set.whisperModel = getS("whisperModel", "small");
+    if (g_set.whisperModel != "small" && g_set.whisperModel != "base")
+        g_set.whisperModel = "small";
+    g_set.whisperLang = getS("whisperLang", "auto");
+    g_set.whisperAutoTranslate = getB("whisperAutoTranslate", false);
     g_set.theme = kThemes[ThemeIndexFromName(getS("theme", "dark"))].id;
     g_themeIndex = ThemeIndexFromName(g_set.theme);  // applied at startup
     g_set.barAutoHide = getB("barAutoHide", true);
@@ -572,6 +581,9 @@ static void SaveSettings() {
     boolean("translateOn", g_set.translateOn);
     s += "captionLang=" + g_set.captionLang + "\n";
     s += "translateLang=" + g_set.translateLang + "\n";
+    s += "whisperModel=" + g_set.whisperModel + "\n";
+    s += "whisperLang=" + g_set.whisperLang + "\n";
+    boolean("whisperAutoTranslate", g_set.whisperAutoTranslate);
     s += "theme=" + g_set.theme + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
     boolean("alwaysOnTop", g_set.alwaysOnTop);
@@ -922,6 +934,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_REAPPLY_CHROME (WM_APP + 6)
 #define WM_APP_CAPTION_TOGGLE_DONE (WM_APP + 7)
 #define WM_APP_SUBTRANSLATE (WM_APP + 8)  // subtitle translation progress/done
+#define WM_APP_WHISPER (WM_APP + 9)       // whisper generation progress/done
 
 static void HandleConn(SOCKET s) {
     std::string req;
@@ -3159,7 +3172,7 @@ enum {
     ID_MENU_OPEN, ID_MENU_OPEN_FOLDER, ID_MENU_STOP, ID_MENU_SCREENSHOT,
     ID_MENU_MUTE, ID_MENU_INFO, ID_MENU_EXIT,
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301, ID_MENU_SUB_OFF = 3302,
-    ID_MENU_SUB_TRANSLATE = 3303,
+    ID_MENU_SUB_TRANSLATE = 3303, ID_MENU_WHISPER = 3304,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
@@ -4316,30 +4329,20 @@ static std::wstring PrepareSubTranslateJob(SubTranslateJob& job,
     job.outputPath = TranslatedSubPath(mediaPath, job.target, sourceSubPath);
     return L"";
 }
-static void StartSubtitleTranslation(HWND owner) {
-    if (g_subTranslating) return;
-    RefreshTracks();
-    const Track* trackPtr = SelectedSubTrack();
-    std::wstring mediaPath;
-    { std::lock_guard<std::mutex> lk(g_st.mu); mediaPath = g_st.file; }
-    auto tell = [&](const std::wstring& msg) {
-        SetStatusNote(msg);
-        if (!g_selfTest)
-            MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
-                        MB_OK | MB_ICONINFORMATION);
-    };
-    if (mediaPath.empty() || !trackPtr) {
-        tell(L"번역할 자막이 선택돼 있지 않습니다. 내장 자막(CC)을 켜고 "
-             L"텍스트 자막 트랙을 선택한 뒤 다시 눌러주세요.");
-        return;
-    }
-    Track track = *trackPtr;
-    if (IsImageSubCodec(track.codec)) {
-        tell(L"이미지 자막(PGS/VobSub)은 텍스트가 없어 번역할 수 없습니다. "
-             L"텍스트 자막 트랙을 선택해주세요.");
-        return;
-    }
-    // Progress dialog (modal to owner; playback keeps running).
+struct SubTranslateResult {
+    int state = 3;  // same codes as SubTranslateJob.state
+    std::wstring savedPath;
+    std::wstring message;
+    int fileGen = 0;
+};
+// Progress dialog (modal to owner; playback keeps running) + worker.
+// prepare() fills the job on the worker thread and returns "" or an
+// error message. Used by the selected-track translation and by the
+// whisper-generated-subtitle translation (stage 5).
+static SubTranslateResult RunSubTranslateDialog(
+    HWND owner, const std::wstring& title,
+    const std::function<std::wstring(SubTranslateJob&)>& prepare) {
+    SubTranslateResult result;
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -4376,12 +4379,14 @@ static void StartSubtitleTranslation(HWND owner) {
         y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
     }
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerSubTranslate",
-        (L"자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역")
-            .c_str(),
+        WS_EX_DLGMODALFRAME, L"EasyPlayerSubTranslate", title.c_str(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
         inst, nullptr);
-    if (!dlg) { g_subUi = nullptr; return; }
+    if (!dlg) {
+        g_subUi = nullptr;
+        result.message = L"번역 창을 열지 못했습니다.";
+        return result;
+    }
     ui.dlg = dlg;
     HFONT font = g_font;
     ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
@@ -4400,8 +4405,8 @@ static void StartSubtitleTranslation(HWND owner) {
         SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)font, TRUE);
     }
     g_subTranslating = true;
-    std::thread worker([&ui, track, mediaPath]() {
-        std::wstring prepErr = PrepareSubTranslateJob(ui.job, track, mediaPath);
+    std::thread worker([&ui, &prepare]() {
+        std::wstring prepErr = prepare(ui.job);
         if (!prepErr.empty()) {
             ui.job.state = 3;
             ui.job.message = prepErr;
@@ -4440,32 +4445,1058 @@ static void StartSubtitleTranslation(HWND owner) {
     if (quit) PostQuitMessage((int)msg.wParam);
     g_subTranslating = false;
     g_subUi = nullptr;
-    // Apply the result on the UI thread.
-    if (ui.job.state == 1) {
-        bool sameFile = ui.job.fileGen == g_fileGen;
+    result.state = ui.job.state;
+    result.savedPath = ui.job.savedPath;
+    result.message = ui.job.message;
+    result.fileGen = ui.job.fileGen;
+    return result;
+}
+// Apply a finished translation on the UI thread + tell the user.
+static void ApplySubTranslateResult(HWND owner,
+                                    const SubTranslateResult& result) {
+    HWND anchor = owner ? owner : g_main;
+    auto tell = [&](const std::wstring& msg) {
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(anchor, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+    };
+    if (result.state == 1) {
+        bool sameFile = result.fileGen == g_fileGen;
         if (sameFile) {
             g_set.ccOn = true;
             SaveSettings();
-            g_mpv.Cmd({"sub-add", WideToUtf8(ui.job.savedPath), "select"});
+            g_mpv.Cmd({"sub-add", WideToUtf8(result.savedPath), "select"});
             g_externalSubAdded = true;
             RefreshTracks();
-            SetStatusNote(L"번역 자막 적용: " + ui.job.savedPath);
+            SetStatusNote(L"번역 자막 적용: " + result.savedPath);
         } else {
             SetStatusNote(L"번역 자막 저장 (파일이 바뀌어 적용은 안 함): " +
-                          ui.job.savedPath);
+                          result.savedPath);
         }
         if (!g_selfTest)
             MessageBoxW(anchor, (L"번역 자막을 저장하고 적용했습니다.\n" +
-                                 ui.job.savedPath)
+                                 result.savedPath)
                                     .c_str(),
                         L"EasyPlayer", MB_OK | MB_ICONINFORMATION);
-    } else if (ui.job.state == 2) {
+    } else if (result.state == 2) {
         SetStatusNote(L"자막 번역을 취소했습니다.");
     } else {
-        tell(ui.job.message.empty() ? L"자막 번역에 실패했습니다."
-                                    : ui.job.message);
+        tell(result.message.empty() ? L"자막 번역에 실패했습니다."
+                                    : result.message);
     }
     if (g_main) RefreshUi();
+}
+static void StartSubtitleTranslation(HWND owner) {
+    if (g_subTranslating) return;
+    RefreshTracks();
+    const Track* trackPtr = SelectedSubTrack();
+    std::wstring mediaPath;
+    { std::lock_guard<std::mutex> lk(g_st.mu); mediaPath = g_st.file; }
+    auto tell = [&](const std::wstring& msg) {
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+    };
+    if (mediaPath.empty() || !trackPtr) {
+        tell(L"번역할 자막이 선택돼 있지 않습니다. 내장 자막(CC)을 켜고 "
+             L"텍스트 자막 트랙을 선택한 뒤 다시 눌러주세요.");
+        return;
+    }
+    Track track = *trackPtr;
+    if (IsImageSubCodec(track.codec)) {
+        tell(L"이미지 자막(PGS/VobSub)은 텍스트가 없어 번역할 수 없습니다. "
+             L"텍스트 자막 트랙을 선택해주세요.");
+        return;
+    }
+    auto result = RunSubTranslateDialog(
+        owner,
+        L"자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역",
+        [track, mediaPath](SubTranslateJob& job) {
+            return PrepareSubTranslateJob(job, track, mediaPath);
+        });
+    ApplySubTranslateResult(owner, result);
+}
+// Translate an .srt file (whisper-generated, stage 5) into the saved
+// target language and apply it. sourceLang is the detected whisper
+// language code ("" = auto-detect in the translator).
+static void StartSubtitleTranslationFromFile(HWND owner,
+                                             const std::wstring& srtPath,
+                                             const std::wstring& mediaPath,
+                                             const std::string& sourceLang) {
+    if (g_subTranslating) return;
+    int fileGen = g_fileGen;
+    auto result = RunSubTranslateDialog(
+        owner,
+        L"생성 자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역",
+        [srtPath, mediaPath, sourceLang, fileGen](SubTranslateJob& job) {
+            job.mediaPath = mediaPath;
+            job.target = g_set.translateLang;
+            job.sourceSetting = sourceLang.empty() ? "auto" : sourceLang;
+            job.fileGen = fileGen;
+            JobProgress(job, 0, L"생성 자막 읽는 중…");
+            job.cues = ParseSrt(ReadWholeFileUtf8(srtPath));
+            if (job.cues.empty())
+                return std::wstring(L"생성 자막에서 번역할 텍스트를 "
+                                    L"찾지 못했습니다.");
+            job.outputPath =
+                TranslatedSubPath(mediaPath, job.target, srtPath);
+            return std::wstring();
+        });
+    ApplySubTranslateResult(owner, result);
+}
+
+static bool HasFileNow();  // fwd (menus section)
+// ---------- speech-recognition subtitle generation (stage 5, v2.0.9) ----------
+// Chrome live captions cannot be captured as text, so subtitles are
+// generated locally with whisper.cpp (MIT, ggml-org): the selected
+// audio track is extracted to 16kHz mono WAV with the bundled ffmpeg,
+// whisper-cli.exe transcribes it to SRT, the result is saved next to
+// the media file (<stem>.srt, or <stem>.whisper.srt when <stem>.srt
+// already exists so a user subtitle is never overwritten) and applied
+// immediately. The whisper binaries (whisper-cli.exe + ggml/whisper
+// DLLs, official whisper-bin-x64.zip b5907, CPU build) ship beside
+// EasyPlayer.exe; the model is NOT in the installer and is downloaded
+// on first use to %LOCALAPPDATA%\EasyPlayer\models\ with size+SHA-256
+// verification. Default model is multilingual small (accurate for
+// ko/ja/en); base is the faster option. Measured 2026-12-21 on the
+// user PC (6C/12T, 8 threads): small transcribed clean ko/ja/en TTS
+// samples essentially perfectly with auto-detect p>0.99 at roughly
+// 4-5x realtime; base was also exact on clean speech and ~7x faster
+// than small. GPU (CUDA) builds are not bundled (700MB+), CPU only.
+struct WhisperModelSpec {
+    const char* id;           // settings value
+    const wchar_t* label;     // settings combo label
+    const wchar_t* fileName;  // ggml-*.bin
+    long long size;           // exact bytes (Hugging Face LFS)
+    const char* sha256;       // lowercase hex
+    const wchar_t* url;
+    double estFactor;         // recognition seconds per media second
+};
+static const WhisperModelSpec kWhisperModels[] = {
+    {"small", L"small — 정확 (488MB, 한국어/일본어 권장)",
+     L"ggml-small.bin", 487601967LL,
+     "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-small.bin",
+     0.23},
+    {"base", L"base — 빠름 (148MB, 정확도는 낮음)",
+     L"ggml-base.bin", 147951465LL,
+     "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-base.bin",
+     0.05},
+};
+static const int kWhisperModelCount =
+    (int)(sizeof(kWhisperModels) / sizeof(kWhisperModels[0]));
+static const WhisperModelSpec& WhisperModelById(const std::string& id) {
+    for (auto& m : kWhisperModels)
+        if (id == m.id) return m;
+    return kWhisperModels[0];
+}
+static std::wstring WhisperModelDir() {
+    return AppDataDir() + L"\\models";
+}
+static std::wstring WhisperModelPath(const WhisperModelSpec& spec) {
+    return WhisperModelDir() + L"\\" + spec.fileName;
+}
+static std::wstring WhisperExePath() {
+    return ExeDir() + L"\\whisper-cli.exe";
+}
+static long long FileSizeOf(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        return -1;
+    return ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+}
+// Settings value -> whisper -l code. "auto" stays auto; the settings
+// combo stores target-style codes, so zh-CN maps to whisper's zh.
+static std::string WhisperLangCode(const std::string& setting) {
+    static const char* kCodes[] = {"ko", "en", "ja", "zh", "es",
+                                   "fr", "de", "it", "pt"};
+    std::string base = BaseLangCode(setting);
+    for (auto c : kCodes)
+        if (base == c) return base;
+    return "auto";
+}
+// whisper-cli -pp line: "whisper_print_progress_callback: progress = 42%"
+static bool ParseWhisperProgress(const std::string& line, int& pct) {
+    size_t p = line.find("progress =");
+    if (p == std::string::npos) return false;
+    pct = atoi(line.c_str() + p + 10);
+    return pct >= 0 && pct <= 100;
+}
+// "whisper_full_with_state: auto-detected language: ko (p = 0.994945)"
+static bool ParseWhisperDetectedLang(const std::string& line,
+                                     std::string& lang) {
+    size_t p = line.find("auto-detected language:");
+    if (p == std::string::npos) return false;
+    p += 23;
+    while (p < line.size() && line[p] == ' ') p++;
+    size_t e = p;
+    while (e < line.size() && line[e] >= 'a' && line[e] <= 'z') e++;
+    if (e - p < 2 || e - p > 3) return false;
+    lang = line.substr(p, e - p);
+    return true;
+}
+// Segment line "[00:01:23.456 --> 00:01:25.000] text": end seconds.
+static bool ParseWhisperSegmentEnd(const std::string& line, double& endSec) {
+    if (line.empty() || line[0] != '[') return false;
+    size_t arrow = line.find("-->");
+    if (arrow == std::string::npos) return false;
+    int h = 0, m = 0;
+    double sec = 0;
+    if (sscanf_s(line.c_str() + arrow + 3, " %d:%d:%lf", &h, &m, &sec) != 3)
+        return false;
+    endSec = h * 3600 + m * 60 + sec;
+    return true;
+}
+// <stem>.srt next to the media; if that name is taken (existing user
+// subtitle) use <stem>.whisper.srt instead of overwriting it. A stale
+// .whisper.srt from an earlier generation is replaced.
+static std::wstring WhisperOutputPath(const std::wstring& mediaPath) {
+    std::wstring plain =
+        DirName(mediaPath) + L"\\" + StemName(mediaPath) + L".srt";
+    if (!FileExists(plain)) return plain;
+    return DirName(mediaPath) + L"\\" + StemName(mediaPath) +
+           L".whisper.srt";
+}
+static bool Sha256FileHex(const std::wstring& path, std::string& hexOut,
+                          const std::atomic<bool>* cancel = nullptr) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    bool ok = CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES,
+                                   CRYPT_VERIFYCONTEXT) &&
+              CryptCreateHash(prov, CALG_SHA_256, 0, 0, &hash);
+    char buf[262144];
+    DWORD got = 0;
+    while (ok && ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0) {
+        if (cancel && *cancel) { ok = false; break; }
+        ok = CryptHashData(hash, (const BYTE*)buf, got, 0) != FALSE;
+    }
+    CloseHandle(f);
+    BYTE digest[32];
+    DWORD digestLen = sizeof digest;
+    if (ok)
+        ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &digestLen, 0) &&
+             digestLen == 32;
+    if (hash) CryptDestroyHash(hash);
+    if (prov) CryptReleaseContext(prov, 0);
+    if (!ok) return false;
+    static const char* kHex = "0123456789abcdef";
+    hexOut.clear();
+    for (int i = 0; i < 32; i++) {
+        hexOut += kHex[digest[i] >> 4];
+        hexOut += kHex[digest[i] & 15];
+    }
+    return true;
+}
+// Download url -> destPath (a .part file the caller renames after
+// verification) with WinHTTP. Follows redirects (Hugging Face resolve
+// -> CDN). progress(downloaded, total) is called at most every 200ms;
+// total is expectedSize when the server does not send a length.
+static bool DownloadFileWinHttp(
+    const std::wstring& url, const std::wstring& destPath,
+    long long expectedSize,
+    const std::function<void(long long, long long)>& progress,
+    const std::atomic<bool>& cancel, std::wstring& err) {
+    // Minimal URL split: scheme://host[:port]/path
+    size_t schemeEnd = url.find(L"://");
+    if (schemeEnd == std::wstring::npos) {
+        err = L"잘못된 다운로드 주소입니다.";
+        return false;
+    }
+    bool https = url.compare(0, schemeEnd, L"https") == 0;
+    std::wstring rest = url.substr(schemeEnd + 3);
+    size_t slash = rest.find(L'/');
+    std::wstring hostPort =
+        slash == std::wstring::npos ? rest : rest.substr(0, slash);
+    std::wstring path =
+        slash == std::wstring::npos ? L"/" : rest.substr(slash);
+    std::wstring host = hostPort;
+    int port = https ? 443 : 80;
+    size_t colon = hostPort.rfind(L':');
+    if (colon != std::wstring::npos) {
+        host = hostPort.substr(0, colon);
+        port = _wtoi(hostPort.substr(colon + 1).c_str());
+    }
+    HINTERNET session = WinHttpOpen(L"EasyPlayer/2.0.9",
+                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        err = L"네트워크를 초기화하지 못했습니다.";
+        return false;
+    }
+    WinHttpSetTimeouts(session, 30000, 30000, 30000, 60000);
+    HINTERNET connect = WinHttpConnect(session, host.c_str(),
+                                       (INTERNET_PORT)port, 0);
+    HINTERNET request = nullptr;
+    if (connect)
+        request = WinHttpOpenRequest(
+            connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            https ? WINHTTP_FLAG_SECURE : 0);
+    bool ok = false;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (request) {
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY,
+                         &redirect, sizeof redirect);
+        if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(request, nullptr)) {
+            DWORD status = 0, statusLen = sizeof status;
+            WinHttpQueryHeaders(request,
+                                WINHTTP_QUERY_STATUS_CODE |
+                                    WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status,
+                                &statusLen, WINHTTP_NO_HEADER_INDEX);
+            if (status != 200) {
+                err = L"다운로드 서버가 오류를 반환했습니다 (HTTP " +
+                      std::to_wstring(status) + L").";
+            } else {
+                long long total = expectedSize;
+                wchar_t lenBuf[64] = {};
+                DWORD lenBufLen = sizeof lenBuf;
+                if (WinHttpQueryHeaders(
+                        request, WINHTTP_QUERY_CONTENT_LENGTH,
+                        WINHTTP_HEADER_NAME_BY_INDEX, lenBuf, &lenBufLen,
+                        WINHTTP_NO_HEADER_INDEX)) {
+                    long long serverLen = _wtoi64(lenBuf);
+                    if (serverLen > 0) total = serverLen;
+                }
+                file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0,
+                                   nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE) {
+                    err = L"모델 파일을 만들지 못했습니다: " + destPath;
+                } else {
+                    ok = true;
+                    long long downloaded = 0;
+                    long long lastReport = 0;
+                    char buf[131072];
+                    for (;;) {
+                        if (cancel) { ok = false; break; }
+                        DWORD avail = 0;
+                        if (!WinHttpQueryDataAvailable(request, &avail)) {
+                            err = L"다운로드 중 연결이 끊겼습니다.";
+                            ok = false;
+                            break;
+                        }
+                        if (avail == 0) break;
+                        DWORD want =
+                            std::min<DWORD>(avail, (DWORD)sizeof buf);
+                        DWORD got = 0;
+                        if (!WinHttpReadData(request, buf, want, &got) ||
+                            got == 0) {
+                            err = L"다운로드 중 연결이 끊겼습니다.";
+                            ok = false;
+                            break;
+                        }
+                        DWORD written = 0;
+                        if (!WriteFile(file, buf, got, &written, nullptr) ||
+                            written != got) {
+                            err = L"모델 파일을 쓰지 못했습니다 (디스크 "
+                                  L"공간을 확인해주세요).";
+                            ok = false;
+                            break;
+                        }
+                        downloaded += got;
+                        long long now = NowMs();
+                        if (progress && now - lastReport >= 200) {
+                            lastReport = now;
+                            progress(downloaded, total);
+                        }
+                    }
+                    if (ok && progress) progress(downloaded, total);
+                }
+            }
+        } else {
+            err = L"다운로드 서버에 연결하지 못했습니다. 인터넷 연결을 "
+                  L"확인해주세요.";
+        }
+    } else {
+        err = L"다운로드 서버에 연결하지 못했습니다. 인터넷 연결을 "
+              L"확인해주세요.";
+    }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    if (!ok) DeleteFileW(destPath.c_str());
+    return ok;
+}
+// Run a hidden process, merging stdout+stderr into line callbacks.
+// Returns the exit code, -1 when cancelled (process terminated), or
+// -2 when the process could not be started. tail keeps the last
+// output for error messages.
+static int RunCaptureProcess(
+    const std::wstring& cmd, const std::atomic<bool>& cancel,
+    const std::function<void(const std::string&)>& onLine,
+    std::string* tail = nullptr) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -2;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    BOOL started = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr,
+                                  TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                  &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) {
+        CloseHandle(rd);
+        return -2;
+    }
+    std::thread reader([&]() {
+        std::string pending;
+        char buf[8192];
+        DWORD got = 0;
+        while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) {
+            pending.append(buf, got);
+            size_t pos;
+            while ((pos = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                pending.erase(0, pos + 1);
+                if (tail) {
+                    *tail += line + "\n";
+                    if (tail->size() > 8192)
+                        tail->erase(0, tail->size() - 8192);
+                }
+                if (onLine) onLine(line);
+            }
+        }
+        if (!pending.empty()) {
+            if (tail) *tail += pending;
+            if (onLine) onLine(pending);
+        }
+    });
+    bool cancelled = false;
+    for (;;) {
+        DWORD wait = WaitForSingleObject(pi.hProcess, 100);
+        if (wait == WAIT_OBJECT_0) break;
+        if (cancel) {
+            cancelled = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+    }
+    reader.join();
+    CloseHandle(rd);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return cancelled ? -1 : (int)code;
+}
+
+struct WhisperJob {
+    // input
+    std::wstring mediaPath;
+    int audioFfIndex = -1;      // ffmpeg stream index; -1 = first audio
+    double durationSec = 0;     // for progress/estimate; 0 = unknown
+    std::string modelId = "small";
+    std::string langSetting = "auto";
+    std::wstring outputOverride;  // CLI only; empty = naming rule
+    int fileGen = 0;
+    std::atomic<bool> cancel{false};
+    std::function<void(int, const std::wstring&)> progress;
+    // output
+    int state = 0;  // 0 running, 1 done, 2 cancelled, 3 error
+    std::wstring message;
+    std::wstring savedPath;
+    std::string detectedLang;
+    int cueCount = 0;
+    bool modelDownloaded = false;
+};
+static void WhisperProgress(WhisperJob& job, int pct,
+                            const std::wstring& text) {
+    if (job.progress) job.progress(std::clamp(pct, 0, 100), text);
+}
+static std::wstring WhisperTempDir() {
+    wchar_t dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, dir);
+    std::wstring out = std::wstring(dir) + L"EasyPlayer";
+    SHCreateDirectoryExW(nullptr, out.c_str(), nullptr);
+    return out;
+}
+// Make sure the model file is present and intact; download it (with
+// progress in the 0..100 phase range) when missing or size-mismatched.
+static bool EnsureWhisperModel(
+    WhisperJob& job, const WhisperModelSpec& spec, std::wstring& modelPath,
+    const std::function<void(int, const std::wstring&)>& phaseProgress) {
+    modelPath = WhisperModelPath(spec);
+    if (FileSizeOf(modelPath) == spec.size) return true;
+    SHCreateDirectoryExW(nullptr, WhisperModelDir().c_str(), nullptr);
+    if (FileExists(modelPath)) DeleteFileW(modelPath.c_str());
+    std::wstring part = modelPath + L".part";
+    DeleteFileW(part.c_str());
+    std::wstring sizeMb = std::to_wstring(spec.size / (1024 * 1024));
+    phaseProgress(0, L"음성인식 모델(" + Utf8ToWide(spec.id) + L", " +
+                         sizeMb + L"MB)을 처음 한 번 내려받습니다…");
+    std::wstring err;
+    bool ok = DownloadFileWinHttp(
+        spec.url, part, spec.size,
+        [&](long long downloaded, long long total) {
+            int pct = total > 0 ? (int)(downloaded * 100 / total) : 0;
+            phaseProgress(pct,
+                          L"음성인식 모델 다운로드 중… " +
+                              std::to_wstring(pct) + L"% (" +
+                              std::to_wstring(downloaded / (1024 * 1024)) +
+                              L"MB / " + sizeMb + L"MB)");
+        },
+        job.cancel, err);
+    if (!ok) {
+        DeleteFileW(part.c_str());
+        if (job.cancel) {
+            job.state = 2;
+        } else {
+            job.state = 3;
+            job.message = L"음성인식 모델을 내려받지 못했습니다. " + err +
+                          L" 다시 시도하면 다운로드를 새로 시작합니다.";
+        }
+        return false;
+    }
+    job.modelDownloaded = true;
+    phaseProgress(100, L"모델 파일 확인 중…");
+    std::string sha;
+    if (FileSizeOf(part) != spec.size ||
+        !Sha256FileHex(part, sha, &job.cancel) || sha != spec.sha256) {
+        DeleteFileW(part.c_str());
+        if (job.cancel) {
+            job.state = 2;
+        } else {
+            job.state = 3;
+            job.message = L"내려받은 모델 파일이 손상됐습니다 (크기/해시 "
+                          L"불일치). 다시 시도해주세요.";
+        }
+        return false;
+    }
+    if (!MoveFileExW(part.c_str(), modelPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(part.c_str());
+        job.state = 3;
+        job.message = L"모델 파일을 저장하지 못했습니다: " + modelPath;
+        return false;
+    }
+    return true;
+}
+// Full pipeline: model -> 16kHz WAV extract -> whisper-cli -> SRT.
+// Runs on a worker thread; progress percent is overall (model download
+// 0..40 when needed, extraction next, recognition to 100).
+static bool RunWhisperJob(WhisperJob& job) {
+    const WhisperModelSpec& spec = WhisperModelById(job.modelId);
+    std::wstring modelPath = WhisperModelPath(spec);
+    bool needDownload = FileSizeOf(modelPath) != spec.size;
+    int extractFrom = needDownload ? 40 : 0;
+    int recogFrom = needDownload ? 45 : 5;
+    auto phase = [&](int from, int to) {
+        return [&job, from, to](int pct, const std::wstring& text) {
+            WhisperProgress(job, from + (to - from) * pct / 100, text);
+        };
+    };
+    if (!FileExists(WhisperExePath())) {
+        job.state = 3;
+        job.message = L"음성인식 엔진(whisper-cli.exe)을 찾을 수 없습니다. "
+                      L"EasyPlayer를 다시 설치해주세요.";
+        return false;
+    }
+    if (!EnsureWhisperModel(job, spec, modelPath, phase(0, extractFrom)))
+        return false;
+    if (job.cancel) { job.state = 2; return false; }
+
+    std::wstring tempDir = WhisperTempDir();
+    std::wstring tag = L"whisper-" +
+                       std::to_wstring(GetCurrentProcessId()) + L"-" +
+                       std::to_wstring(NowMs() % 1000000);
+    std::wstring wavPath = tempDir + L"\\" + tag + L".wav";
+    std::wstring srtBase = tempDir + L"\\" + tag;
+    std::wstring srtPath = srtBase + L".srt";
+    auto cleanup = [&]() {
+        DeleteFileW(wavPath.c_str());
+        DeleteFileW(srtPath.c_str());
+    };
+
+    // 1) Extract the selected audio track as 16kHz mono WAV.
+    WhisperProgress(job, extractFrom, L"음성 추출 중…");
+    std::wstring mapArg = job.audioFfIndex >= 0
+                              ? L"0:" + std::to_wstring(job.audioFfIndex)
+                              : std::wstring(L"0:a:0");
+    std::wstring ffCmd = QuoteArg(FfmpegPath()) +
+                         L" -hide_banner -nostdin -y -i " +
+                         QuoteArg(job.mediaPath) + L" -map " + mapArg +
+                         L" -vn -ac 1 -ar 16000 -c:a pcm_s16le " +
+                         QuoteArg(wavPath);
+    std::string ffTail;
+    int ffCode = RunCaptureProcess(
+        ffCmd, job.cancel,
+        [&](const std::string& line) {
+            // ffmpeg stats: "... time=00:01:23.45 ..."
+            size_t p = line.find("time=");
+            if (p == std::string::npos || job.durationSec <= 0) return;
+            int h = 0, m = 0;
+            double sec = 0;
+            if (sscanf_s(line.c_str() + p + 5, "%d:%d:%lf", &h, &m, &sec) ==
+                3) {
+                double done = h * 3600 + m * 60 + sec;
+                int pct = (int)(done * 100 / job.durationSec);
+                phase(extractFrom, recogFrom)(
+                    std::clamp(pct, 0, 100), L"음성 추출 중…");
+            }
+        },
+        &ffTail);
+    if (ffCode == -1 || job.cancel) {
+        cleanup();
+        job.state = 2;
+        return false;
+    }
+    if (ffCode != 0 || FileSizeOf(wavPath) <= 44) {
+        cleanup();
+        job.state = 3;
+        job.message = L"영상에서 음성을 추출하지 못했습니다. 오디오 트랙이 "
+                      L"있는 파일인지 확인해주세요.";
+        return false;
+    }
+
+    // 2) Transcribe. Progress from -pp callbacks and segment end times
+    // (whichever is further), detected language from the log line.
+    std::string lang = WhisperLangCode(job.langSetting);
+    job.detectedLang = lang == "auto" ? "" : lang;
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    int threads = std::clamp((int)sysInfo.dwNumberOfProcessors - 2, 2, 8);
+    WhisperProgress(job, recogFrom,
+                    L"음성인식 시작… (모델 " + Utf8ToWide(spec.id) +
+                        L", CPU " + std::to_wstring(threads) +
+                        L"스레드, 긴 파일은 오래 걸릴 수 있습니다)");
+    std::wstring cmd = QuoteArg(WhisperExePath()) + L" -m " +
+                       QuoteArg(modelPath) + L" -f " + QuoteArg(wavPath) +
+                       L" -l " + Utf8ToWide(lang) + L" -osrt -of " +
+                       QuoteArg(srtBase) + L" -pp -sns -t " +
+                       std::to_wstring(threads);
+    long long recogStart = NowMs();
+    int bestPct = 0;
+    std::string tail;
+    int code = RunCaptureProcess(
+        cmd, job.cancel,
+        [&](const std::string& line) {
+            std::string detected;
+            if (ParseWhisperDetectedLang(line, detected))
+                job.detectedLang = detected;
+            int pct = -1;
+            if (ParseWhisperProgress(line, pct))
+                bestPct = std::max(bestPct, pct);
+            double endSec = 0;
+            if (ParseWhisperSegmentEnd(line, endSec) &&
+                job.durationSec > 0)
+                bestPct = std::max(
+                    bestPct, (int)(endSec * 100 / job.durationSec));
+            if (pct >= 0 || endSec > 0) {
+                long long elapsed = (NowMs() - recogStart) / 1000;
+                std::wstring text =
+                    L"음성인식 중… " + std::to_wstring(bestPct) + L"%";
+                if (endSec > 0)
+                    text += L" (영상 " +
+                            Utf8ToWide(FmtTime(endSec)) + L" 지점)";
+                text += L", 경과 " + Utf8ToWide(FmtTime((double)elapsed));
+                phase(recogFrom, 100)(std::clamp(bestPct, 0, 100), text);
+            }
+        },
+        &tail);
+    if (code == -1 || job.cancel) {
+        cleanup();
+        job.state = 2;
+        return false;
+    }
+    if (code != 0 || !FileExists(srtPath)) {
+        cleanup();
+        job.state = 3;
+        job.message = L"음성인식에 실패했습니다 (whisper 종료 코드 " +
+                      std::to_wstring(code) + L").";
+        return false;
+    }
+
+    // 3) Save next to the media file (BOM added for other players).
+    std::string content = ReadWholeFileUtf8(srtPath);
+    auto cues = ParseSrt(content);
+    if (cues.empty()) {
+        cleanup();
+        job.state = 3;
+        job.message = L"음성을 인식하지 못했습니다. 대사가 없는 파일이거나 "
+                      L"소리가 너무 작을 수 있습니다.";
+        return false;
+    }
+    job.cueCount = (int)cues.size();
+    std::wstring outPath = job.outputOverride.empty()
+                               ? WhisperOutputPath(job.mediaPath)
+                               : job.outputOverride;
+    auto writeOut = [&](const std::wstring& path) {
+        std::string body = "\xEF\xBB\xBF" + content;
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(f, body.data(), (DWORD)body.size(), &written,
+                            nullptr) &&
+                  written == body.size();
+        CloseHandle(f);
+        if (!ok) DeleteFileW(path.c_str());
+        return ok;
+    };
+    bool fellBack = false;
+    if (!writeOut(outPath)) {
+        // Media folder not writable (e.g. read-only drive): keep the
+        // subtitle under AppData instead of losing the work.
+        std::wstring dir = AppDataDir() + L"\\generated";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        outPath = dir + L"\\" + StemName(job.mediaPath) + L".whisper.srt";
+        fellBack = true;
+        if (!writeOut(outPath)) {
+            cleanup();
+            job.state = 3;
+            job.message = L"생성 자막을 저장하지 못했습니다: " + outPath;
+            return false;
+        }
+    }
+    cleanup();
+    job.savedPath = outPath;
+    job.state = 1;
+    job.message = fellBack
+                      ? L"영상 폴더에 쓸 수 없어 다른 곳에 저장했습니다."
+                      : L"";
+    WhisperProgress(job, 100, L"음성인식 자막 생성 완료");
+    return true;
+}
+
+// ---- GUI: progress dialog + start from menu/settings ----
+static std::atomic<bool> g_whisperRunning{false};
+struct WhisperUi {
+    WhisperJob job;
+    HWND dlg = nullptr;
+    HWND label = nullptr;
+    HWND bar = nullptr;
+    std::mutex mu;
+    int percent = 0;
+    std::wstring text;
+    bool finished = false;
+    long long startMs = 0;
+};
+static WhisperUi* g_whisperUi = nullptr;
+static const Track* SelectedAudioTrack() {
+    for (auto& t : g_tracks)
+        if (t.type == "audio" && t.selected) return &t;
+    return nullptr;
+}
+static bool HasAudioTrack() {
+    for (auto& t : g_tracks)
+        if (t.type == "audio") return true;
+    return false;
+}
+// Menu/settings label + enabled state for the generate item.
+static void WhisperMenuState(std::wstring& label, bool& enabled) {
+    label = L"음성인식 자막 생성…";
+    enabled = false;
+    if (g_whisperRunning) {
+        label = L"음성인식 자막 생성 (생성 중…)";
+        return;
+    }
+    if (!HasFileNow()) {
+        label += L" (파일 없음)";
+        return;
+    }
+    RefreshTracks();
+    if (!HasAudioTrack()) {
+        label += L" (오디오 트랙 없음)";
+        return;
+    }
+    enabled = true;
+}
+static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
+                                    LPARAM lp) {
+    WhisperUi* ui = g_whisperUi;
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDCANCEL && ui) {
+            ui->job.cancel = true;
+            if (ui->label)
+                SetWindowTextW(ui->label,
+                               L"취소 중… (임시 파일을 정리합니다)");
+            EnableWindow(GetDlgItem(hwnd, IDCANCEL), FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (ui && !ui->finished) {
+            ui->job.cancel = true;
+            if (ui->label)
+                SetWindowTextW(ui->label,
+                               L"취소 중… (임시 파일을 정리합니다)");
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_TIMER:
+    case WM_APP_WHISPER: {
+        if (!ui) return 0;
+        int pct;
+        std::wstring text;
+        bool finished;
+        {
+            std::lock_guard<std::mutex> lk(ui->mu);
+            pct = ui->percent;
+            text = ui->text;
+            finished = ui->finished;
+        }
+        if (ui->bar) SendMessageW(ui->bar, PBM_SETPOS, pct, 0);
+        if (ui->label && !text.empty()) {
+            if (!finished && ui->startMs > 0) {
+                long long elapsed = (NowMs() - ui->startMs) / 1000;
+                text += L"\n전체 경과 " +
+                        Utf8ToWide(FmtTime((double)elapsed)) +
+                        L" · 재생은 계속됩니다. 취소하면 임시 파일이 "
+                        L"지워집니다.";
+            }
+            SetWindowTextW(ui->label, text.c_str());
+        }
+        if (finished) DestroyWindow(hwnd);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void StartWhisperSubtitle(HWND owner) {
+    HWND anchor = owner ? owner : g_main;
+    auto tell = [&](const std::wstring& msg) {
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(anchor, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+    };
+    if (g_whisperRunning) {
+        tell(L"음성인식 자막을 이미 생성 중입니다.");
+        return;
+    }
+    if (g_subTranslating) {
+        tell(L"자막 번역이 진행 중입니다. 끝난 뒤 다시 눌러주세요.");
+        return;
+    }
+    RefreshTracks();
+    std::wstring mediaPath;
+    bool hasFile;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        mediaPath = g_st.file;
+        hasFile = g_st.hasFile;
+    }
+    if (!hasFile || mediaPath.empty()) {
+        tell(L"먼저 영상 파일을 열어주세요.");
+        return;
+    }
+    if (!HasAudioTrack()) {
+        tell(L"오디오 트랙이 없는 파일이라 음성인식 자막을 만들 수 "
+             L"없습니다.");
+        return;
+    }
+    const Track* audio = SelectedAudioTrack();
+    int audioFfIndex = audio ? audio->ffIndex : -1;
+    double duration = g_mpv.GetDouble("duration", 0);
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
+    InitCommonControlsEx(&icc);
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = WhisperProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"EasyPlayerWhisper";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+    }
+    WhisperUi ui;
+    g_whisperUi = &ui;
+    ui.startMs = NowMs();
+    ui.job.mediaPath = mediaPath;
+    ui.job.audioFfIndex = audioFfIndex;
+    ui.job.durationSec = duration;
+    ui.job.modelId = g_set.whisperModel;
+    ui.job.langSetting = g_set.whisperLang;
+    ui.job.fileGen = g_fileGen;
+    const WhisperModelSpec& spec = WhisperModelById(ui.job.modelId);
+    bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
+    ui.text = L"음성인식 자막 생성 준비 중…";
+    if (duration > 0) {
+        double est = duration * spec.estFactor;
+        ui.text += L"\n영상 길이 " + Utf8ToWide(FmtTime(duration)) +
+                   L" · CPU 인식이라 대략 " +
+                   Utf8ToWide(FmtTime(std::max(est, 5.0))) +
+                   L" 안팎 걸릴 수 있습니다 (긴 파일은 오래 걸립니다).";
+    }
+    if (needDownload)
+        ui.text += L"\n처음 한 번 모델(" +
+                   std::to_wstring(spec.size / (1024 * 1024)) +
+                   L"MB)을 내려받습니다.";
+    ui.job.progress = [&ui](int pct, const std::wstring& text) {
+        {
+            std::lock_guard<std::mutex> lk(ui.mu);
+            ui.percent = pct;
+            ui.text = text;
+        }
+        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
+    };
+    int w = 500, h = 210;
+    int x = 100, y = 100;
+    if (anchor) {
+        RECT mr;
+        GetWindowRect(anchor, &mr);
+        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
+        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
+    }
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerWhisper", L"음성인식 자막 생성",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
+        inst, nullptr);
+    if (!dlg) {
+        g_whisperUi = nullptr;
+        tell(L"생성 창을 열지 못했습니다.");
+        return;
+    }
+    ui.dlg = dlg;
+    ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
+                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 84,
+                               dlg, nullptr, inst, nullptr);
+    ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 106,
+                             w - 32, 22, dlg, nullptr, inst, nullptr);
+    SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    HWND cancelBtn = CreateWindowExW(
+        0, L"BUTTON", L"취소",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, w - 116,
+        h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst, nullptr);
+    if (g_font) {
+        SendMessageW(ui.label, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)g_font, TRUE);
+    }
+    SetTimer(dlg, 1, 1000, nullptr);  // elapsed-time refresh
+    g_whisperRunning = true;
+    std::thread worker([&ui]() {
+        RunWhisperJob(ui.job);
+        {
+            std::lock_guard<std::mutex> lk(ui.mu);
+            ui.finished = true;
+            if (ui.job.state == 1) ui.percent = 100;
+            ui.text = ui.job.message;
+        }
+        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
+    });
+    if (anchor) EnableWindow(anchor, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(cancelBtn);
+    MSG msg{};
+    bool quit = false;
+    while (IsWindow(dlg)) {
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) { quit = (r == 0); break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    worker.join();
+    KillTimer(dlg, 1);
+    if (anchor) {
+        EnableWindow(anchor, TRUE);
+        SetForegroundWindow(anchor);
+    }
+    if (quit) PostQuitMessage((int)msg.wParam);
+    g_whisperRunning = false;
+    g_whisperUi = nullptr;
+
+    if (ui.job.state == 2) {
+        SetStatusNote(L"음성인식 자막 생성을 취소했습니다.");
+        if (g_main) RefreshUi();
+        return;
+    }
+    if (ui.job.state != 1) {
+        tell(ui.job.message.empty() ? L"음성인식 자막 생성에 실패했습니다."
+                                    : ui.job.message);
+        if (g_main) RefreshUi();
+        return;
+    }
+    // Apply the generated subtitle at once (same file only).
+    bool sameFile = ui.job.fileGen == g_fileGen;
+    if (sameFile) {
+        g_set.ccOn = true;
+        SaveSettings();
+        g_mpv.Cmd({"sub-add", WideToUtf8(ui.job.savedPath), "select"});
+        g_externalSubAdded = true;
+        RefreshTracks();
+    }
+    SetStatusNote(L"음성인식 자막 적용: " + ui.job.savedPath);
+    if (g_main) RefreshUi();
+    if (g_selfTest) return;
+    std::wstring langNote;
+    if (!ui.job.detectedLang.empty())
+        langNote = L"인식 언어: " +
+                   LangLabelForTarget(ui.job.detectedLang == "zh"
+                                          ? "zh-CN"
+                                          : ui.job.detectedLang) +
+                   L" · ";
+    std::wstring doneText =
+        L"음성인식 자막을 저장하고 적용했습니다.\n" + ui.job.savedPath +
+        L"\n" + langNote + L"자막 " + std::to_wstring(ui.job.cueCount) +
+        L"줄";
+    if (!ui.job.message.empty()) doneText += L"\n" + ui.job.message;
+    // Offer translation when the speech language differs from the
+    // saved target (or run it at once when the setting says so).
+    std::string detected = ui.job.detectedLang;
+    std::string targetBase = BaseLangCode(g_set.translateLang);
+    bool canTranslate = sameFile && !detected.empty() &&
+                        detected != targetBase;
+    if (canTranslate && g_set.whisperAutoTranslate) {
+        MessageBoxW(anchor, doneText.c_str(), L"EasyPlayer",
+                    MB_OK | MB_ICONINFORMATION);
+        StartSubtitleTranslationFromFile(
+            anchor, ui.job.savedPath, mediaPath,
+            detected == "zh" ? "zh-CN" : detected);
+    } else if (canTranslate) {
+        std::wstring ask =
+            doneText + L"\n\n생성 자막을 " +
+            LangLabelForTarget(g_set.translateLang) +
+            L"로 번역할까요? (설정 > 음성인식·번역에서 자동 번역으로 "
+            L"바꿀 수 있습니다)";
+        int answer = MessageBoxW(anchor, ask.c_str(), L"EasyPlayer",
+                                 MB_YESNO | MB_ICONQUESTION);
+        if (answer == IDYES)
+            StartSubtitleTranslationFromFile(
+                anchor, ui.job.savedPath, mediaPath,
+                detected == "zh" ? "zh-CN" : detected);
+    } else {
+        MessageBoxW(anchor, doneText.c_str(), L"EasyPlayer",
+                    MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 // ---------- menus (PotPlayer-style submenus, stage 2) ----------
@@ -4624,6 +5655,13 @@ static HMENU BuildSubMenu() {
         AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
                     ID_MENU_SUB_TRANSLATE, label.c_str());
     }
+    {
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_WHISPER, label.c_str());
+    }
     return m;
 }
 static HMENU BuildRecentMenu() {
@@ -4775,6 +5813,13 @@ static HMENU BuildCaptionMenu() {
         AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
                     ID_MENU_SUB_TRANSLATE, label.c_str());
     }
+    {
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_WHISPER, label.c_str());
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // Same toggle as the main-bar 번역 button (g_set.captionOn).
     AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
@@ -4904,6 +5949,7 @@ static void HandleMenuCommand(int id) {
         break;
     case ID_MENU_SUB_FILE: OpenSubtitleDialog(); break;
     case ID_MENU_SUB_TRANSLATE: StartSubtitleTranslation(g_main); break;
+    case ID_MENU_WHISPER: StartWhisperSubtitle(g_main); break;
     case ID_MENU_PLAY: TogglePlay(); break;
     case ID_MENU_STOP: StopPlayback(); break;
     case ID_MENU_BACK: SeekRel(-g_set.skipSec); break;
@@ -5160,7 +6206,9 @@ enum {
     SID_THEME = 4300, SID_BAR_AUTOHIDE, SID_ALWAYS_TOP,  // after assoc bases
     SID_PROGRAMS_LINK, SID_LICENSE_OPEN, SID_UPDATE_CHECK,
     SID_UPDATE_INSTALL,
-    SID_SUB_TR_SOURCE, SID_SUB_TRANSLATE  // after assoc bases (4100/4200)
+    SID_SUB_TR_SOURCE, SID_SUB_TRANSLATE,  // after assoc bases (4100/4200)
+    SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
+    SID_WHISPER_GENERATE
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -5188,6 +6236,8 @@ struct SetCtls {
     HWND subTrSource = nullptr, subTranslateBtn = nullptr;
     HWND captionToggle = nullptr, translateToggle = nullptr;
     HWND captionLang = nullptr, translateLang = nullptr;
+    HWND whisperModel = nullptr, whisperLang = nullptr;
+    HWND whisperAutoTr = nullptr, whisperBtn = nullptr;
     HWND assocVideo[18] = {};
     HWND assocAudio[10] = {};
     HWND theme = nullptr, barAutoHide = nullptr, alwaysTop = nullptr;
@@ -5215,6 +6265,14 @@ static std::wstring UpdateStatusText() {
     return s;
 }
 static void RefreshSettingsUpdate() {
+    if (g_ctl.whisperBtn) {
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        EnableWindow(g_ctl.whisperBtn, enabled);
+        SetWindowTextW(g_ctl.whisperBtn,
+                       enabled ? L"음성인식 자막 생성" : label.c_str());
+    }
     if (g_setUpdateStatus) SetWindowTextW(g_setUpdateStatus, UpdateStatusText().c_str());
     if (g_setUpdateInstall) {
         std::lock_guard<std::mutex> lk(g_updateMutex);
@@ -5327,6 +6385,18 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     int trLang = CtlSel(g_ctl.translateLang, 0);
     if (trLang >= 0 && trLang < kLangCount)
         d.translateLang = kLangOptions[trLang].targetCode;
+    {
+        int modelSel = CtlSel(g_ctl.whisperModel, 0);
+        if (modelSel >= 0 && modelSel < kWhisperModelCount)
+            d.whisperModel = kWhisperModels[modelSel].id;
+        int langSel = CtlSel(g_ctl.whisperLang, 0);
+        d.whisperLang =
+            langSel <= 0
+                ? "auto"
+                : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
+                      .targetCode;
+        d.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
+    }
     int themeSel = CtlSel(g_ctl.theme, ThemeIndexFromName(d.theme));
     if (themeSel >= 0 && themeSel < kThemeCount)
         d.theme = kThemes[themeSel].id;
@@ -5672,7 +6742,48 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             note(5, L"언어를 바꾸면 크롬 설정을 실제로 바꿉니다. 처음 쓰는 "
                     L"언어는 크롬이 언어 팩을 내려받는 동안 자막이 늦게 "
                     L"나올 수 있습니다. 메인 바 '번역' 버튼과 같은 "
-                    L"켜기/끄기입니다.", y, 56);
+                    L"켜기/끄기입니다.", y, 40);
+            y += 48;
+            // 음성인식 자막 생성 (whisper.cpp, stage 5)
+            note(5, L"음성인식 자막 생성: 현재 파일 음성을 이 PC에서 "
+                    L"인식해 자막 파일(.srt)로 저장하고 바로 적용합니다. "
+                    L"모델은 처음 한 번만 내려받아 "
+                    L"%LOCALAPPDATA%\\EasyPlayer\\models에 둡니다. "
+                    L"긴 파일은 오래 걸릴 수 있습니다.", y, 52);
+            y += 56;
+            {
+                std::vector<const wchar_t*> models;
+                int modelSel = 0;
+                for (int i = 0; i < kWhisperModelCount; i++) {
+                    models.push_back(kWhisperModels[i].label);
+                    if (g_set.whisperModel == kWhisperModels[i].id)
+                        modelSel = i;
+                }
+                g_ctl.whisperModel = combo(5, L"음성인식 모델:", y, models,
+                                           modelSel, SID_WHISPER_MODEL);
+            }
+            y += 38;
+            {
+                std::vector<const wchar_t*> wlangs;
+                wlangs.push_back(L"자동 감지");
+                int langSel = 0;
+                for (int i = 0; i < kLangCount; i++) {
+                    wlangs.push_back(kLangOptions[i].label);
+                    if (WhisperLangCode(g_set.whisperLang) ==
+                        WhisperLangCode(kLangOptions[i].targetCode) &&
+                        g_set.whisperLang != "auto")
+                        langSel = i + 1;
+                }
+                g_ctl.whisperLang = combo(5, L"음성인식 언어:", y, wlangs,
+                                          langSel, SID_WHISPER_LANG);
+            }
+            y += 38;
+            g_ctl.whisperAutoTr = check(
+                5, L"생성 후 번역 대상 언어로 자동 번역", y,
+                g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
+            y += 32;
+            g_ctl.whisperBtn = button(5, L"음성인식 자막 생성", IX, y, 260,
+                                      SID_WHISPER_GENERATE);
         }
         // ---- 6/7 파일 연결 ----
         for (int cat = 0; cat < 2; cat++) {
@@ -5753,6 +6864,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 L"libmpv와 ffmpeg는 GPL 계열 라이선스로 배포됩니다. "
                 L"자세한 내용은 설치 폴더의 LICENSE-mpv.txt와 "
                 L"LICENSE-ffmpeg.txt를 확인하세요.\r\n"
+                L"음성인식 자막 생성은 whisper.cpp(MIT 라이선스, "
+                L"LICENSE-whisper.txt)를 사용합니다.\r\n"
                 L"실시간 자막·번역은 Google Chrome의 기능입니다.",
                 ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER,
                 IX, y, IW, 92, 0);
@@ -5838,6 +6951,21 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                           .targetCode;
             SaveSettings();
             StartSubtitleTranslation(hwnd);
+        } else if (id == SID_WHISPER_GENERATE) {
+            // Action button: save the whisper choices shown now, then
+            // generate with this dialog as the modal owner.
+            int modelSel = CtlSel(g_ctl.whisperModel, 0);
+            if (modelSel >= 0 && modelSel < kWhisperModelCount)
+                g_set.whisperModel = kWhisperModels[modelSel].id;
+            int langSel = CtlSel(g_ctl.whisperLang, 0);
+            g_set.whisperLang =
+                langSel <= 0
+                    ? "auto"
+                    : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
+                          .targetCode;
+            g_set.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
+            SaveSettings();
+            StartWhisperSubtitle(hwnd);
         } else if (id == SID_CAPTION) {
             OpenCaptionSettingsUi(hwnd);
         } else if (id == SID_PROGRAMS_LINK) {
@@ -6623,7 +7751,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.8", std::wstring(kAppVersion) == L"2.0.8",
+    all &= check("version is 2.0.9", std::wstring(kAppVersion) == L"2.0.9",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -6918,6 +8046,133 @@ static int RunSelfTest(const std::wstring& file) {
                      tb);
     }
 
+    // whisper subtitle generation units (stage 5): model table, lang
+    // mapping, log parsing, output naming, SHA-256, settings roundtrip,
+    // bundled engine presence, ffmpeg 16kHz WAV extraction.
+    {
+        int pct = -1;
+        std::string detected;
+        double endSec = 0;
+        bool parseOk =
+            ParseWhisperProgress(
+                "whisper_print_progress_callback: progress = 42%", pct) &&
+            pct == 42 &&
+            ParseWhisperDetectedLang(
+                "whisper_full_with_state: auto-detected language: ko "
+                "(p = 0.994945)",
+                detected) &&
+            detected == "ko" &&
+            ParseWhisperSegmentEnd(
+                "[00:01:23.000 --> 00:01:25.500] hello", endSec) &&
+            std::fabs(endSec - 85.5) < 0.01;
+        bool modelOk =
+            WhisperModelById("small").size == 487601967LL &&
+            WhisperModelById("base").size == 147951465LL &&
+            std::string(WhisperModelById("bogus").id) == "small" &&
+            strlen(WhisperModelById("small").sha256) == 64 &&
+            WhisperLangCode("auto") == "auto" &&
+            WhisperLangCode("ko") == "ko" &&
+            WhisperLangCode("zh-CN") == "zh" &&
+            WhisperLangCode("xx") == "auto";
+        std::wstring dir = L"D:\\tmp\\easyplayer_selftest_whisper";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        auto touch = [&](const std::wstring& path) {
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        };
+        bool namingOk =
+            WhisperOutputPath(dir + L"\\movie.mkv") ==
+            dir + L"\\movie.srt";
+        touch(dir + L"\\movie.srt");
+        namingOk = namingOk &&
+                   WhisperOutputPath(dir + L"\\movie.mkv") ==
+                       dir + L"\\movie.whisper.srt";
+        DeleteFileW((dir + L"\\movie.srt").c_str());
+        RemoveDirectoryW(dir.c_str());
+        // SHA-256 known vector: "abc"
+        std::wstring abcPath = L"D:\\tmp\\easyplayer_selftest_abc.bin";
+        {
+            HANDLE f = CreateFileW(abcPath.c_str(), GENERIC_WRITE, 0,
+                                   nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD w = 0;
+            if (f != INVALID_HANDLE_VALUE) {
+                WriteFile(f, "abc", 3, &w, nullptr);
+                CloseHandle(f);
+            }
+        }
+        std::string sha;
+        bool shaOk = Sha256FileHex(abcPath, sha) &&
+                     sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177"
+                            "a9cb410ff61f20015ad";
+        DeleteFileW(abcPath.c_str());
+        // settings roundtrip for the whisper fields
+        g_set.whisperModel = "base";
+        g_set.whisperLang = "ja";
+        g_set.whisperAutoTranslate = true;
+        SaveSettings();
+        g_set = Settings();
+        LoadSettings();
+        bool settingsOk = g_set.whisperModel == "base" &&
+                          g_set.whisperLang == "ja" &&
+                          g_set.whisperAutoTranslate;
+        g_set = Settings();
+        SaveSettings();
+        // bundled engine actually runs (packaging guard)
+        std::atomic<bool> noCancel{false};
+        std::string helpTail;
+        int helpCode = RunCaptureProcess(
+            QuoteArg(WhisperExePath()) + L" --help", noCancel, nullptr,
+            &helpTail);
+        bool engineOk = FileExists(WhisperExePath()) && helpCode == 0 &&
+                        helpTail.find("whisper") != std::string::npos;
+        // ffmpeg extraction shape used by the job (16kHz mono WAV)
+        bool wavOk = true;
+        std::string wavDetail = "no file";
+        if (!file.empty()) {
+            std::wstring wav = L"D:\\tmp\\easyplayer_selftest_16k.wav";
+            std::wstring cmd = QuoteArg(FfmpegPath()) +
+                               L" -hide_banner -nostdin -y -i " +
+                               QuoteArg(file) +
+                               L" -map 0:a:0 -vn -ac 1 -ar 16000 "
+                               L"-c:a pcm_s16le " +
+                               QuoteArg(wav);
+            int code = RunCaptureProcess(cmd, noCancel, nullptr);
+            unsigned char hdr[28] = {};
+            DWORD got = 0;
+            HANDLE f = CreateFileW(wav.c_str(), GENERIC_READ,
+                                   FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                ReadFile(f, hdr, sizeof hdr, &got, nullptr);
+                CloseHandle(f);
+            }
+            unsigned rate = got >= 28
+                                ? (unsigned)hdr[24] | (hdr[25] << 8) |
+                                      (hdr[26] << 16) | (hdr[27] << 24)
+                                : 0;
+            wavOk = code == 0 && got >= 28 && hdr[0] == 'R' &&
+                    hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+                    rate == 16000 && FileSizeOf(wav) > 44;
+            wavDetail = "code=" + std::to_string(code) +
+                        " rate=" + std::to_string(rate) +
+                        " size=" + std::to_string(FileSizeOf(wav));
+            DeleteFileW(wav.c_str());
+        }
+        char wb[320];
+        snprintf(wb, sizeof wb,
+                 "parse=%d model=%d naming=%d sha=%d settings=%d "
+                 "engine=%d(help=%d) wav=%d %s",
+                 parseOk, modelOk, namingOk, shaOk, settingsOk, engineOk,
+                 helpCode, wavOk, wavDetail.c_str());
+        all &= check("whisper generation units (stage 5)",
+                     parseOk && modelOk && namingOk && shaOk && settingsOk &&
+                         engineOk && wavOk,
+                     wb);
+    }
+
     // 폴더 열기: media files only, natural order, no recursion
     {
         std::wstring dir = L"D:\\tmp\\easyplayer_selftest_folder";
@@ -6998,6 +8253,34 @@ static int RunSelfTest(const std::wstring& file) {
     }
     bool serverOk = StartServer();
     all &= check("http server start", serverOk, "port=" + std::to_string(g_port));
+    if (serverOk) {
+        // Model download helper: real HTTP fetch from the local server
+        // and a hard failure (closed port) that leaves no partial file.
+        std::atomic<bool> noCancel{false};
+        std::wstring dlPath = L"D:\\tmp\\easyplayer_selftest_dl.part";
+        std::wstring dlErr;
+        long long dlProgress = 0;
+        wchar_t dlUrl[256];
+        swprintf(dlUrl, 256,
+                 L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
+        bool dlOk = DownloadFileWinHttp(
+            dlUrl, dlPath, 0,
+            [&](long long downloaded, long long) {
+                dlProgress = downloaded;
+            },
+            noCancel, dlErr);
+        std::string dlBody = ReadWholeFileUtf8(dlPath);
+        dlOk = dlOk && dlProgress > 0 &&
+               dlBody.find("easyplayer") != std::string::npos;
+        DeleteFileW(dlPath.c_str());
+        std::wstring failErr;
+        bool failOk = !DownloadFileWinHttp(L"http://127.0.0.1:1/model.bin",
+                                           dlPath, 100, nullptr, noCancel,
+                                           failErr) &&
+                      !failErr.empty() && !FileExists(dlPath);
+        all &= check("whisper model download helper (local + failure)",
+                     dlOk && failOk, WideToUtf8(failErr));
+    }
 
     if (g_mpv.h && !file.empty()) {
         LoadFiles({file});
@@ -7116,6 +8399,7 @@ static int RunSelfTest(const std::wstring& file) {
             const MItem* recent = findId(ID_RECENT_BASE);
             const MItem* delay = findText(L"자막 지연");
             const MItem* subTr = findId(ID_MENU_SUB_TRANSLATE);
+            const MItem* whisperItem = findId(ID_MENU_WHISPER);
             int speedChecked = 0, speedItems = 0;
             for (int i = 0; i < kRateCount; i++) {
                 const MItem* it = findId(ID_SPEED_BASE + i);
@@ -7153,6 +8437,9 @@ static int RunSelfTest(const std::wstring& file) {
                 delay && delay->text.find(L"+0.50초") != std::wstring::npos &&
                 subTr && subTr->text.find(L"번역") != std::wstring::npos &&
                 !(subTr->state & MF_GRAYED) &&
+                whisperItem &&
+                whisperItem->text.find(L"음성인식") != std::wstring::npos &&
+                !(whisperItem->state & MF_GRAYED) &&
                 shot && (!hasVideo || !(shot->state & MF_GRAYED));
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
@@ -7304,7 +8591,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.8\"") != std::string::npos &&
+                     st.find("\"version\":\"" + WideToUtf8(kAppVersion) + "\"") != std::string::npos &&
                      st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
                      st.find("\"captionOn\":true") != std::string::npos);
     }
@@ -7391,7 +8678,15 @@ static int RunSelfTest(const std::wstring& file) {
                 g_ctl.subTrSource &&
                 SendMessageW(g_ctl.subTrSource, CB_GETCOUNT, 0, 0) ==
                     kLangCount + 1 &&
-                g_ctl.subTranslateBtn != nullptr;
+                g_ctl.subTranslateBtn != nullptr &&
+                g_ctl.whisperModel &&
+                SendMessageW(g_ctl.whisperModel, CB_GETCOUNT, 0, 0) ==
+                    kWhisperModelCount &&
+                g_ctl.whisperLang &&
+                SendMessageW(g_ctl.whisperLang, CB_GETCOUNT, 0, 0) ==
+                    kLangCount + 1 &&
+                g_ctl.whisperAutoTr != nullptr &&
+                g_ctl.whisperBtn != nullptr;
             SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
             Settings afterCancel = g_set;
             LoadSettings();
@@ -7488,7 +8783,7 @@ static int RunSelfTest(const std::wstring& file) {
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.8", g_port);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=%s", g_port, kAppVersion);
         st = CheckUpdateSync(url, kAppVersion, info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
@@ -7646,6 +8941,65 @@ static int RunTranslateSubtitleCli(const std::wstring& input,
     return 1;
 }
 
+// Headless whisper subtitle generation (verification / scripting):
+//   EasyPlayer.exe --whisper-subtitle <media> [output.srt] [lang] [model]
+// Lang defaults to the saved setting ("auto" = detect), model to the
+// saved model ("small"/"base"); the model is downloaded on first use
+// exactly like the GUI path. Output defaults to the naming rule
+// (<stem>.srt / <stem>.whisper.srt). Exit: 0 done, 2 cancelled,
+// 1 error. Progress/messages go to the parent console.
+static double ProbeDurationSec(const std::wstring& mediaPath) {
+    std::string listing;
+    RunFfmpeg(L"-i " + QuoteArg(mediaPath), 60000, &listing);
+    size_t p = listing.find("Duration: ");
+    if (p == std::string::npos) return 0;
+    int h = 0, m = 0;
+    double sec = 0;
+    if (sscanf_s(listing.c_str() + p + 10, "%d:%d:%lf", &h, &m, &sec) != 3)
+        return 0;
+    return h * 3600 + m * 60 + sec;
+}
+static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
+                                 const std::wstring& output,
+                                 const std::string& langArg,
+                                 const std::string& modelArg) {
+    WhisperJob job;
+    job.mediaPath = mediaPath;
+    job.outputOverride = output;
+    job.langSetting = langArg.empty() ? g_set.whisperLang : langArg;
+    job.modelId = modelArg.empty() ? g_set.whisperModel : modelArg;
+    job.durationSec = ProbeDurationSec(mediaPath);
+    ConsoleLine(L"음성인식 자막 생성 시작: " + mediaPath + L" (모델 " +
+                Utf8ToWide(job.modelId) + L", 언어 " +
+                Utf8ToWide(job.langSetting) + L", 길이 " +
+                Utf8ToWide(FmtTime(job.durationSec)) + L")");
+    std::wstring lastText;
+    job.progress = [&](int pct, const std::wstring& text) {
+        std::wstring line =
+            L"[" + std::to_wstring(pct) + L"%] " + text;
+        if (line != lastText) {
+            lastText = line;
+            ConsoleLine(line);
+        }
+    };
+    RunWhisperJob(job);
+    if (job.state == 1) {
+        ConsoleLine(L"생성 완료: " + job.savedPath + L" (인식 언어 " +
+                    Utf8ToWide(job.detectedLang) + L", 자막 " +
+                    std::to_wstring(job.cueCount) + L"줄" +
+                    (job.modelDownloaded ? L", 모델 다운로드함" : L"") +
+                    L")");
+        return 0;
+    }
+    if (job.state == 2) {
+        ConsoleLine(L"취소됨");
+        return 2;
+    }
+    ConsoleLine(job.message.empty() ? L"음성인식 자막 생성 실패"
+                                    : job.message);
+    return 1;
+}
+
 // ---------- entry ----------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::wstring cmd = cmdLine ? cmdLine : L"";
@@ -7665,6 +9019,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     bool selftest = false;
     std::wstring selftestFile;
     std::vector<std::wstring> translateArgs;
+    std::vector<std::wstring> whisperArgs;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--selftest") {
@@ -7673,6 +9028,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         } else if (a == L"--translate-subtitle") {
             while (i + 1 < argc && translateArgs.size() < 4)
                 translateArgs.push_back(argv[++i]);
+        } else if (a == L"--whisper-subtitle") {
+            while (i + 1 < argc && whisperArgs.size() < 4)
+                whisperArgs.push_back(argv[++i]);
         } else if (a.rfind(L"--", 0) == 0) {
             // unknown switches ignored (installer --update handled by installer)
         } else {
@@ -7680,6 +9038,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         }
     }
     if (selftest) return RunSelfTest(selftestFile);
+    if (!whisperArgs.empty())
+        return RunWhisperSubtitleCli(
+            whisperArgs[0],
+            whisperArgs.size() > 1 ? whisperArgs[1] : L"",
+            whisperArgs.size() > 2 ? WideToUtf8(whisperArgs[2]) : "",
+            whisperArgs.size() > 3 ? WideToUtf8(whisperArgs[3]) : "");
     if (translateArgs.size() >= 2)
         return RunTranslateSubtitleCli(
             translateArgs[0], translateArgs[1],
