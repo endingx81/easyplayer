@@ -271,7 +271,7 @@ R"EPHTML(    <div id="guide">
         </fieldset>
         <fieldset><legend>단축키</legend>
           <div class="dlgNote" style="margin-top:0;color:#000">스페이스 재생/일시정지 · ←/→ 스킵 ·
-            마우스 휠/↑/↓ 볼륨 · M 음소거 · F 전체화면 · Esc 설정 닫기<br>
+            마우스 휠/↑/↓ 볼륨 · M 음소거 · Enter/F 전체화면 · Esc 설정 닫기<br>
             화면을 눌러도 멈추지 않습니다. 멈추는 건 스페이스바뿐입니다.</div>
         </fieldset>
       </div>
@@ -304,7 +304,7 @@ R"EPHTML(    <div id="guide">
       <button id="playlistBtn" class="iconBtn" title="재생목록">☰</button>
       <span class="volGroup"><button id="muteBtn" class="iconBtn" title="음소거 (M)">🔊</button>
         <input type="range" id="vol" min="0" max="100" value="100" title="볼륨"></span>
-      <button id="fsBtn" class="iconBtn" title="전체화면 (F)">⛶</button>
+      <button id="fsBtn" class="iconBtn" title="전체화면 (Enter/F)">⛶</button>
       <button id="updateBtn" class="iconBtn" title="새 버전 업데이트">⬆</button>
       <button id="settingsMenuBtn" class="iconBtn" title="설정">⚙</button>
     </div>
@@ -316,7 +316,7 @@ R"EPHTML(    <div id="guide">
   <div class="ctxItem" data-act="skipBack"><span class="ctxCheck"></span><span class="ctxLabel" id="ctxSkipBackLabel">뒤로 스킵</span><span class="ctxKey">←</span></div>
   <div class="ctxItem" data-act="skipFwd"><span class="ctxCheck"></span><span class="ctxLabel" id="ctxSkipFwdLabel">앞으로 스킵</span><span class="ctxKey">→</span></div>
   <div class="ctxItem" data-act="sub"><span class="ctxCheck" id="ctxSubCheck">✓</span><span class="ctxLabel">자막</span></div>
-  <div class="ctxItem" data-act="fs"><span class="ctxCheck"></span><span class="ctxLabel">전체화면</span><span class="ctxKey">F</span></div>
+  <div class="ctxItem" data-act="fs"><span class="ctxCheck"></span><span class="ctxLabel">전체화면</span><span class="ctxKey">Enter</span></div>
   <div class="ctxSep"></div>
   <div class="ctxItem" data-act="settings"><span class="ctxCheck"></span><span class="ctxLabel">설정</span></div>
 </div>
@@ -1211,7 +1211,21 @@ document.addEventListener('keydown', e => {
   // (arrows change the select/slider, space presses the button).
   if (menuOpen && t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' ||
                         t.tagName === 'BUTTON')) return;
-  if (k === ' ' || k === 'k') { e.preventDefault(); togglePlay(); }
+  if (k === 'enter') {
+    // Enter toggles fullscreen on the player surface. It must not
+    // fight native Enter behavior: inside settings/guide, with a
+    // menu open, or on a focused button/select (Enter activates /
+    // opens it) the native action wins. Sliders keep the shortcut,
+    // like the arrow keys. Key repeat must not strobe fullscreen.
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (menuOpen || $('ctxMenu').classList.contains('open') ||
+        $('ccMenu').classList.contains('open')) return;
+    if (t && (t.tagName === 'BUTTON' || t.tagName === 'SELECT' ||
+              t.tagName === 'A')) return;
+    e.preventDefault();
+    if (!e.repeat) toggleFs();
+  }
+  else if (k === ' ' || k === 'k') { e.preventDefault(); togglePlay(); }
   else if (k === 'arrowright') { e.preventDefault(); seekBy(skipSec); }
   else if (k === 'arrowleft') { e.preventDefault(); seekBy(-skipSec); }
   else if (k === 'arrowup') { e.preventDefault(); setVolume((v.muted ? 0 : v.volume) + 0.1); }

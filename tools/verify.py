@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.13 selftest verification (no GUI)
+# EasyPlayer v1.1.14 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -154,6 +154,17 @@ check("ui keyboard arrows/space handler",
 check("ui keyboard not trapped by sliders",
       b"tagName === 'INPUT' || e.target.tagName === 'SELECT') return" not in body and
       b"b.blur()" in body)
+# v1.1.14: Enter toggles fullscreen on the player surface, but
+# native Enter wins in settings/guide, with a menu open, and on a
+# focused button/select; key repeat must not strobe fullscreen.
+check("ui enter fullscreen toggle with native guards",
+      b"k === 'enter'" in body and b"if (!e.repeat) toggleFs();" in body and
+      b"ctxMenu').classList.contains('open')" in body and
+      b"ccMenu').classList.contains('open')" in body and
+      b"t.tagName === 'BUTTON' || t.tagName === 'SELECT'" in body and
+      "Enter/F 전체화면".encode() in body and
+      'title="전체화면 (Enter/F)"'.encode() in body and
+      '<span class="ctxKey">Enter</span>'.encode() in body)
 check("ui video click never pauses",
       b"v.addEventListener('click'" not in body)
 check("ui wheel volume anywhere + persistence",

@@ -1,4 +1,7 @@
-// EasyPlayer v1.1.13
+// EasyPlayer v1.1.14
+// v1.1.14: Enter toggles fullscreen on the player surface (native
+// Enter still wins in settings/menus and on focused buttons/selects;
+// key repeat does not strobe). F/button/double-click/Esc unchanged.
 // v1.1.13: playlist window is narrow (280px), opens docked to the
 // right of the player window, and has a magnet: it follows the
 // player when docked and snaps to either side when dragged near.
@@ -139,7 +142,7 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.13";
+static const wchar_t* kAppVersion = L"1.1.14";
 static bool g_magnetTest = false;  // --magnet-test: run magnet loop in selftest
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
