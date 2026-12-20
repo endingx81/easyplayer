@@ -32,7 +32,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winhttp.lib")
 
-static const wchar_t* kAppVersion = L"2.0.3";
+static const wchar_t* kAppVersion = L"2.0.4";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -734,8 +734,12 @@ static std::wstring InstancePath() { return AppDataDir() + L"\\instance.json"; }
 static void WriteInstanceFile() {
     SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
     char buf[256];
-    snprintf(buf, sizeof buf, "{\"port\":%d,\"token\":\"%s\",\"pid\":%lu}",
-             g_port, g_token.c_str(), GetCurrentProcessId());
+    // hwnd is for diagnostics/automation (session-0 shells cannot
+    // enumerate the GUI desktop's windows to find the main window).
+    snprintf(buf, sizeof buf,
+             "{\"port\":%d,\"token\":\"%s\",\"pid\":%lu,\"hwnd\":%llu}",
+             g_port, g_token.c_str(), GetCurrentProcessId(),
+             (unsigned long long)(uintptr_t)g_main);
     HANDLE f = CreateFileW(InstancePath().c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
@@ -1008,10 +1012,11 @@ static void ApplyChromeWindowMode() {
 }
 // While ghost-hidden, re-apply if Chrome reset the attributes (tab
 // switch, its own show/hide). Called from the main timer; no focus steal.
-static void EnsureChromeGhost() {
-    if (g_captionSettingsOpen) return;
+static bool EnsureChromeGhost() {
+    if (g_captionSettingsOpen) return false;
     HWND hwnd = FindChromeWindow();
-    if (!hwnd) return;
+    if (!hwnd) hwnd = FindChromeWindowEarly();
+    if (!hwnd) return false;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
     bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
@@ -1019,7 +1024,8 @@ static void EnsureChromeGhost() {
     bool ok = layered &&
               (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_TRANSPARENT) &&
               !(ex & WS_EX_APPWINDOW) && (ex & WS_EX_TOPMOST);
-    if (!ok) MakeChromeGhost(hwnd);
+    if (!ok) { MakeChromeGhost(hwnd); return true; }
+    return false;
 }
 static std::atomic<bool> g_chromeShowThread{false};
 static void ApplyChromeWindowModeSoon() {
@@ -1173,8 +1179,15 @@ static bool OpenCaptionSettings() {
 // <1s and the value persists in Preferences (true->false and back).
 // The settings tab is created in the ghost window, so nothing shows on
 // screen; it is closed afterwards unless the user already had it open.
-// Audio/video playback is untouched, so toggling never interrupts or
-// desyncs playback. On failure the caller reverts the toggle state.
+// On failure the caller reverts the toggle state.
+// Turning captions back ON needs more than the pref flip: measured
+// 2026-12-21, after off->on the pref and live_translate were both true
+// again yet no bubble returned for the already-playing audio element.
+// Live Caption attaches per media playback session, so re-enabling
+// must restart the Chrome audio stream at the current position (new
+// load while the pref is on and the audio tab is foreground again).
+// The restart is scheduled in WM_APP_CAPTION_TOGGLE_DONE and executed
+// by SyncTick; video (mpv) never pauses for it.
 static int ParseCaptionPref(const std::string& json) {
     size_t p = json.find("\"live_caption_enabled\"");
     if (p == std::string::npos) return -1;
@@ -1324,7 +1337,8 @@ static const char* kCaptionClickJs =
 // 2026-12-20: toggle not-found even after activate+reload). DOM click
 // remains as fallback.
 static const char* kCaptionGetPrefJs =
-    "new Promise(r=>{try{chrome.settingsPrivate.getPref("
+    "new Promise(r=>{try{if(!chrome.settingsPrivate){r('not-ready');return;}"
+    "chrome.settingsPrivate.getPref("
     "'accessibility.captions.live_caption_enabled',"
     "p=>r('checked='+(p&&p.value)));}catch(e){r('err:'+e.message)}})";
 static std::string CaptionSetPrefJs(bool desired) {
@@ -1369,6 +1383,65 @@ static void CaptionToggleLog(const std::string& line) {
     WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr);
     CloseHandle(f);
 }
+// Generic CDP method call over an open websocket; returns the raw
+// reply message for the request id (empty on failure).
+static std::string CdpCall(CdpWs& ws, int& nextId, const std::string& method,
+                           const std::string& paramsJson) {
+    int id = nextId++;
+    std::string req = "{\"id\":" + std::to_string(id) +
+        ",\"method\":\"" + method + "\",\"params\":" + paramsJson + "}";
+    if (!ws.Send(req)) return "";
+    std::string prefix = "{\"id\":" + std::to_string(id) + ",";
+    for (int i = 0; i < 100; i++) {
+        std::string msg;
+        if (!ws.Recv(msg)) return "";
+        if (msg.rfind(prefix, 0) == 0) return msg;
+    }
+    return "";
+}
+// Create the settings tab in the BACKGROUND via the browser-level
+// DevTools endpoint. Foregrounding it (the old /json/new + activate
+// flow) made Chrome touch the ghost window and the settings page
+// showed partially on screen during toggles (user report 2026-12-21:
+// "설정창이 다보이지도 않고 위쪽 부분만 보이는것도 이상하고").
+// A background tab never activates the window and the audio page
+// stays foreground/visible. Returns target id or "".
+static std::string CdpCreateBackgroundSettingsTab(int port) {
+    std::string ver;
+    if (!CdpHttp(port, "GET", "/json/version", ver)) return "";
+    size_t p = ver.find("/devtools/browser/");
+    if (p == std::string::npos) return "";
+    size_t e = ver.find('"', p);
+    if (e == std::string::npos) return "";
+    CdpWs ws;
+    if (!ws.Open(port, ver.substr(p, e - p))) return "";
+    int nextId = 1;
+    std::string resp = CdpCall(ws, nextId, "Target.createTarget",
+        "{\"url\":\"chrome://settings/accessibility\",\"background\":true}");
+    size_t tp = resp.find("\"targetId\":\"");
+    if (tp == std::string::npos) return "";
+    tp += 12;
+    size_t te = resp.find('"', tp);
+    return te == std::string::npos ? "" : resp.substr(tp, te - tp);
+}
+static void LogGhostState(const char* tag) {
+    HWND hwnd = FindChromeWindow();
+    if (!hwnd) hwnd = FindChromeWindowEarly();
+    if (!hwnd) { CaptionToggleLog(std::string("ghost ") + tag + ": no window"); return; }
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+    bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
+                   (flags & LWA_ALPHA);
+    RECT rc{};
+    GetWindowRect(hwnd, &rc);
+    char b[256];
+    snprintf(b, sizeof b,
+             "ghost %s: alpha=%d layered=%d exstyle=0x%llx rect=%ld,%ld %ldx%ld",
+             tag, layered ? (int)alpha : -1, layered ? 1 : 0,
+             (unsigned long long)ex, rc.left, rc.top,
+             rc.right - rc.left, rc.bottom - rc.top);
+    CaptionToggleLog(b);
+}
 static bool SetChromeCaptionPref(bool desired) {
     CaptionToggleLog(std::string("apply desired=") + (desired ? "on" : "off"));
     std::wstring profile = ChromeProfileDir();
@@ -1404,6 +1477,8 @@ static bool SetChromeCaptionPref(bool desired) {
         std::string list;
         std::string targetId;
         bool created = false;
+        bool background = false;
+        LogGhostState("before");
         bool listOk = CdpHttp(port, "GET", "/json/list", list);
         CaptionToggleLog(std::string("list ") + (listOk ? "ok" : "FAILED") +
                          " bytes=" + std::to_string(list.size()));
@@ -1418,6 +1493,20 @@ static bool SetChromeCaptionPref(bool desired) {
         if (!targetId.empty() && !g_captionSettingsOpen) {
             oldTargetId = targetId;
             targetId.clear();
+        }
+        if (targetId.empty() && !g_captionSettingsOpen) {
+            targetId = CdpCreateBackgroundSettingsTab(port);
+            if (!targetId.empty()) {
+                created = true;
+                background = true;
+                CaptionToggleLog("create background tab ok");
+                if (!oldTargetId.empty()) {
+                    std::string resp;
+                    CdpHttp(port, "GET", "/json/close/" + oldTargetId, resp);
+                }
+            } else {
+                CaptionToggleLog("create background tab FAILED, falling back");
+            }
         }
         if (targetId.empty()) {
             std::string createdResp;
@@ -1445,13 +1534,16 @@ static bool SetChromeCaptionPref(bool desired) {
         }
         bool ok = false;
         CaptionToggleLog("target=" + targetId + (created ? " created" : " existing"));
-        {
-            // A session-restored/background settings tab has no UI built
-            // yet (toggle not found, measured 2026-12-20). Activating it
-            // in the ghost window builds the page invisibly.
+        if (!created) {
+            // Existing tab (user has settings open): bring it forward.
+            // A freshly created tab is already foreground, and a
+            // background tab must stay background; activating either
+            // made Chrome reset the ghost attributes and the settings
+            // page showed partially during toggles (2026-12-21).
             std::string act;
             CdpHttp(port, "GET", "/json/activate/" + targetId, act);
         }
+        LogGhostState("tab-open");
         {
             CdpWs ws;
             bool wsOk = ws.Open(port, "/devtools/page/" + targetId);
@@ -1460,7 +1552,7 @@ static bool SetChromeCaptionPref(bool desired) {
                 int nextId = 1;
                 std::string v;
                 // Primary: settingsPrivate get/set pref.
-                for (int i = 0; i < 10 && !ok; i++) {
+                for (int i = 0; i < 25 && !ok; i++) {
                     int r = CdpEval(ws, nextId, kCaptionGetPrefJs, v);
                     if (r < 0) break;
                     if (r > 0 && v.rfind("checked=", 0) == 0) {
@@ -1480,7 +1572,7 @@ static bool SetChromeCaptionPref(bool desired) {
                         }
                         break;
                     }
-                    if (r > 0 && !v.empty()) {
+                    if (r > 0 && !v.empty() && v != "not-ready") {
                         CaptionToggleLog("getPref: " + v);
                         if (v.rfind("err:", 0) == 0) break;
                     }
@@ -1545,7 +1637,26 @@ static bool SetChromeCaptionPref(bool desired) {
             if (pages >= 2) {
                 std::string closeResp;
                 CdpHttp(port, "GET", "/json/close/" + targetId, closeResp);
+                // If the settings tab was foregrounded it hid the
+                // audio page; bring the audio page back so it is
+                // "visible" again before any caption re-enable stream
+                // restart. A background settings tab never hid it, and
+                // activating anything can make Chrome touch the ghost
+                // window, so skip it then.
+                if (!background) {
+                Sleep(200);
+                std::string list3;
+                if (CdpHttp(port, "GET", "/json/list", list3)) {
+                    std::string audioId = CdpTargetId(list3, "audio-page");
+                    if (!audioId.empty() && audioId != targetId) {
+                        std::string act;
+                        CdpHttp(port, "GET", "/json/activate/" + audioId, act);
+                        CaptionToggleLog("audio tab re-activated");
+                    }
+                }
+                }
             }
+            LogGhostState("after");
         }
         CaptionToggleLog(ok ? "result ok" : "result FAILED");
         if (ok) return true;
@@ -1562,7 +1673,24 @@ static void RequestCaptionPrefApply(bool desired) {
         for (;;) {
             int want = g_captionApplyPending.exchange(-1);
             if (want < 0) break;
+            // Guard: while the toggle runs, keep re-asserting the
+            // ghost attributes every 10ms. If Chrome resets alpha/
+            // styles when tabs are created/closed, the settings page
+            // must not show even partially (user report 2026-12-21).
+            std::atomic<bool> guardStop{false};
+            std::atomic<int> guardFixes{0};
+            std::thread guard([&]() {
+                while (!guardStop.load()) {
+                    if (EnsureChromeGhost()) guardFixes++;
+                    Sleep(10);
+                }
+            });
             bool ok = SetChromeCaptionPref(want != 0);
+            guardStop = true;
+            guard.join();
+            if (guardFixes.load() > 0)
+                CaptionToggleLog("ghost guard re-applied x" +
+                                 std::to_string(guardFixes.load()));
             if (g_main)
                 PostMessageW(g_main, WM_APP_CAPTION_TOGGLE_DONE,
                              ok ? 1 : 0, (LPARAM)want);
@@ -1839,6 +1967,10 @@ std::atomic<bool> g_pendingStart{false};
 static long long g_pendingStartMs = 0;
 static long long g_lastCorrectionMs = 0;
 static long long g_lastSeekMs = 0;
+// When captions are turned back on, the Chrome audio stream must be
+// restarted at the current position for Live Caption to re-attach
+// (see caption toggle section). Due time (ms), 0 = none scheduled.
+static long long g_captionRestartDueMs = 0;
 static void RefreshPlaylistUi();  // fwd
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
@@ -1989,6 +2121,7 @@ static void LoadFileAt(int index) {
     EnsureChromeGhost();
     g_pendingStart = true;
     g_pendingStartMs = NowMs();
+    g_captionRestartDueMs = 0;  // this load already restarts the stream
     g_lastCorrectionMs = NowMs();
     g_pendingSubApply = true;
     g_pendingSubMs = NowMs();
@@ -2130,6 +2263,21 @@ static void SyncTick() {
             g_lastCorrectionMs = now;
         }
         return;
+    }
+
+    // Caption re-enable: restart the Chrome audio stream at the
+    // current position so Live Caption re-attaches to a fresh media
+    // session. Runs ~0.7s after the pref flip (settings tab closed,
+    // audio tab foreground again). Video keeps playing; only the
+    // audio reloads (brief loudnorm buffering, position unchanged).
+    // If the user toggled off again meanwhile, skip it.
+    if (g_captionRestartDueMs && now >= g_captionRestartDueMs) {
+        g_captionRestartDueMs = 0;
+        if (g_set.captionOn && !g_mpv.GetFlag("eof-reached", false)) {
+            SendLoadCmd(mpvPos, !mpvPaused);
+            g_lastCorrectionMs = now;
+            CaptionToggleLog("audio stream restarted for caption re-attach");
+        }
     }
 
     // End of file: advance the playlist.
@@ -3129,6 +3277,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_CAPTION_TOGGLE_DONE: {
         bool want = lp != 0;
+        if (wp && want && g_set.captionOn) {
+            // Pref is back on, but Live Caption does not re-attach to
+            // the already-playing audio element (measured 2026-12-21:
+            // pref+translate true, still no bubble). Restart the
+            // Chrome audio stream shortly (SyncTick) at the current
+            // position. Rapid off/on toggling just reschedules; a
+            // final off state skips the restart in SyncTick.
+            g_captionRestartDueMs = NowMs() + 700;
+        }
         if (!wp && g_set.captionOn == want) {
             // CDP toggle failed: revert so the button tells the truth.
             g_set.captionOn = !want;
@@ -3297,7 +3454,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.3", std::wstring(kAppVersion) == L"2.0.3",
+    all &= check("version is 2.0.4", std::wstring(kAppVersion) == L"2.0.4",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -3414,7 +3571,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.3\"") != std::string::npos &&
+                     st.find("\"version\":\"2.0.4\"") != std::string::npos &&
                      st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
                      st.find("\"captionOn\":true") != std::string::npos);
     }
@@ -3451,23 +3608,37 @@ static int RunSelfTest(const std::wstring& file) {
         }
         all &= check("audio stream mp3 (ffmpeg loudnorm)", ok, detail);
     }
+    {
+        // Caption re-enable restart: due time is consumed by SyncTick
+        // and skipped when captions were toggled back off meanwhile.
+        g_pendingStart = false;  // handshake already covered above
+        g_set.captionOn = false;
+        g_captionRestartDueMs = 1;
+        SyncTick();
+        bool skipped = g_captionRestartDueMs == 0;
+        g_set.captionOn = true;
+        g_captionRestartDueMs = 1;
+        SyncTick();
+        all &= check("caption re-enable stream restart scheduling",
+                     skipped && g_captionRestartDueMs == 0);
+    }
     // update check against a fake local manifest
     {
         wchar_t url[256];
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
         AiOpenUpdater::ProgramUpdateInfo info;
-        auto st = CheckUpdateSync(url, L"2.0.3", info);
+        auto st = CheckUpdateSync(url, L"2.0.4", info);
         all &= check("update check detects newer (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.3", g_port);
-        st = CheckUpdateSync(url, L"2.0.3", info);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.4", g_port);
+        st = CheckUpdateSync(url, L"2.0.4", info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
         // hash mismatch must refuse (fake setup bytes, zero hash)
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
-        CheckUpdateSync(url, L"2.0.3", info);
+        CheckUpdateSync(url, L"2.0.4", info);
         std::wstring tempFile;
         int r = DownloadAndVerifyUpdate(info, tempFile);
         all &= check("update hash mismatch refused + file deleted",
