@@ -37,7 +37,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.6";
+static const wchar_t* kAppVersion = L"2.0.7";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -302,6 +302,87 @@ struct ResumeEntry {
     double pos = 0;
     double dur = 0;
 };
+
+// ---------- skin themes (stage 3) ----------
+// Palette applied to the main window bar (buttons/status/time), the
+// playlist window and the music label. The settings dialog keeps the
+// standard Windows look and the video area stays black. No light
+// purple (연보라) anywhere. g_set.theme stores the id below;
+// g_themeIndex is what is currently shown (settings preview may
+// differ from the saved theme until 확인).
+struct ThemePalette {
+    const char* id;
+    const wchar_t* label;
+    COLORREF barBg, barText;
+    COLORREF btnBg, btnText, btnBorder;
+    COLORREF accent, accentText;      // toggle-on / current item
+    COLORREF toggleOffBg, toggleOffText;
+    COLORREF listBg, listText, listSelBg, listSelText;
+};
+static const ThemePalette kThemes[] = {
+    {"dark", L"기본 다크",
+     RGB(24, 28, 34), RGB(240, 244, 248),
+     RGB(45, 52, 62), RGB(240, 244, 248), RGB(112, 124, 140),
+     RGB(0, 119, 182), RGB(255, 255, 255),
+     RGB(70, 76, 84), RGB(222, 228, 235),
+     RGB(30, 34, 42), RGB(235, 240, 245), RGB(0, 119, 182), RGB(255, 255, 255)},
+    {"light", L"라이트",
+     RGB(238, 241, 245), RGB(28, 34, 42),
+     RGB(255, 255, 255), RGB(28, 34, 42), RGB(110, 124, 142),
+     RGB(0, 102, 170), RGB(255, 255, 255),
+     RGB(214, 220, 228), RGB(52, 62, 76),
+     RGB(255, 255, 255), RGB(28, 34, 42), RGB(0, 102, 170), RGB(255, 255, 255)},
+    {"blue", L"블루",
+     RGB(16, 42, 72), RGB(235, 244, 255),
+     RGB(28, 68, 110), RGB(240, 247, 255), RGB(112, 162, 206),
+     RGB(56, 170, 240), RGB(8, 32, 52),
+     RGB(44, 82, 116), RGB(220, 236, 250),
+     RGB(20, 50, 84), RGB(232, 242, 252), RGB(56, 170, 240), RGB(8, 32, 52)},
+    {"green", L"그린",
+     RGB(18, 48, 34), RGB(236, 248, 240),
+     RGB(30, 74, 50), RGB(240, 250, 242), RGB(106, 172, 132),
+     RGB(64, 190, 110), RGB(8, 40, 22),
+     RGB(56, 84, 66), RGB(226, 242, 232),
+     RGB(22, 58, 40), RGB(232, 246, 238), RGB(64, 190, 110), RGB(8, 40, 22)},
+    {"orange", L"오렌지",
+     RGB(58, 34, 18), RGB(255, 242, 230),
+     RGB(92, 52, 26), RGB(255, 244, 232), RGB(206, 142, 92),
+     RGB(245, 140, 40), RGB(52, 26, 4),
+     RGB(104, 72, 50), RGB(250, 232, 214),
+     RGB(66, 40, 22), RGB(252, 238, 226), RGB(245, 140, 40), RGB(52, 26, 4)},
+    {"black", L"블랙",
+     RGB(0, 0, 0), RGB(245, 245, 245),
+     RGB(24, 24, 24), RGB(245, 245, 245), RGB(142, 142, 142),
+     RGB(255, 200, 40), RGB(32, 25, 0),
+     RGB(54, 54, 54), RGB(224, 224, 224),
+     RGB(12, 12, 12), RGB(240, 240, 240), RGB(255, 200, 40), RGB(32, 25, 0)},
+};
+static const int kThemeCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
+static int g_themeIndex = 0;  // currently displayed (preview included)
+static int ThemeIndexFromName(const std::string& name) {
+    for (int i = 0; i < kThemeCount; i++)
+        if (name == kThemes[i].id) return i;
+    return 0;
+}
+static const ThemePalette& Theme() {
+    return kThemes[std::clamp(g_themeIndex, 0, kThemeCount - 1)];
+}
+// WCAG contrast ratio, used by selftest to keep every theme readable.
+static double ContrastRatio(COLORREF a, COLORREF b) {
+    auto lum = [](COLORREF c) {
+        auto chan = [](int v) {
+            double x = v / 255.0;
+            return x <= 0.03928 ? x / 12.92
+                                : std::pow((x + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * chan(GetRValue(c)) + 0.7152 * chan(GetGValue(c)) +
+               0.0722 * chan(GetBValue(c));
+    };
+    double la = lum(a), lb = lum(b);
+    if (la < lb) std::swap(la, lb);
+    return (la + 0.05) / (lb + 0.05);
+}
+
 struct Settings {
     double volume = 0.8;
     bool muted = false;
@@ -339,6 +420,7 @@ struct Settings {
     std::string captionLang = "ko-KR";   // live_caption_language
     std::string translateLang = "ko";    // live_translate_target_language
     // 스킨·화면
+    std::string theme = "dark";  // kThemes id, saved by name
     bool barAutoHide = true;   // fullscreen menu bar auto-hide
     bool alwaysOnTop = false;
     // 기록
@@ -421,6 +503,8 @@ static void LoadSettings() {
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
     g_set.translateLang = getS("translateLang", "ko");
+    g_set.theme = kThemes[ThemeIndexFromName(getS("theme", "dark"))].id;
+    g_themeIndex = ThemeIndexFromName(g_set.theme);  // applied at startup
     g_set.barAutoHide = getB("barAutoHide", true);
     g_set.alwaysOnTop = getB("alwaysOnTop", false);
     g_set.lastFile = Utf8ToWide(getS("lastFile", ""));
@@ -484,6 +568,7 @@ static void SaveSettings() {
     boolean("translateOn", g_set.translateOn);
     s += "captionLang=" + g_set.captionLang + "\n";
     s += "translateLang=" + g_set.translateLang + "\n";
+    s += "theme=" + g_set.theme + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
     boolean("alwaysOnTop", g_set.alwaysOnTop);
     s += "lastFile=" + WideToUtf8(g_set.lastFile) + "\n";
@@ -2986,7 +3071,8 @@ enum {
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301, ID_MENU_SUB_OFF = 3302,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
-    ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540
+    ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
+    ID_THEME_BASE = 3550
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -3017,6 +3103,58 @@ static void TogglePlaylistWindow();     // fwd
 static void DockPlaylistToMain();       // fwd
 static HWND g_playlistWnd = nullptr;
 static bool g_playlistWasOpen = false;
+
+
+// Cached theme brushes for WM_CTLCOLOR* (recreated when theme changes).
+static HBRUSH ThemeBrush(COLORREF color, int slot) {
+    static HBRUSH brushes[2] = {nullptr, nullptr};
+    static COLORREF colors[2] = {0, 0};
+    static bool init[2] = {false, false};
+    if (!init[slot] || colors[slot] != color) {
+        if (brushes[slot]) DeleteObject(brushes[slot]);
+        brushes[slot] = CreateSolidBrush(color);
+        colors[slot] = color;
+        init[slot] = true;
+    }
+    return brushes[slot];
+}
+static HBRUSH BarBrush() { return ThemeBrush(Theme().barBg, 0); }
+static HBRUSH ListBrush() { return ThemeBrush(Theme().listBg, 1); }
+// Show a theme now (main bar + playlist repaint). Does not save:
+// callers decide (menu/확인 save, settings preview does not).
+static void ApplyTheme(int index) {
+    g_themeIndex = std::clamp(index, 0, kThemeCount - 1);
+    if (g_main) {
+        RedrawWindow(g_main, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
+                     ID_CC, ID_PLAYLIST, ID_MUTE, ID_UPDATE,
+                     ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
+                     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC};
+        for (int id : ids) {
+            HWND c = GetDlgItem(g_main, id);
+            // RDW_ERASE+UPDATENOW: the volume trackbar otherwise keeps
+            // its old background (its thumb does not move on theme
+            // change, unlike the seek bar).
+            if (c) RedrawWindow(c, nullptr, nullptr,
+                                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+        }
+    }
+    if (g_playlistWnd)
+        RedrawWindow(g_playlistWnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
+                         RDW_UPDATENOW);
+}
+static void InvalidateBarButtons() {
+    if (!g_main) return;
+    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
+                 ID_CC, ID_PLAYLIST, ID_MUTE, ID_UPDATE,
+                 ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS};
+    for (int id : ids) {
+        HWND c = GetDlgItem(g_main, id);
+        if (c) InvalidateRect(c, nullptr, TRUE);
+    }
+}
 
 static void SetCursorHidden(bool hide) {
     if (hide == g_cursorHidden) return;
@@ -3487,6 +3625,14 @@ static HMENU BuildCaptionMenu() {
     AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
     return m;
 }
+static HMENU BuildSkinMenu() {
+    HMENU m = CreatePopupMenu();
+    int cur = ThemeIndexFromName(g_set.theme);
+    for (int i = 0; i < kThemeCount; i++)
+        AppendMenuW(m, MF_STRING | (cur == i ? MF_CHECKED : 0),
+                    ID_THEME_BASE + i, kThemes[i].label);
+    return m;
+}
 static HMENU BuildPlaylistMenu() {
     HMENU m = CreatePopupMenu();
     bool open = g_playlistWnd && IsWindowVisible(g_playlistWnd);
@@ -3506,6 +3652,7 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundMenu(), L"소리");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildCaptionMenu(), L"자막");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlaylistMenu(), L"재생목록");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSkinMenu(), L"스킨");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
     AppendMenuW(m, MF_STRING, ID_MENU_INFO, L"정보");
@@ -3564,6 +3711,14 @@ static void HandleMenuCommand(int id) {
         SaveSettings();
         ApplyVolume();  // mpv mute + Chrome mute follow immediately
         if (g_main) RefreshUi();
+        return;
+    }
+    if (id >= ID_THEME_BASE && id < ID_THEME_BASE + kThemeCount) {
+        int idx = id - ID_THEME_BASE;
+        g_set.theme = kThemes[idx].id;
+        SaveSettings();          // menu choice applies + saves at once
+        ApplyTheme(idx);
+        SetStatusNote(std::wstring(L"스킨: ") + kThemes[idx].label);
         return;
     }
     if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 5) {
@@ -3677,7 +3832,8 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_playlistWnd = hwnd;
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
         g_playlistList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
+                LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             0, 0, 100, 100, hwnd, (HMENU)1, inst, nullptr);
         if (g_font) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
         DragAcceptFiles(hwnd, TRUE);
@@ -3687,6 +3843,53 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_SIZE:
         if (g_playlistList) MoveWindow(g_playlistList, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
         return 0;
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, ListBrush());
+        return 1;
+    }
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, Theme().listText);
+        SetBkColor(dc, Theme().listBg);
+        return (LRESULT)ListBrush();
+    }
+    case WM_MEASUREITEM: {
+        auto* mis = (MEASUREITEMSTRUCT*)lp;
+        if (mis->CtlID == 1) { mis->itemHeight = 26; return TRUE; }
+        return FALSE;
+    }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlID != 1) return FALSE;
+        const ThemePalette& t = Theme();
+        bool sel = (dis->itemState & ODS_SELECTED) != 0;
+        HBRUSH bg = CreateSolidBrush(sel ? t.listSelBg : t.listBg);
+        FillRect(dis->hDC, &dis->rcItem, bg);
+        DeleteObject(bg);
+        if (dis->itemID == (UINT)-1) return TRUE;
+        // Current track gets an accent strip on the left edge.
+        if ((int)dis->itemID == g_playIndex) {
+            RECT strip = dis->rcItem;
+            strip.right = strip.left + 4;
+            HBRUSH ab = CreateSolidBrush(sel ? t.listSelText : t.accent);
+            FillRect(dis->hDC, &strip, ab);
+            DeleteObject(ab);
+        }
+        wchar_t buf[512] = {};
+        SendMessageW(g_playlistList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
+        SetBkMode(dis->hDC, TRANSPARENT);
+        SetTextColor(dis->hDC, sel ? t.listSelText : t.listText);
+        if (g_font) SelectObject(dis->hDC, g_font);
+        RECT tr = dis->rcItem;
+        tr.left += 10;
+        tr.right -= 4;
+        DrawTextW(dis->hDC, buf, -1, &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (dis->itemState & ODS_FOCUS) DrawFocusRect(dis->hDC, &dis->rcItem);
+        return TRUE;
+    }
     case WM_MOVING: {
         // Magnetic snap to the main window's left/right edge (28px).
         RECT* r = (RECT*)lp;
@@ -3731,6 +3934,7 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         g_dockSide = 0;
+        InvalidateBarButtons();
         return 0;
     case WM_DESTROY:
         g_playlistWnd = nullptr;
@@ -3751,6 +3955,7 @@ static void TogglePlaylistWindow() {
         DockPlaylistToMain();
         ShowWindow(g_playlistWnd, SW_SHOW);
         RefreshPlaylistUi();
+        InvalidateBarButtons();
         return;
     }
     if (IsWindowVisible(g_playlistWnd) && g_dockSide != 0) {
@@ -3762,6 +3967,7 @@ static void TogglePlaylistWindow() {
         ShowWindow(g_playlistWnd, SW_SHOW);
         RefreshPlaylistUi();
     }
+    InvalidateBarButtons();  // 목록 버튼 켜짐 색 갱신
     SetFocus(g_main);
 }
 
@@ -3788,7 +3994,7 @@ enum {
     SID_ASSOC_VIDEO_ALL, SID_ASSOC_VIDEO_NONE, SID_ASSOC_AUDIO_ALL,
     SID_ASSOC_AUDIO_NONE, SID_ASSOC_VIDEO_BASE = 4100,
     SID_ASSOC_AUDIO_BASE = 4200,
-    SID_BAR_AUTOHIDE, SID_ALWAYS_TOP,
+    SID_THEME = 4300, SID_BAR_AUTOHIDE, SID_ALWAYS_TOP,  // after assoc bases
     SID_PROGRAMS_LINK, SID_LICENSE_OPEN, SID_UPDATE_CHECK,
     SID_UPDATE_INSTALL
 };
@@ -3819,7 +4025,7 @@ struct SetCtls {
     HWND captionLang = nullptr, translateLang = nullptr;
     HWND assocVideo[18] = {};
     HWND assocAudio[10] = {};
-    HWND barAutoHide = nullptr, alwaysTop = nullptr;
+    HWND theme = nullptr, barAutoHide = nullptr, alwaysTop = nullptr;
 };
 static SetCtls g_ctl;
 static HWND g_setCaption = nullptr;        // 자막 설정 열기 button
@@ -3949,6 +4155,9 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     int trLang = CtlSel(g_ctl.translateLang, 0);
     if (trLang >= 0 && trLang < kLangCount)
         d.translateLang = kLangOptions[trLang].targetCode;
+    int themeSel = CtlSel(g_ctl.theme, ThemeIndexFromName(d.theme));
+    if (themeSel >= 0 && themeSel < kThemeCount)
+        d.theme = kThemes[themeSel].id;
     d.barAutoHide = CtlChecked(g_ctl.barAutoHide);
     d.alwaysOnTop = CtlChecked(g_ctl.alwaysTop);
     for (int i = 0; i < kVideoExtCount; i++)
@@ -3975,6 +4184,7 @@ static void ApplySettingsDraft(const Settings& draft,
     g_set = d;
     ApplyFileAssocSelection(videoChecked, audioChecked);  // sets fileAssoc
     SaveSettings();
+    ApplyTheme(ThemeIndexFromName(d.theme));  // 확인: preview becomes saved
     ApplyMpvSettings();
     ApplyVolume();
     if (d.ccOn != old.ccOn || d.subAutoLoad != old.subAutoLoad) {
@@ -4308,15 +4518,23 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         group(8);
         {
             int y = 44;
+            std::vector<const wchar_t*> themeLabels;
+            for (int i = 0; i < kThemeCount; i++)
+                themeLabels.push_back(kThemes[i].label);
+            g_ctl.theme = combo(8, L"테마 (스킨):", y, themeLabels,
+                                ThemeIndexFromName(g_set.theme), SID_THEME);
+            y += 40;
+            note(8, L"고르면 메인 바와 재생목록 창에 바로 미리보기로 "
+                    L"적용됩니다. 취소하면 원래 테마로 돌아가고, "
+                    L"확인을 눌러야 저장됩니다. 설정창은 표준 윈도우 "
+                    L"모양을 유지합니다.", y, 52);
+            y += 64;
             g_ctl.barAutoHide = check(8,
                 L"전체화면에서 메뉴바 자동 숨김 (마우스를 움직이면 표시)",
                 y, g_set.barAutoHide, SID_BAR_AUTOHIDE);
             y += 32;
             g_ctl.alwaysTop = check(8, L"창 항상 위에 표시", y,
                                     g_set.alwaysOnTop, SID_ALWAYS_TOP);
-            y += 44;
-            note(8, L"테마(스킨)는 다음 단계에서 추가됩니다. 지금은 실제로 "
-                    L"동작하는 화면 설정만 있습니다.", y);
         }
         // ---- 9 정보 ----
         group(9);
@@ -4382,6 +4600,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == SID_TABS && HIWORD(wp) == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_setTabList, LB_GETCURSEL, 0, 0);
             if (sel >= 0) ShowSettingsTab(sel);
+        } else if (id == SID_THEME && HIWORD(wp) == CBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_ctl.theme, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < kThemeCount)
+                ApplyTheme(sel);  // preview only, not saved yet
         } else if (id == SID_RECENT_CLEAR) {
             g_clearRecentPending = true;
             if (g_ctl.recentInfo)
@@ -4434,12 +4656,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_settingsDone = true;
             DestroyWindow(hwnd);
         } else if (id == SID_CANCEL) {
+            ApplyTheme(ThemeIndexFromName(g_setDraft.theme));  // undo preview
             g_settingsDone = true;
             DestroyWindow(hwnd);
         }
         return 0;
     }
     case WM_CLOSE:
+        ApplyTheme(ThemeIndexFromName(g_setDraft.theme));  // undo preview
         g_settingsDone = true;
         DestroyWindow(hwnd);
         return 0;
@@ -4537,7 +4761,7 @@ static void RefreshUi() {
         SetWindowTextW(g_btnCc, g_set.ccOn ? L"[CC]" : L"CC");
     }
     if (g_btnMute) SetWindowTextW(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
-    if (g_btnCaption) InvalidateRect(g_btnCaption, nullptr, TRUE);
+    InvalidateBarButtons();  // toggle accent colors follow state
     if (g_time) {
         std::string t = FmtTime(pos) + " / " + FmtTime(dur);
         SetWindowTextW(g_time, Utf8ToWide(t).c_str());
@@ -4704,6 +4928,42 @@ static void AddTooltip(HWND ctl, const wchar_t* text) {
     SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
 }
 
+// Seek/volume slider subclass: after the stock paint (channel/thumb
+// are theme-colored via NM_CUSTOMDRAW), repaint the background strips
+// around the channel in the current bar color. The stock trackbar
+// otherwise keeps the background from when it was created.
+static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
+                                   LPARAM lp) {
+    WNDPROC orig = nullptr;
+    auto it = g_subclassed.find(hwnd);
+    if (it != g_subclassed.end()) orig = it->second;
+    if (msg == WM_ERASEBKGND) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, BarBrush());
+        return 1;
+    }
+    LRESULT r = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                     : DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_PAINT) {
+        RECT rc, channel;
+        GetClientRect(hwnd, &rc);
+        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&channel);
+        HDC dc = GetDC(hwnd);
+        RECT strips[] = {
+            {rc.left, rc.top, rc.right, channel.top},
+            {rc.left, channel.bottom, rc.right, rc.bottom},
+            {rc.left, channel.top, channel.left, channel.bottom},
+            {channel.right, channel.top, rc.right, channel.bottom},
+        };
+        for (auto& strip : strips)
+            if (strip.right > strip.left && strip.bottom > strip.top)
+                FillRect(dc, &strip, BarBrush());
+        ReleaseDC(hwnd, dc);
+    }
+    return r;
+}
+
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -4722,8 +4982,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     hwnd, nullptr, inst, nullptr);
         auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip,
                          bool icon = true, DWORD extraStyle = 0) {
+            // Owner-drawn so the skin theme colors every main-bar
+            // button (icon/text/border), not just the caption toggle.
             HWND b = CreateWindowExW(0, L"BUTTON", text,
-                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | extraStyle,
+                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | extraStyle,
                                      0, 0, 10, 10, hwnd, (HMENU)(intptr_t)id, inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_font), TRUE);
             AddTooltip(b, tip);
@@ -4740,10 +5002,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnMute = mkBtn(ID_MUTE, L"🔊", L"음소거");
         g_btnUpdate = mkBtn(ID_UPDATE, L"⬆", L"새 버전 있음 — 업데이트");
         ShowWindow(g_btnUpdate, SW_HIDE);
-        // Chrome live caption on/off. Owner-drawn: blue = on, gray = off.
+        // Chrome live caption on/off. Accent color = on, muted = off.
         // (CC next to it is the embedded subtitle track, a different thing.)
         g_btnCaption = mkBtn(ID_CAPTION_TOGGLE, L"번역", L"크롬 자막 켜기/끄기",
-                             false, BS_OWNERDRAW);
+                             false);
         mkBtn(ID_FULL, L"⛶", L"전체화면 (Enter/F)");
         mkBtn(ID_SETTINGS, L"⚙", L"설정");
         g_seek = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
@@ -4752,6 +5014,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_vol = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
                                 0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_VOL, inst, nullptr);
         SendMessageW(g_vol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        // Subclassed so the slider background follows the theme
+        // (the stock trackbar caches its first background).
+        g_subclassed[g_seek] = (WNDPROC)SetWindowLongPtrW(
+            g_seek, GWLP_WNDPROC, (LONG_PTR)SliderProc);
+        g_subclassed[g_vol] = (WNDPROC)SetWindowLongPtrW(
+            g_vol, GWLP_WNDPROC, (LONG_PTR)SliderProc);
         SendMessageW(g_vol, TBM_SETPOS, TRUE, (LPARAM)(g_set.volume * 100));
         AddTooltip(g_vol, L"볼륨 (마우스 휠)");
         g_time = CreateWindowExW(0, L"STATIC", L"0:00 / 0:00", WS_CHILD | WS_VISIBLE,
@@ -4821,32 +5089,79 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshUi();
         return 0;
     }
-    case WM_CTLCOLORSTATIC: {
-        if ((HWND)lp == g_musicLabel) {
-            HDC dc = (HDC)wp;
-            SetTextColor(dc, RGB(240, 244, 248));
-            SetBkColor(dc, RGB(24, 28, 34));
-            static HBRUSH brush = CreateSolidBrush(RGB(24, 28, 34));
-            return (LRESULT)brush;
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        if (g_barVisible) {
+            RECT bar = rc;
+            bar.top = std::max(0L, rc.bottom - BAR_H);
+            FillRect((HDC)wp, &bar, BarBrush());
         }
-        return DefWindowProcW(hwnd, msg, wp, lp);
+        return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+        // Status/time/music label and the trackbars sit on the bar.
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, Theme().barText);
+        SetBkColor(dc, Theme().barBg);
+        return (LRESULT)BarBrush();
     }
     case WM_DRAWITEM: {
         auto* dis = (DRAWITEMSTRUCT*)lp;
-        if (dis->CtlID == ID_CAPTION_TOGGLE) {
-            bool on = g_set.captionOn;
-            HBRUSH bg = CreateSolidBrush(on ? RGB(0, 119, 182) : RGB(70, 76, 84));
-            FillRect(dis->hDC, &dis->rcItem, bg);
-            DeleteObject(bg);
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, on ? RGB(255, 255, 255) : RGB(200, 205, 212));
-            SelectObject(dis->hDC, g_font);
-            DrawTextW(dis->hDC, L"번역", -1, &dis->rcItem,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            if (dis->itemState & ODS_FOCUS) DrawFocusRect(dis->hDC, &dis->rcItem);
-            return TRUE;
+        if (dis->CtlType != ODT_BUTTON) return FALSE;
+        const ThemePalette& t = Theme();
+        // Toggle-on state uses the accent color (번역/CC/목록/음소거/업데이트).
+        bool accent = false, mutedToggle = false;
+        switch (dis->CtlID) {
+        case ID_CAPTION_TOGGLE:
+            accent = g_set.captionOn; mutedToggle = !g_set.captionOn; break;
+        case ID_CC: accent = g_set.ccOn; break;
+        case ID_PLAYLIST:
+            accent = g_playlistWnd && IsWindowVisible(g_playlistWnd); break;
+        case ID_MUTE: accent = g_set.muted; break;
+        case ID_UPDATE: accent = true; break;
+        default: break;
         }
-        return FALSE;
+        bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+        COLORREF bgColor = pressed || accent ? t.accent
+                           : mutedToggle   ? t.toggleOffBg
+                                           : t.btnBg;
+        COLORREF fgColor = pressed || accent ? t.accentText
+                           : mutedToggle   ? t.toggleOffText
+                                           : t.btnText;
+        if (dis->itemState & ODS_DISABLED) fgColor = t.btnBorder;
+        HBRUSH bg = CreateSolidBrush(bgColor);
+        FillRect(dis->hDC, &dis->rcItem, bg);
+        DeleteObject(bg);
+        // 1px border in every theme (visible on the light theme too);
+        // pressed gets a second inner line.
+        HPEN pen = CreatePen(PS_SOLID, 1, t.btnBorder);
+        HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
+        HBRUSH oldBrush = (HBRUSH)SelectObject(
+            dis->hDC, GetStockObject(NULL_BRUSH));
+        Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top,
+                  dis->rcItem.right, dis->rcItem.bottom);
+        if (pressed)
+            Rectangle(dis->hDC, dis->rcItem.left + 1, dis->rcItem.top + 1,
+                      dis->rcItem.right - 1, dis->rcItem.bottom - 1);
+        SelectObject(dis->hDC, oldBrush);
+        SelectObject(dis->hDC, oldPen);
+        DeleteObject(pen);
+        wchar_t text[64] = {};
+        GetWindowTextW(dis->hwndItem, text, 64);
+        HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+        if (font) SelectObject(dis->hDC, font);
+        SetBkMode(dis->hDC, TRANSPARENT);
+        SetTextColor(dis->hDC, fgColor);
+        DrawTextW(dis->hDC, text, -1, &dis->rcItem,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (dis->itemState & ODS_FOCUS) {
+            RECT fr = dis->rcItem;
+            InflateRect(&fr, -3, -3);
+            DrawFocusRect(dis->hDC, &fr);
+        }
+        return TRUE;
     }
     case WM_APP_CAPTION_TOGGLE_DONE: {
         bool want = lp != 0;
@@ -4898,6 +5213,63 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_CONTEXT:
         ShowContextMenu(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
+    case WM_NOTIFY: {
+        // Themed seek/volume sliders. The stock trackbar keeps the
+        // background it first painted with, so draw channel/thumb
+        // ourselves in theme colors (accent = elapsed/volume part).
+        auto* nm = (NMHDR*)lp;
+        if ((nm->idFrom == ID_SEEK || nm->idFrom == ID_VOL) &&
+            nm->code == NM_CUSTOMDRAW) {
+            auto* cd = (NMCUSTOMDRAW*)lp;
+            const ThemePalette& t = Theme();
+            if (cd->dwDrawStage == CDDS_PREPAINT) {
+                FillRect(cd->hdc, &cd->rc, BarBrush());
+                return CDRF_NOTIFYITEMDRAW;
+            }
+            if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+                if (cd->dwItemSpec == TBCD_CHANNEL) {
+                    FillRect(cd->hdc, &cd->rc, BarBrush());
+                    RECT groove = cd->rc;
+                    int mid = (groove.top + groove.bottom) / 2;
+                    groove.top = mid - 2;
+                    groove.bottom = mid + 2;
+                    double frac = nm->idFrom == ID_SEEK
+                        ? SendMessageW(g_seek, TBM_GETPOS, 0, 0) / 1000.0
+                        : g_set.volume;
+                    frac = std::clamp(frac, 0.0, 1.0);
+                    int split = groove.left +
+                        (int)((groove.right - groove.left) * frac);
+                    RECT done = groove, rest = groove;
+                    done.right = split;
+                    rest.left = split;
+                    HBRUSH ab = CreateSolidBrush(t.accent);
+                    FillRect(cd->hdc, &done, ab);
+                    DeleteObject(ab);
+                    HBRUSH bb = CreateSolidBrush(t.btnBorder);
+                    FillRect(cd->hdc, &rest, bb);
+                    DeleteObject(bb);
+                    return CDRF_SKIPDEFAULT;
+                }
+                if (cd->dwItemSpec == TBCD_THUMB) {
+                    HBRUSH ab = CreateSolidBrush(t.accent);
+                    FillRect(cd->hdc, &cd->rc, ab);
+                    DeleteObject(ab);
+                    HPEN pen = CreatePen(PS_SOLID, 1, t.btnBorder);
+                    HPEN oldPen = (HPEN)SelectObject(cd->hdc, pen);
+                    HBRUSH oldBrush = (HBRUSH)SelectObject(
+                        cd->hdc, GetStockObject(NULL_BRUSH));
+                    Rectangle(cd->hdc, cd->rc.left, cd->rc.top,
+                              cd->rc.right, cd->rc.bottom);
+                    SelectObject(cd->hdc, oldBrush);
+                    SelectObject(cd->hdc, oldPen);
+                    DeleteObject(pen);
+                    return CDRF_SKIPDEFAULT;
+                }
+                return CDRF_SKIPDEFAULT;  // tics: none shown
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     case WM_HSCROLL: {
         HWND ctl = (HWND)lp;
         if (ctl == g_seek) {
@@ -5040,7 +5412,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.6", std::wstring(kAppVersion) == L"2.0.6",
+    all &= check("version is 2.0.7", std::wstring(kAppVersion) == L"2.0.7",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -5056,6 +5428,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.subColor = 1; g_set.subDelayMs = 250;
         g_set.translateOn = false; g_set.captionLang = "ja-JP";
         g_set.translateLang = "en";
+        g_set.theme = "blue";
         g_set.barAutoHide = false; g_set.alwaysOnTop = true;
         g_set.lastFile = L"D:\\tmp\\last movie.mkv";
         g_set.lastPos = 123.5; g_set.lastDur = 600;
@@ -5079,7 +5452,9 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
                      !g_set.translateOn && g_set.captionLang == "ja-JP" &&
-                     g_set.translateLang == "en" && !g_set.barAutoHide &&
+                     g_set.translateLang == "en" && g_set.theme == "blue" &&
+                     g_themeIndex == ThemeIndexFromName("blue") &&
+                     !g_set.barAutoHide &&
                      g_set.alwaysOnTop &&
                      g_set.lastFile == L"D:\\tmp\\last movie.mkv" &&
                      std::fabs(g_set.lastPos - 123.5) < 0.01 &&
@@ -5087,6 +5462,41 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.recent[1] == L"D:\\tmp\\b.mp3" &&
                      g_set.resume.size() == 1 &&
                      std::fabs(g_set.resume[0].pos - 100) < 0.01);
+        {
+            double minRatio = 99, minBorder = 99;
+            bool purple = false;
+            for (int i = 0; i < kThemeCount; i++) {
+                const ThemePalette& t = kThemes[i];
+                double ratios[] = {
+                    ContrastRatio(t.barText, t.barBg),
+                    ContrastRatio(t.btnText, t.btnBg),
+                    ContrastRatio(t.accentText, t.accent),
+                    ContrastRatio(t.toggleOffText, t.toggleOffBg),
+                    ContrastRatio(t.listText, t.listBg),
+                    ContrastRatio(t.listSelText, t.listSelBg)};
+                for (double r : ratios) minRatio = std::min(minRatio, r);
+                minBorder = std::min({minBorder,
+                                      ContrastRatio(t.btnBorder, t.barBg),
+                                      ContrastRatio(t.btnBorder, t.btnBg)});
+                COLORREF cols[] = {t.barBg, t.btnBg, t.accent, t.listBg,
+                                   t.listSelBg, t.toggleOffBg};
+                for (COLORREF c : cols) {
+                    int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
+                    // light purple / lavender: bright, blue+red over green
+                    if (r > 170 && b > 190 && g < r - 15 && g < b - 15)
+                        purple = true;
+                }
+            }
+            char tb[160];
+            snprintf(tb, sizeof tb, "themes=%d minText=%.2f minBorder=%.2f",
+                     kThemeCount, minRatio, minBorder);
+            all &= check("theme palette contrast/no light purple (stage 3)",
+                         kThemeCount == 6 && minRatio >= 4.5 &&
+                             minBorder >= 1.8 && !purple &&
+                             ThemeIndexFromName("nope") == 0,
+                         tb);
+            ApplyTheme(0);
+        }
         all &= check("caption pref parse",
                      ParseCaptionPref("{\"live_caption_enabled\":true}") == 1 &&
                      ParseCaptionPref("{\"live_caption_enabled\": false}") == 0 &&
@@ -5370,6 +5780,8 @@ static int RunSelfTest(const std::wstring& file) {
             g_set.captionOn = true; g_set.subDelayMs = 500;
             g_set.recentOn = true; g_set.recent = {file};
             g_set.skipSec = 10;
+            g_set.theme = "green";
+            ApplyTheme(ThemeIndexFromName("green"));
             SaveSettings();
             ApplyMpvSettings();
             ApplyVolume();
@@ -5422,7 +5834,9 @@ static int RunSelfTest(const std::wstring& file) {
                 return it && (it->state & MF_CHECKED);
             };
             bool structureOk =
-                top == L"열기|재생|영상|소리|자막|재생목록|설정…|정보|종료|" &&
+                top == L"열기|재생|영상|소리|자막|재생목록|스킨|설정…|정보|종료|" &&
+                checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
+                findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
                 findId(ID_MENU_OPEN_FOLDER) && findId(ID_MENU_STOP) &&
                 findId(ID_MENU_INFO) && findId(ID_MENU_EXIT) &&
@@ -5546,16 +5960,24 @@ static int RunSelfTest(const std::wstring& file) {
                              g_set.rotation == 0 && g_set.soundOutput == 0 &&
                              g_set.subDelayMs == 0 && !g_set.muted &&
                              std::fabs(g_set.defaultRate - 1.0) < 0.01;
+            // Skin menu command: applies at once and saves the name.
+            HandleMenuCommand(ID_THEME_BASE + ThemeIndexFromName("orange"));
+            bool themeOk = g_set.theme == "orange" &&
+                           g_themeIndex == ThemeIndexFromName("orange");
+            LoadSettings();
+            themeOk = themeOk && g_set.theme == "orange" &&
+                      g_themeIndex == ThemeIndexFromName("orange");
             char cb[512];
             snprintf(cb, sizeof cb,
                      "speed=%d video=%d sound=%d delay=%d audio=%d sub=%d "
-                     "shot=%d stop=%d(%.2f->%.2f) play=%d persist=%d",
+                     "shot=%d stop=%d(%.2f->%.2f) play=%d persist=%d theme=%d",
                      speedOk, videoOk, soundOk, delayOk, audioOk, subOk,
                      shotOk, stopOk, beforeStop, afterStop, playOk,
-                     persistOk);
-            all &= check("menu commands change state/settings (stage 2)",
+                     persistOk, themeOk);
+            all &= check("menu commands change state/settings (stage 2+3)",
                          speedOk && videoOk && soundOk && delayOk && audioOk &&
-                         subOk && shotOk && stopOk && playOk && persistOk,
+                         subOk && shotOk && stopOk && playOk && persistOk &&
+                         themeOk,
                          cb);
             DeleteFileW(srt.c_str());
             g_set = Settings();
@@ -5585,7 +6007,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.6\"") != std::string::npos &&
+                     st.find("\"version\":\"2.0.7\"") != std::string::npos &&
                      st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
                      st.find("\"captionOn\":true") != std::string::npos);
     }
@@ -5644,6 +6066,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set = Settings();
         g_set.skipSec = 10;
         SaveSettings();
+        ApplyTheme(0);
         auto visibleBit = [](HWND c) {
             return c && (GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE) != 0;
         };
@@ -5654,6 +6077,8 @@ static int RunSelfTest(const std::wstring& file) {
         bool created = dlg != nullptr && g_setTabList &&
             tabCount == kSettingsTabCount;
         bool tabSwitch = false, cancelOk = false, confirmOk = false;
+        bool themePreviewOk = false, themeCancelOk = false,
+             themeConfirmOk = false;
         if (created) {
             ShowSettingsTab(2);  // 영상
             bool videoShown = visibleBit(g_ctl.bright) &&
@@ -5686,16 +6111,67 @@ static int RunSelfTest(const std::wstring& file) {
             LoadSettings();
             confirmOk = applied && g_set.skipSec == 30 &&
                         g_set.brightness == 33 && g_set.aspectMode == 1;
+            // Skin tab: picking a theme previews at once but does not
+            // save; 취소 reverts, 확인 saves the theme name.
+            g_set = Settings();  // dark
+            SaveSettings();
+            ApplyTheme(0);
+            dlg = CreateSettingsWindow(nullptr, 8, false);  // 스킨·화면
+            bool comboOk = g_ctl.theme &&
+                SendMessageW(g_ctl.theme, CB_GETCOUNT, 0, 0) == kThemeCount &&
+                SendMessageW(g_ctl.theme, CB_GETCURSEL, 0, 0) == 0;
+            SendMessageW(g_ctl.theme, CB_SETCURSEL,
+                         ThemeIndexFromName("light"), 0);
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_THEME, CBN_SELCHANGE), 0);
+            std::string fileText;
+            {
+                HANDLE f = CreateFileW(SettingsPath().c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                char buf[8192];
+                DWORD got = 0;
+                if (f != INVALID_HANDLE_VALUE &&
+                    ReadFile(f, buf, sizeof buf, &got, nullptr))
+                    fileText.assign(buf, got);
+                if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            }
+            themePreviewOk = comboOk &&
+                g_themeIndex == ThemeIndexFromName("light") &&
+                g_set.theme == "dark" &&
+                fileText.find("theme=dark") != std::string::npos;
+            SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+            themeCancelOk = g_themeIndex == 0 && g_set.theme == "dark";
+            dlg = CreateSettingsWindow(nullptr, 8, false);
+            SendMessageW(g_ctl.theme, CB_SETCURSEL,
+                         ThemeIndexFromName("blue"), 0);
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_THEME, CBN_SELCHANGE), 0);
+            SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+            bool savedBlue = g_set.theme == "blue" &&
+                             g_themeIndex == ThemeIndexFromName("blue");
+            g_set = Settings();
+            LoadSettings();  // startup path: name -> applied theme
+            themeConfirmOk = savedBlue && g_set.theme == "blue" &&
+                             g_themeIndex == ThemeIndexFromName("blue");
+            g_set = Settings();
+            SaveSettings();
+            ApplyTheme(0);
         }
-        char db[128];
+        char db[192];
         snprintf(db, sizeof db,
-                 "created=%d tabSwitch=%d cancel=%d confirm=%d dlg=%p "
+                 "created=%d tabSwitch=%d cancel=%d confirm=%d "
+                 "themePreview=%d themeCancel=%d themeConfirm=%d dlg=%p "
                  "tabs=%lld err=%lu",
                  created ? 1 : 0, tabSwitch ? 1 : 0, cancelOk ? 1 : 0,
-                 confirmOk ? 1 : 0, (void*)dlg, tabCount,
-                 (unsigned long)dlgErr);
-        all &= check("settings dialog tabs/cancel/confirm",
-                     created && tabSwitch && cancelOk && confirmOk, db);
+                 confirmOk ? 1 : 0, themePreviewOk ? 1 : 0,
+                 themeCancelOk ? 1 : 0, themeConfirmOk ? 1 : 0,
+                 (void*)dlg, tabCount, (unsigned long)dlgErr);
+        all &= check("settings dialog tabs/cancel/confirm + skin preview",
+                     created && tabSwitch && cancelOk && confirmOk &&
+                         themePreviewOk && themeCancelOk && themeConfirmOk,
+                     db);
         g_set = Settings();
         SaveSettings();
         if (g_mpv.h) ApplyMpvSettings();
@@ -5710,7 +6186,7 @@ static int RunSelfTest(const std::wstring& file) {
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.6", g_port);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.7", g_port);
         st = CheckUpdateSync(url, kAppVersion, info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
@@ -5821,7 +6297,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     RegisterSettingsClass(inst);
 
     HWND hwnd = CreateWindowExW(0, L"EasyPlayerMain", L"EasyPlayer",
-                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                                CW_USEDEFAULT, CW_USEDEFAULT,
                                 1100, 720, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
     ShowWindow(hwnd, showCmd);
