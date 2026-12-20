@@ -1,4 +1,10 @@
-// EasyPlayer v1.1.9
+// EasyPlayer v1.1.10
+// v1.1.10: caption-settings button actually opens the accessibility
+// page. Chrome drops chrome:// URLs passed on the command line
+// (opens a new tab instead), so the dedicated profile now launches
+// with --remote-debugging-port=0 and the launcher asks that Chrome
+// instance over its local DevTools endpoint to open the fixed
+// settings page. UI in player_html.h.
 // v1.1.9: no volume OSD, playlist in its own window (state synced
 // through this server), dragging the video moves the Chrome window
 // (page sends deltas, launcher SetWindowPos'es it), same-name
@@ -619,7 +625,12 @@ static bool LaunchChromeWindow(int playServerIndex = -1) {
     std::wstring cmd = L"\"" + g_chromePath + L"\" --app=" + url +
         L" --user-data-dir=\"" + g_profileDir + L"\"" +
         L" --no-first-run --no-default-browser-check --window-size=1280,800"
-        L" --autoplay-policy=no-user-gesture-required";
+        L" --autoplay-policy=no-user-gesture-required"
+        // Lets OpenCaptionSettings ask this instance to open the
+        // accessibility settings page (command-line chrome:// URLs
+        // are dropped by Chrome). Port is picked by Chrome and read
+        // back from DevToolsActivePort in the profile dir.
+        L" --remote-debugging-port=0";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
@@ -685,7 +696,8 @@ static bool OpenPlaylistWindow() {
                        Utf8ToWide(g_token) + L"/playlist";
     std::wstring cmd = L"\"" + g_chromePath + L"\" --app=" + url +
         L" --user-data-dir=\"" + g_profileDir + L"\"" +
-        L" --no-first-run --no-default-browser-check --window-size=380,640";
+        L" --no-first-run --no-default-browser-check --window-size=380,640"
+        L" --remote-debugging-port=0";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
@@ -696,16 +708,123 @@ static bool OpenPlaylistWindow() {
     CloseHandle(pi.hProcess);
     return true;
 }
-// Opens a normal Chrome window with the SAME dedicated profile at the one
-// fixed caption-settings page. URL is hard-coded on purpose.
+// Opens the caption-settings page in the SAME dedicated profile.
+// The URL is hard-coded on purpose; nothing from the request can
+// influence it.
+//
+// Why not just launch chrome.exe with the URL? Chrome silently
+// drops chrome:// URLs passed on the command line and opens a new
+// tab instead (verified 2026-12-20 on the user's PC: fresh instance
+// and already-running instance, --new-window / plain / --app= all
+// landed on chrome://newtab/). So the profile is launched with
+// --remote-debugging-port=0 and the launcher asks that running
+// Chrome instance, over its loopback DevTools HTTP endpoint, to
+// open the one fixed settings page. The port Chrome picked is read
+// from DevToolsActivePort in the profile dir.
+static bool CdpHttp(int port, const char* method, const std::string& path,
+                    std::string& response) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD timeout = 3000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((u_short)port);
+    bool ok = false;
+    if (connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        std::string req = std::string(method) + " " + path +
+            " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+            "Content-Length: 0\r\n\r\n";
+        size_t sent = 0;
+        while (sent < req.size()) {
+            int n = send(s, req.data() + sent, (int)(req.size() - sent), 0);
+            if (n <= 0) break;
+            sent += (size_t)n;
+        }
+        if (sent == req.size()) {
+            response.clear();
+            char buf[8192];
+            for (;;) {
+                int n = recv(s, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                response.append(buf, (size_t)n);
+                if (response.size() > 1024 * 1024) break;
+            }
+            ok = response.find(" 200 ") != std::string::npos;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+static int ReadDevToolsPort(const std::wstring& profile) {
+    std::wstring path = profile + L"\\DevToolsActivePort";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[128] = {};
+    DWORD read = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr);
+    CloseHandle(h);
+    int port = atoi(buf);
+    return (port > 0 && port < 65536) ? port : 0;
+}
+static bool OpenCaptionSettingsViaCdp(const std::wstring& profile) {
+    int port = ReadDevToolsPort(profile);
+    if (port == 0) return false;
+    // Already open: bring that tab forward instead of piling up tabs.
+    std::string list;
+    if (CdpHttp(port, "GET", "/json/list", list)) {
+        size_t upos = list.find("\"url\": \"chrome://settings/accessibility");
+        if (upos != std::string::npos) {
+            size_t obj = list.rfind('{', upos);
+            size_t ipos = (obj == std::string::npos)
+                              ? std::string::npos
+                              : list.find("\"id\": \"", obj);
+            if (ipos != std::string::npos && ipos < upos) {
+                size_t begin = ipos + 7;  // strlen("\"id\": \"")
+                size_t end = list.find('"', begin);
+                if (end != std::string::npos) {
+                    std::string act;
+                    if (CdpHttp(port, "GET",
+                                "/json/activate/" +
+                                    list.substr(begin, end - begin),
+                                act) &&
+                        act.find("Target activated") != std::string::npos)
+                        return true;
+                }
+            }
+        }
+    }
+    std::string created;
+    return CdpHttp(port, "PUT",
+                   "/json/new?chrome://settings/accessibility", created) &&
+           created.find("chrome://settings/accessibility") !=
+               std::string::npos;
+}
 static bool OpenCaptionSettings() {
     long long now = (long long)GetTickCount64();
     long long last = g_lastSettingsOpen.load();
     if (last != 0 && now - last < 2000) return true;
-    std::wstring chrome = g_chromePath.empty() ? FindChrome() : g_chromePath;
-    if (chrome.empty()) return false;
     std::wstring profile = g_profileDir.empty() ? ProfileDir() : g_profileDir;
     SeedProfileIfNew(profile);
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (OpenCaptionSettingsViaCdp(profile)) {
+            g_lastSettingsOpen = now;
+            return true;
+        }
+        Sleep(400);
+    }
+    // Fallback (e.g. the running instance predates the debugging
+    // port): open a normal browser window on the same profile.
+    // Chrome drops the chrome:// URL, so this lands on a new tab
+    // where the user can still navigate; better than nothing.
+    std::wstring chrome = g_chromePath.empty() ? FindChrome() : g_chromePath;
+    if (chrome.empty()) return false;
     std::wstring cmd = L"\"" + chrome + L"\" --user-data-dir=\"" + profile +
         L"\" --no-first-run --no-default-browser-check"
         L" --new-window chrome://settings/accessibility";

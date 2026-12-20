@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.9 selftest verification (no GUI)
+# EasyPlayer v1.1.10 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -208,6 +208,16 @@ check("exe autoplay policy flag",
       "autoplay-policy=no-user-gesture-required".encode("utf-16le") in exe_bytes)
 check("exe aac_adtstoasc filter",
       "aac_adtstoasc".encode("utf-16le") in exe_bytes)
+# v1.1.10: caption settings must open via the DevTools endpoint of
+# the dedicated profile (Chrome drops chrome:// command-line URLs,
+# so the old --new-window launch only opened a new tab). The POST
+# itself is not called here: it would open a real settings tab in
+# the user's running profile.
+check("exe remote debugging port for caption settings",
+      "--remote-debugging-port=0".encode("utf-16le") in exe_bytes)
+check("exe cdp caption settings open",
+      b"/json/new?chrome://settings/accessibility" in exe_bytes and
+      "DevToolsActivePort".encode("utf-16le") in exe_bytes)
 st, _, body = req("/playlist.json")
 items = json.loads(body)
 check("playlist count", len(items) == len(FILES), len(items))
