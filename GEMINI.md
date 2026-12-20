@@ -489,3 +489,42 @@ versions.json `easyplayer` 항목, GitHub `endingx81/easyplayer` 저장소를 �
   이번 조치가 이전보다 강한 근거: 엔진을 끄지 않으므로 재부착
   문제가 원천적으로 없고, 켤 때는 새 문서로 첫 실행 조건을
   재현한다.
+
+## 기록 (2026-12-21, v2.0.11): whisper 모델 확장 + 자막 파일 기본 SMI
+- **자막 파일 기본 형식은 SMI다 (2026-12-21 사용자 확정:
+  "자막파일은 smi파일이 기본이야").** 음성인식 생성과 자막 번역 모두
+  기본 `.smi`로 저장한다. 설정 > 자막 탭 "자막 파일 형식"에서
+  SMI(기본)/SRT 선택 가능 (`subFileFormat=smi|srt`, 기본 smi).
+  CLI는 출력 파일 확장자가 형식을 정한다.
+- SMI 인코딩은 **UTF-8 + BOM**이다. CP949는 일본어/중국어/유럽어
+  인식·번역 결과를 담을 수 없고, BOM이 있으면 팟플레이어/곰 등
+  한국어 플레이어와 mpv/ffmpeg가 UTF-8로 읽는다. SAMI 구조:
+  `<SAMI><HEAD>` 스타일(KRCC/ENCC/JACC/ZHCC 클래스) +
+  `<SYNC Start=ms><P Class=..>텍스트`, 종료 시각에 `&nbsp;` 빈 큐를
+  넣어 줄이 사라지게 한다. `&`/`<`/`>`는 이스케이프한다.
+- 이름 규칙: 생성은 `movie.smi`, 이미 있으면 덮어쓰지 않고
+  `movie.whisper.smi` (옛 .whisper 파일은 교체). 번역은
+  `movie.ko.smi`, 그 이름이 원본이거나 이미 있으면
+  `movie.ko.translated.smi`. SRT 선택 시에도 같은 규칙으로 확장자만
+  바뀐다. 같은 이름 자막 자동 로드는 동점이면 .smi를 .srt보다
+  먼저 고른다. 생성 .smi를 번역으로 이어갈 때는 ffmpeg SAMI
+  변환으로 다시 읽는다.
+- **whisper 모델 6종** (전부 다국어 ggml, 기본 small 유지):
+  tiny 77,691,713B / base 147,951,465B / small 487,601,967B /
+  medium 1,533,763,059B / large-v3-turbo-q5_0 574,041,195B /
+  large-v3-turbo 1,624,555,275B. 출처는 whisper.cpp 공식 Hugging
+  Face 저장소 `ggerganov/whisper.cpp`이며, 크기와 SHA-256은
+  2026-12-21 HF API의 LFS 값으로 확인해 코드 표에 넣었다
+  (다운로드 URL도 같은 저장소 resolve 경로). 모델은 설치 파일에
+  넣지 않고 처음 쓸 때 `%LOCALAPPDATA%\EasyPlayer\models\`로
+  다운로드한다 (진행률+크기/SHA-256 검증, 기존 방식 유지).
+  설정 콤보에는 크기/속도/정확도 안내와 "다운로드됨" 표시가 붙고,
+  선택하면 아래 안내 줄에 예상 속도와 다운로드 상태가 뜬다.
+  예상 속도는 small/base 실측 기준 스케일링한 추정치다.
+- 검증 (2026-12-21): 빌드 오류·경고 0, selftest 40개 전부 통과
+  (모델 표 6종 크기/해시/URL, SMI 쓰기→ffmpeg 변환 재읽기,
+  mpv sub-add 후 sub-text에 한국어 SMI 자막 표시, 이름 규칙
+  smi/srt 양쪽, 설정 왕복). 실측: tiny 모델 실제 다운로드
+  (77,691,713B, SHA-256 표와 일치), 기존 `movie.smi`를 보존하고
+  `movie.whisper.smi` 생성, 명시 출력으로 SRT 생성, 영어 SRT를
+  번역해 한국어 `movie.ko.smi` 저장까지 확인.

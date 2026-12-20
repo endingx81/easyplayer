@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.10";
+static const wchar_t* kAppVersion = L"2.0.11";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -417,12 +417,13 @@ struct Settings {
     int subColor = 0;          // index into kSubColors
     int subDelayMs = 0;        // mpv sub-delay
     std::string subTranslateSource = "auto";  // subtitle file translation source ("auto" or lang code)
+    std::string subFileFormat = "smi";  // generated/translated subtitle file: "smi" (default, user) / "srt"
     // 음성인식·번역 (크롬)
     bool translateOn = true;
     std::string captionLang = "ko-KR";   // live_caption_language
     std::string translateLang = "ko";    // live_translate_target_language
     // 음성인식 자막 생성 (whisper.cpp 로컬 엔진, stage 5)
-    std::string whisperModel = "small";  // "small" (accurate) / "base" (fast)
+    std::string whisperModel = "small";  // kWhisperModels id (default small)
     std::string whisperLang = "auto";    // "auto" or whisper code (ko/en/ja/...)
     bool whisperAutoTranslate = false;   // translate generated subs at once
     // 스킨·화면
@@ -506,12 +507,18 @@ static void LoadSettings() {
     g_set.subColor = std::clamp(getI("subColor", 0), 0, 3);
     g_set.subDelayMs = std::clamp(getI("subDelayMs", 0), -5000, 5000);
     g_set.subTranslateSource = getS("subTranslateSource", "auto");
+    g_set.subFileFormat = getS("subFileFormat", "smi");
+    if (g_set.subFileFormat != "smi" && g_set.subFileFormat != "srt")
+        g_set.subFileFormat = "smi";
     g_set.translateOn = getB("translateOn", true);
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
     g_set.translateLang = getS("translateLang", "ko");
     g_set.whisperModel = getS("whisperModel", "small");
-    if (g_set.whisperModel != "small" && g_set.whisperModel != "base")
+    if (g_set.whisperModel != "tiny" && g_set.whisperModel != "base" &&
+        g_set.whisperModel != "small" && g_set.whisperModel != "medium" &&
+        g_set.whisperModel != "large-v3-turbo-q5_0" &&
+        g_set.whisperModel != "large-v3-turbo")
         g_set.whisperModel = "small";
     g_set.whisperLang = getS("whisperLang", "auto");
     g_set.whisperAutoTranslate = getB("whisperAutoTranslate", false);
@@ -578,6 +585,7 @@ static void SaveSettings() {
     integer("subColor", g_set.subColor);
     integer("subDelayMs", g_set.subDelayMs);
     s += "subTranslateSource=" + g_set.subTranslateSource + "\n";
+    s += "subFileFormat=" + g_set.subFileFormat + "\n";
     boolean("translateOn", g_set.translateOn);
     s += "captionLang=" + g_set.captionLang + "\n";
     s += "translateLang=" + g_set.translateLang + "\n";
@@ -2805,7 +2813,7 @@ static void ApplyMpvSettings() {
     g_mpv.SetProp("audio-delay", b);
 }
 
-// Same-folder same-name subtitle file (movie.srt, movie.ko.srt, ...).
+// Same-folder same-name subtitle file (movie.smi, movie.ko.smi, ...).
 // External subtitles win over embedded tracks when CC is on.
 static std::wstring FindSameNameSubtitle(const std::wstring& mediaPath) {
     static const wchar_t* exts[] = {L".srt", L".vtt", L".ass", L".ssa", L".smi"};
@@ -2828,13 +2836,19 @@ static std::wstring FindSameNameSubtitle(const std::wstring& mediaPath) {
                 continue;
             std::wstring base = low.substr(0, low.size() - ext.size());
             int score = -1;
-            if (base == stem) score = 100;
+            // SMI is the default subtitle format (user): on a tie it
+            // wins over SRT so a generated .smi is picked first.
+            int extBonus = ext == L".smi" ? 2 : (ext == L".srt" ? 1 : 0);
+            if (base == stem) score = 100 + extBonus;
             else if (base.size() > stem.size() + 1 &&
                      base.compare(0, stem.size(), stem) == 0 &&
                      base[stem.size()] == L'.') {
                 std::wstring suffix = base.substr(stem.size() + 1);
-                score = (suffix == L"ko" || suffix == L"kor" || suffix == L"korean")
-                            ? 90 : 50;
+                score = ((suffix == L"ko" || suffix == L"kor" ||
+                          suffix == L"korean")
+                             ? 90
+                             : 50) +
+                        extBonus;
             }
             if (score > bestScore) {
                 bestScore = score;
@@ -3524,7 +3538,7 @@ static void OpenSubtitleDialog() {
 // ---------- subtitle file translation (stage 4, v2.0.8) ----------
 // Translates the selected text subtitle (embedded track or external
 // file) with Chrome's built-in Translator API and saves the result as
-// <media>.<target>.srt next to the media
+// translated subtitle naming (see TranslatedSubPath below)
 // file, then selects it. Measured 2026-12-21 on this PC (Chrome 159,
 // temp profile, http://127.0.0.1 page = secure context):
 //  - Translator/LanguageDetector exist; availability en->ko/ja->ko is
@@ -3760,6 +3774,128 @@ static bool WriteSrtFile(const std::wstring& path,
     if (!ok) DeleteFileW(path.c_str());
     return ok;
 }
+
+// ---- SAMI (.smi) subtitle writing ----
+// SMI is the default generated/translated subtitle format (user,
+// 2026-12-21); SRT stays selectable in settings. Encoding is UTF-8
+// with BOM: CP949 cannot represent Japanese/Chinese/European whisper
+// or translation output, while the BOM makes Korean Windows players
+// (PotPlayer/Gom) and mpv/ffmpeg read the Korean text as UTF-8
+// instead of guessing a legacy codepage (verified by reloading the
+// file in mpv and via ffmpeg conversion in selftest).
+static std::wstring SubFormatExt(const std::string& format) {
+    return format == "srt" ? L".srt" : L".smi";
+}
+static bool ParseSrtTimingMs(const std::string& timing, long long& startMs,
+                             long long& endMs) {
+    int h1 = 0, m1 = 0, h2 = 0, m2 = 0;
+    double s1 = 0, s2 = 0;
+    char sep1 = 0, sep2 = 0;
+    // "00:01:23,456 --> 00:01:25,000" (comma or dot before millis)
+    if (sscanf_s(timing.c_str(), "%d:%d:%lf --> %d:%d:%lf", &h1, &m1, &s1,
+                 &h2, &m2, &s2) != 6) {
+        // sscanf %lf stops at the comma; parse the two halves manually.
+        auto half = [](const std::string& t, long long& ms) {
+            int h = 0, m = 0, sec = 0, milli = 0;
+            char sep = 0;
+            if (sscanf_s(t.c_str(), "%d:%d:%d%c%d", &h, &m, &sec, &sep, 1,
+                         &milli) < 3)
+                return false;
+            ms = ((long long)h * 3600 + m * 60 + sec) * 1000 + milli;
+            return true;
+        };
+        size_t arrow = timing.find("-->");
+        if (arrow == std::string::npos) return false;
+        return half(timing.substr(0, arrow), startMs) &&
+               half(timing.substr(arrow + 3), endMs);
+    }
+    (void)sep1; (void)sep2;
+    startMs = (long long)((h1 * 3600 + m1 * 60 + s1) * 1000 + 0.5);
+    endMs = (long long)((h2 * 3600 + m2 * 60 + s2) * 1000 + 0.5);
+    return true;
+}
+static std::string EscapeSamiText(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size(); i++) {
+        char c = text[i];
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '\n') out += "<br>";
+        else if (c != '\r') out += c;
+    }
+    return out;
+}
+// lang: BCP-47-ish code for the SAMI class ("ko", "en", "ja", ...);
+// empty/unknown falls back to Korean class metadata (text is UTF-8
+// either way, players display it regardless of the class name).
+static bool WriteSmiFile(const std::wstring& path,
+                         const std::vector<SubCue>& cues,
+                         const std::vector<std::string>& texts,
+                         const std::string& lang = "ko") {
+    std::string base = lang.substr(0, 2);
+    for (auto& c : base) c = (char)tolower((unsigned char)c);
+    std::string cls = "KRCC", name = "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4",
+                samiLang = "ko-KR";
+    if (base == "en") { cls = "ENCC"; name = "English"; samiLang = "en-US"; }
+    else if (base == "ja") { cls = "JACC"; name = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"; samiLang = "ja-JP"; }
+    else if (base == "zh") { cls = "ZHCC"; name = "\xE4\xB8\xAD\xE6\x96\x87"; samiLang = "zh-CN"; }
+    std::string out = "\xEF\xBB\xBF";  // UTF-8 BOM (see header note)
+    out += "<SAMI>\r\n<HEAD>\r\n<TITLE>EasyPlayer</TITLE>\r\n"
+           "<STYLE TYPE=\"text/css\">\r\n<!--\r\n"
+           "P { margin-left:2pt; margin-right:2pt; margin-bottom:1pt; "
+           "margin-top:1pt; text-align:center; font-size:20pt; "
+           "font-family:\"Malgun Gothic\",sans-serif; font-weight:bold; "
+           "color:#FFFFFF; }\r\n." +
+           cls + " { Name:" + name + "; lang:" + samiLang +
+           "; SAMIType:CC; }\r\n-->\r\n</STYLE>\r\n</HEAD>\r\n<BODY>\r\n";
+    long long lastEnd = 0;
+    for (size_t i = 0; i < cues.size() && i < texts.size(); i++) {
+        long long startMs = 0, endMs = 0;
+        if (!ParseSrtTimingMs(cues[i].timing, startMs, endMs)) continue;
+        if (texts[i].empty()) continue;
+        out += "<SYNC Start=" + std::to_string(startMs) + "><P Class=" +
+               cls + ">" + EscapeSamiText(texts[i]) + "\r\n";
+        // Blank cue at the end time so the line disappears (SAMi has
+        // no explicit end; the next SYNC replaces the text).
+        long long nextStart = -1;
+        for (size_t k = i + 1; k < cues.size(); k++) {
+            long long ns = 0, ne = 0;
+            if (ParseSrtTimingMs(cues[k].timing, ns, ne) &&
+                k < texts.size() && !texts[k].empty()) {
+                nextStart = ns;
+                break;
+            }
+        }
+        if (endMs > startMs && (nextStart < 0 || endMs < nextStart))
+            out += "<SYNC Start=" + std::to_string(endMs) + "><P Class=" +
+                   cls + ">&nbsp;\r\n";
+        lastEnd = std::max(lastEnd, endMs);
+    }
+    (void)lastEnd;
+    out += "</BODY>\r\n</SAMI>\r\n";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr) &&
+              w == out.size();
+    CloseHandle(f);
+    if (!ok) DeleteFileW(path.c_str());
+    return ok;
+}
+// Write cues in the format implied by the output extension (.smi ->
+// SAMI, anything else -> SRT), so CLI output names keep working.
+static bool WriteSubtitleFile(const std::wstring& path,
+                              const std::vector<SubCue>& cues,
+                              const std::vector<std::string>& texts,
+                              const std::string& lang = "ko") {
+    std::wstring low = path;
+    for (auto& c : low) c = (wchar_t)towlower(c);
+    if (low.size() >= 4 && low.compare(low.size() - 4, 4, L".smi") == 0)
+        return WriteSmiFile(path, cues, texts, lang);
+    return WriteSrtFile(path, cues, texts);
+}
 static std::wstring FfmpegPath() {
     std::wstring p = ExeDir() + L"\\ffmpeg.exe";
     return FileExists(p) ? p : std::wstring(L"ffmpeg.exe");
@@ -3833,17 +3969,26 @@ static bool ConvertSubToSrt(const std::wstring& input, int ffStreamIndex,
     args += L" -c:s srt " + QuoteArg(outSrt);
     return RunFfmpeg(args, 120000) == 0 && FileExists(outSrt);
 }
+// <media>.<target>.<ext> next to the media (ext from the subtitle
+// format setting, SMI by default). An existing file is never
+// overwritten: if that name is the source subtitle or already taken,
+// <media>.<target>.translated.<ext> is used instead (a stale
+// .translated file from an earlier run is replaced).
 static std::wstring TranslatedSubPath(const std::wstring& mediaPath,
                                       const std::string& target,
-                                      const std::wstring& sourceSubPath) {
+                                      const std::wstring& sourceSubPath,
+                                      const std::string& format = "") {
     std::string suffix = target;
     for (auto& c : suffix) c = (char)tolower((unsigned char)c);
+    std::wstring ext =
+        SubFormatExt(format.empty() ? g_set.subFileFormat : format);
     std::wstring out = DirName(mediaPath) + L"\\" + StemName(mediaPath) +
-                       L"." + Utf8ToWide(suffix) + L".srt";
-    if (!sourceSubPath.empty() &&
-        _wcsicmp(out.c_str(), sourceSubPath.c_str()) == 0)
+                       L"." + Utf8ToWide(suffix) + ext;
+    bool sameAsSource = !sourceSubPath.empty() &&
+                        _wcsicmp(out.c_str(), sourceSubPath.c_str()) == 0;
+    if (sameAsSource || FileExists(out))
         out = DirName(mediaPath) + L"\\" + StemName(mediaPath) + L"." +
-              Utf8ToWide(suffix) + L".translated.srt";
+              Utf8ToWide(suffix) + L".translated" + ext;
     return out;
 }
 
@@ -3851,7 +3996,7 @@ static std::wstring TranslatedSubPath(const std::wstring& mediaPath,
 struct SubTranslateJob {
     // input
     std::vector<SubCue> cues;
-    std::wstring outputPath;    // final .srt to write
+    std::wstring outputPath;    // final subtitle file (.smi/.srt)
     std::wstring mediaPath;     // for applying / fallback naming
     std::string sourceSetting = "auto";  // "auto" or lang code
     std::string target = "ko";
@@ -4263,11 +4408,11 @@ static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
     // Save next to the media file; fall back to AppData when the media
     // folder is not writable (read-only drive, etc.).
     std::wstring outPath = job.outputPath;
-    if (!WriteSrtFile(outPath, job.cues, texts)) {
+    if (!WriteSubtitleFile(outPath, job.cues, texts, job.target)) {
         std::wstring dir = AppDataDir() + L"\\translated";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
         outPath = dir + L"\\" + BaseName(job.outputPath);
-        if (!WriteSrtFile(outPath, job.cues, texts)) {
+        if (!WriteSubtitleFile(outPath, job.cues, texts, job.target)) {
             job.message = L"번역 자막 파일을 저장하지 못했습니다: " +
                           job.outputPath;
             return false;
@@ -4615,7 +4760,7 @@ static void StartSubtitleTranslation(HWND owner) {
         });
     ApplySubTranslateResult(owner, result);
 }
-// Translate an .srt file (whisper-generated, stage 5) into the saved
+// Translate a generated subtitle file (.smi/.srt, stage 5) into the saved
 // target language and apply it. sourceLang is the detected whisper
 // language code ("" = auto-detect in the translator).
 static void StartSubtitleTranslationFromFile(HWND owner,
@@ -4633,7 +4778,15 @@ static void StartSubtitleTranslationFromFile(HWND owner,
             job.sourceSetting = sourceLang.empty() ? "auto" : sourceLang;
             job.fileGen = fileGen;
             JobProgress(job, 0, L"생성 자막 읽는 중…");
-            job.cues = ParseSrt(ReadWholeFileUtf8(srtPath));
+            if (FileExtLower(srtPath) == L".srt") {
+                job.cues = ParseSrt(ReadWholeFileUtf8(srtPath));
+            } else {
+                std::wstring tmp = TempSrtPath();
+                if (ConvertSubToSrt(srtPath, -1, tmp)) {
+                    job.cues = ParseSrt(ReadWholeFileUtf8(tmp));
+                    DeleteFileW(tmp.c_str());
+                }
+            }
             if (job.cues.empty())
                 return std::wstring(L"생성 자막에서 번역할 텍스트를 "
                                     L"찾지 못했습니다.");
@@ -4649,15 +4802,20 @@ static bool HasFileNow();  // fwd (menus section)
 // Chrome live captions cannot be captured as text, so subtitles are
 // generated locally with whisper.cpp (MIT, ggml-org): the selected
 // audio track is extracted to 16kHz mono WAV with the bundled ffmpeg,
-// whisper-cli.exe transcribes it to SRT, the result is saved next to
-// the media file (<stem>.srt, or <stem>.whisper.srt when <stem>.srt
+// whisper-cli.exe transcribes it, the result is saved next to the
+// media file in the chosen subtitle format (SMI by default, user
+// 2026-12-21; <stem>.smi, or <stem>.whisper.smi when <stem>.smi
 // already exists so a user subtitle is never overwritten) and applied
 // immediately. The whisper binaries (whisper-cli.exe + ggml/whisper
 // DLLs, official whisper-bin-x64.zip b5907, CPU build) ship beside
 // EasyPlayer.exe; the model is NOT in the installer and is downloaded
 // on first use to %LOCALAPPDATA%\EasyPlayer\models\ with size+SHA-256
-// verification. Default model is multilingual small (accurate for
-// ko/ja/en); base is the faster option. Measured 2026-12-21 on the
+// verification. Models (2026-12-21, user asked for more choices):
+// tiny/base/small/medium/large-v3-turbo-q5_0/large-v3-turbo, all
+// multilingual ggml builds from the official whisper.cpp Hugging
+// Face repo (ggerganov/whisper.cpp); sizes and SHA-256 below are the
+// repo's LFS values, checked against the HF API on 2026-12-21.
+// Default stays small. Measured 2026-12-21 on the
 // user PC (6C/12T, 8 threads): small transcribed clean ko/ja/en TTS
 // samples essentially perfectly with auto-detect p>0.99 at roughly
 // 4-5x realtime; base was also exact on clean speech and ~7x faster
@@ -4672,24 +4830,52 @@ struct WhisperModelSpec {
     double estFactor;         // recognition seconds per media second
 };
 static const WhisperModelSpec kWhisperModels[] = {
-    {"small", L"small — 정확 (488MB, 한국어/일본어 권장)",
-     L"ggml-small.bin", 487601967LL,
-     "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+    {"tiny", L"tiny — 가장 빠름, 정확도 낮음 (78MB)",
+     L"ggml-tiny.bin", 77691713LL,
+     "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
      L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-small.bin",
-     0.23},
-    {"base", L"base — 빠름 (148MB, 정확도는 낮음)",
+     L"ggml-tiny.bin",
+     0.03},
+    {"base", L"base — 빠름, 정확도는 낮음 (148MB)",
      L"ggml-base.bin", 147951465LL,
      "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
      L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
      L"ggml-base.bin",
      0.05},
+    {"small", L"small — 정확, 한국어/일본어 권장·기본 (488MB)",
+     L"ggml-small.bin", 487601967LL,
+     "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-small.bin",
+     0.23},
+    {"medium", L"medium — 더 정확, 느림 (1.5GB)",
+     L"ggml-medium.bin", 1533763059LL,
+     "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-medium.bin",
+     0.70},
+    {"large-v3-turbo-q5_0",
+     L"large-v3-turbo 양자화 — 최고 수준 정확도, 중간 속도 (574MB)",
+     L"ggml-large-v3-turbo-q5_0.bin", 574041195LL,
+     "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-large-v3-turbo-q5_0.bin",
+     0.30},
+    {"large-v3-turbo",
+     L"large-v3-turbo — 최고 정확도, 느리고 큼 (1.6GB)",
+     L"ggml-large-v3-turbo.bin", 1624555275LL,
+     "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+     L"ggml-large-v3-turbo.bin",
+     0.45},
 };
 static const int kWhisperModelCount =
     (int)(sizeof(kWhisperModels) / sizeof(kWhisperModels[0]));
 static const WhisperModelSpec& WhisperModelById(const std::string& id) {
     for (auto& m : kWhisperModels)
         if (id == m.id) return m;
+    for (auto& m : kWhisperModels)  // unknown id -> default small
+        if (std::string(m.id) == "small") return m;
     return kWhisperModels[0];
 }
 static std::wstring WhisperModelDir() {
@@ -4706,6 +4892,26 @@ static long long FileSizeOf(const std::wstring& path) {
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
         return -1;
     return ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+}
+static bool WhisperModelDownloaded(const WhisperModelSpec& spec) {
+    return FileSizeOf(WhisperModelPath(spec)) == spec.size;
+}
+// One-line size/speed/state summary for the settings tab. Speed is an
+// estimate from estFactor (small/base measured on the user PC, the
+// rest scaled by model size); state says whether the file is already
+// in %LOCALAPPDATA%\EasyPlayer\models or downloads on first use.
+static std::wstring WhisperModelInfoText(const WhisperModelSpec& spec) {
+    wchar_t speed[64];
+    double realtime = spec.estFactor > 0 ? 1.0 / spec.estFactor : 0;
+    swprintf(speed, 64, L"예상 속도 약 %.1f배속 (CPU)", realtime);
+    std::wstring size = spec.size >= 1024LL * 1024 * 1024
+        ? std::to_wstring(spec.size / (1024 * 1024)) + L"MB"
+        : std::to_wstring(spec.size / (1000 * 1000)) + L"MB";
+    return std::wstring(spec.label) + L" · " + speed + L" · " +
+           (WhisperModelDownloaded(spec)
+                ? L"다운로드됨 (바로 사용)"
+                : L"아직 없음 — 생성할 때 한 번 내려받음 (진행률 표시, "
+                  L"해시 검증)");
 }
 // Settings value -> whisper -l code. "auto" stays auto; the settings
 // combo stores target-style codes, so zh-CN maps to whisper's zh.
@@ -4749,15 +4955,19 @@ static bool ParseWhisperSegmentEnd(const std::string& line, double& endSec) {
     endSec = h * 3600 + m * 60 + sec;
     return true;
 }
-// <stem>.srt next to the media; if that name is taken (existing user
-// subtitle) use <stem>.whisper.srt instead of overwriting it. A stale
-// .whisper.srt from an earlier generation is replaced.
-static std::wstring WhisperOutputPath(const std::wstring& mediaPath) {
+// <stem>.<ext> next to the media (ext from the subtitle format
+// setting, SMI by default); if that name is taken (existing user
+// subtitle) use <stem>.whisper.<ext> instead of overwriting it. A
+// stale .whisper file from an earlier generation is replaced.
+static std::wstring WhisperOutputPath(const std::wstring& mediaPath,
+                                      const std::string& format = "") {
+    std::wstring ext =
+        SubFormatExt(format.empty() ? g_set.subFileFormat : format);
     std::wstring plain =
-        DirName(mediaPath) + L"\\" + StemName(mediaPath) + L".srt";
+        DirName(mediaPath) + L"\\" + StemName(mediaPath) + ext;
     if (!FileExists(plain)) return plain;
     return DirName(mediaPath) + L"\\" + StemName(mediaPath) +
-           L".whisper.srt";
+           L".whisper" + ext;
 }
 static bool Sha256FileHex(const std::wstring& path, std::string& hexOut,
                           const std::atomic<bool>* cancel = nullptr) {
@@ -5012,6 +5222,7 @@ struct WhisperJob {
     double durationSec = 0;     // for progress/estimate; 0 = unknown
     std::string modelId = "small";
     std::string langSetting = "auto";
+    std::string subFormat = "smi";  // snapshot of g_set.subFileFormat
     std::wstring outputOverride;  // CLI only; empty = naming rule
     int fileGen = 0;
     std::atomic<bool> cancel{false};
@@ -5096,7 +5307,7 @@ static bool EnsureWhisperModel(
     }
     return true;
 }
-// Full pipeline: model -> 16kHz WAV extract -> whisper-cli -> SRT.
+// Full pipeline: model -> 16kHz WAV extract -> whisper-cli -> subtitle.
 // Runs on a worker thread; progress percent is overall (model download
 // 0..40 when needed, extraction next, recognition to 100).
 static bool RunWhisperJob(WhisperJob& job) {
@@ -5243,9 +5454,19 @@ static bool RunWhisperJob(WhisperJob& job) {
     }
     job.cueCount = (int)cues.size();
     std::wstring outPath = job.outputOverride.empty()
-                               ? WhisperOutputPath(job.mediaPath)
+                               ? WhisperOutputPath(job.mediaPath,
+                                                   job.subFormat)
                                : job.outputOverride;
+    std::vector<std::string> texts;
+    for (auto& c : cues) texts.push_back(c.text);
     auto writeOut = [&](const std::wstring& path) {
+        // SMI (default) is written from the parsed cues; SRT keeps
+        // whisper's raw output (line breaks preserved) with a BOM.
+        if (FileExtLower(path) == L".smi")
+            return WriteSmiFile(path, cues, texts,
+                                job.detectedLang.empty()
+                                    ? "ko"
+                                    : job.detectedLang);
         std::string body = "\xEF\xBB\xBF" + content;
         HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
@@ -5265,7 +5486,8 @@ static bool RunWhisperJob(WhisperJob& job) {
         // subtitle under AppData instead of losing the work.
         std::wstring dir = AppDataDir() + L"\\generated";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-        outPath = dir + L"\\" + StemName(job.mediaPath) + L".whisper.srt";
+        outPath = dir + L"\\" + StemName(job.mediaPath) + L".whisper" +
+                  SubFormatExt(job.subFormat);
         fellBack = true;
         if (!writeOut(outPath)) {
             cleanup();
@@ -5438,6 +5660,7 @@ static void StartWhisperSubtitle(HWND owner) {
     ui.job.audioFfIndex = audioFfIndex;
     ui.job.durationSec = duration;
     ui.job.modelId = g_set.whisperModel;
+    ui.job.subFormat = g_set.subFileFormat;
     ui.job.langSetting = g_set.whisperLang;
     ui.job.fileGen = g_fileGen;
     const WhisperModelSpec& spec = WhisperModelById(ui.job.modelId);
@@ -6305,7 +6528,7 @@ enum {
     SID_UPDATE_INSTALL,
     SID_SUB_TR_SOURCE, SID_SUB_TRANSLATE,  // after assoc bases (4100/4200)
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
-    SID_WHISPER_GENERATE
+    SID_WHISPER_GENERATE, SID_SUB_FORMAT
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -6331,9 +6554,11 @@ struct SetCtls {
     HWND subPos = nullptr, subPosVal = nullptr;
     HWND subColor = nullptr, subDelay = nullptr, subDelayVal = nullptr;
     HWND subTrSource = nullptr, subTranslateBtn = nullptr;
+    HWND subFormat = nullptr;
     HWND captionToggle = nullptr, translateToggle = nullptr;
     HWND captionLang = nullptr, translateLang = nullptr;
     HWND whisperModel = nullptr, whisperLang = nullptr;
+    HWND whisperModelInfo = nullptr;
     HWND whisperAutoTr = nullptr, whisperBtn = nullptr;
     HWND assocVideo[18] = {};
     HWND assocAudio[10] = {};
@@ -6474,6 +6699,7 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
                         : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
                               .targetCode;
     }
+    d.subFileFormat = CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
     d.captionOn = CtlChecked(g_ctl.captionToggle);
     d.translateOn = CtlChecked(g_ctl.translateToggle);
     int capLang = CtlSel(g_ctl.captionLang, 0);
@@ -6758,29 +6984,33 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.cc = check(4, L"내장 자막 켜기 (CC)", y, g_set.ccOn, SID_CC);
             y += 32;
             g_ctl.subAuto = check(4,
-                L"같은 이름 자막 파일 자동 로드 (movie.srt, movie.ko.srt)",
+                L"같은 이름 자막 파일 자동 로드 (movie.smi, movie.ko.smi)",
                 y, g_set.subAutoLoad, SID_SUB_AUTO);
-            y += 40;
+            y += 36;
             g_ctl.subSize = slider(4, L"자막 글자 크기:", y, 20, 100,
                                    g_set.subFontSize, SID_SUB_SIZE,
                                    g_ctl.subSizeVal);
-            y += 40;
+            y += 36;
             g_ctl.subPos = slider(4, L"자막 위치 (100=아래):", y, 50, 110,
                                   g_set.subPos, SID_SUB_POS, g_ctl.subPosVal);
-            y += 40;
+            y += 36;
             std::vector<const wchar_t*> colors;
             for (auto& c : kSubColors) colors.push_back(c.label);
             g_ctl.subColor = combo(4, L"자막 색:", y, colors, g_set.subColor,
                                    SID_SUB_COLOR);
-            y += 44;
+            y += 40;
             g_ctl.subDelay = slider(4, L"자막 지연:", y, -5000, 5000,
                                     g_set.subDelayMs, SID_SUB_DELAY,
                                     g_ctl.subDelayVal);
-            y += 44;
+            y += 40;
             note(4, L"양수면 자막이 늦게, 음수면 먼저 나옵니다. 이미지 "
                     L"자막(PGS/VobSub)은 크기/색이 적용되지 않을 수 "
-                    L"있습니다.", y, 40);
-            y += 48;
+                    L"있습니다.", y, 36);
+            y += 44;
+            g_ctl.subFormat = combo(4, L"자막 파일 형식:", y,
+                {L"SMI (기본)", L"SRT"},
+                g_set.subFileFormat == "srt" ? 1 : 0, SID_SUB_FORMAT);
+            y += 40;
             {
                 std::vector<const wchar_t*> srcs;
                 srcs.push_back(L"자동 감지");
@@ -6802,12 +7032,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     .c_str(),
                 IX, y, 260, SID_SUB_TRANSLATE);
             y += 40;
-            note(4, L"선택된 텍스트 자막(내장/외부 파일)을 크롬 내장 "
-                    L"번역으로 번역해 영상 파일 옆에 .ko.srt 같은 번역 "
-                    L"자막 파일로 저장하고 바로 적용합니다. 번역 대상 "
-                    L"언어는 음성인식·번역 탭 설정을 따르고, 처음 쓰는 "
-                    L"언어는 크롬이 언어 팩을 내려받습니다. 이미지 "
-                    L"자막(PGS/VobSub)은 번역할 수 없습니다.", y, 72);
+            note(4, L"음성인식 생성과 자막 번역 결과는 위 형식으로 영상 "
+                    L"파일 옆에 저장됩니다 (번역은 .ko.smi처럼). 기존 "
+                    L"자막 파일은 덮어쓰지 않습니다. 번역 대상 언어는 "
+                    L"음성인식·번역 탭 설정을 따르고, 이미지 자막"
+                    L"(PGS/VobSub)은 번역할 수 없습니다.", y, 56);
         }
         // ---- 5 음성인식·번역 ----
         group(5);
@@ -6819,7 +7048,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.translateToggle = check(5, L"실시간 번역 켜기", y,
                                           g_set.translateOn,
                                           SID_TRANSLATE_TOGGLE);
-            y += 40;
+            y += 36;
             std::vector<const wchar_t*> langs;
             int capSel = 0, trSel = 0;
             for (int i = 0; i < kLangCount; i++) {
@@ -6831,37 +7060,46 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             g_ctl.captionLang = combo(5, L"말하는 언어:", y, langs, capSel,
                                       SID_CAPTION_LANG);
-            y += 40;
+            y += 36;
             g_ctl.translateLang = combo(5, L"번역 대상 언어:", y, langs,
                                         trSel, SID_TRANSLATE_LANG);
-            y += 48;
+            y += 40;
             g_setCaption = button(5, L"크롬 자막 설정 열기", IX, y, 220,
                                   SID_CAPTION);
-            y += 44;
+            y += 40;
             note(5, L"언어를 바꾸면 크롬 설정을 실제로 바꿉니다. 처음 쓰는 "
                     L"언어는 크롬이 언어 팩을 내려받는 동안 자막이 늦게 "
                     L"나올 수 있습니다. 메인 바 '번역' 버튼과 같은 "
-                    L"켜기/끄기입니다.", y, 40);
-            y += 48;
+                    L"켜기/끄기입니다.", y, 36);
+            y += 44;
             // 음성인식 자막 생성 (whisper.cpp, stage 5)
             note(5, L"음성인식 자막 생성: 현재 파일 음성을 이 PC에서 "
-                    L"인식해 자막 파일(.srt)로 저장하고 바로 적용합니다. "
-                    L"모델은 처음 한 번만 내려받아 "
-                    L"%LOCALAPPDATA%\\EasyPlayer\\models에 둡니다. "
-                    L"긴 파일은 오래 걸릴 수 있습니다.", y, 52);
-            y += 56;
+                    L"인식해 자막 파일(기본 .smi, 자막 탭에서 형식 선택)로 "
+                    L"저장하고 바로 적용합니다. 모델은 처음 한 번만 "
+                    L"내려받아 %LOCALAPPDATA%\\EasyPlayer\\models에 둡니다.",
+                 y, 44);
+            y += 50;
             {
+                // Downloaded models are marked in the list itself.
+                static std::wstring modelLabels[kWhisperModelCount];
                 std::vector<const wchar_t*> models;
                 int modelSel = 0;
                 for (int i = 0; i < kWhisperModelCount; i++) {
-                    models.push_back(kWhisperModels[i].label);
+                    modelLabels[i] = kWhisperModels[i].label;
+                    if (WhisperModelDownloaded(kWhisperModels[i]))
+                        modelLabels[i] += L" · 다운로드됨";
+                    models.push_back(modelLabels[i].c_str());
                     if (g_set.whisperModel == kWhisperModels[i].id)
                         modelSel = i;
                 }
                 g_ctl.whisperModel = combo(5, L"음성인식 모델:", y, models,
                                            modelSel, SID_WHISPER_MODEL);
+                g_ctl.whisperModelInfo = mk(
+                    5, L"STATIC",
+                    WhisperModelInfoText(kWhisperModels[modelSel]).c_str(),
+                    0, IX, y + 36, IW, 34, 0);
             }
-            y += 38;
+            y += 76;
             {
                 std::vector<const wchar_t*> wlangs;
                 wlangs.push_back(L"자동 감지");
@@ -6876,11 +7114,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_ctl.whisperLang = combo(5, L"음성인식 언어:", y, wlangs,
                                           langSel, SID_WHISPER_LANG);
             }
-            y += 38;
+            y += 36;
             g_ctl.whisperAutoTr = check(
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
                 g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
-            y += 32;
+            y += 30;
             g_ctl.whisperBtn = button(5, L"음성인식 자막 생성", IX, y, 260,
                                       SID_WHISPER_GENERATE);
         }
@@ -7012,6 +7250,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (id == SID_TABS && HIWORD(wp) == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_setTabList, LB_GETCURSEL, 0, 0);
             if (sel >= 0) ShowSettingsTab(sel);
+        } else if (id == SID_WHISPER_MODEL &&
+                   HIWORD(wp) == CBN_SELCHANGE) {
+            int sel = CtlSel(g_ctl.whisperModel, 0);
+            if (g_ctl.whisperModelInfo && sel >= 0 &&
+                sel < kWhisperModelCount)
+                SetWindowTextW(
+                    g_ctl.whisperModelInfo,
+                    WhisperModelInfoText(kWhisperModels[sel]).c_str());
         } else if (id == SID_THEME && HIWORD(wp) == CBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_ctl.theme, CB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel < kThemeCount)
@@ -7048,6 +7294,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     ? "auto"
                     : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
                           .targetCode;
+            g_set.subFileFormat =
+                CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             StartSubtitleTranslation(hwnd);
         } else if (id == SID_WHISPER_GENERATE) {
@@ -7063,6 +7311,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
                           .targetCode;
             g_set.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
+            g_set.subFileFormat =
+                CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             StartWhisperSubtitle(hwnd);
         } else if (id == SID_CAPTION) {
@@ -7850,7 +8100,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.10", std::wstring(kAppVersion) == L"2.0.10",
+    all &= check("version is 2.0.11", std::wstring(kAppVersion) == L"2.0.11",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -7865,6 +8115,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.subAutoLoad = false; g_set.subFontSize = 70; g_set.subPos = 90;
         g_set.subColor = 1; g_set.subDelayMs = 250;
         g_set.subTranslateSource = "ja";
+        g_set.subFileFormat = "srt";
         g_set.translateOn = false; g_set.captionLang = "ja-JP";
         g_set.translateLang = "en";
         g_set.theme = "blue";
@@ -7891,6 +8142,8 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
                      g_set.subTranslateSource == "ja" &&
+                     g_set.subFileFormat == "srt" &&
+                     Settings().subFileFormat == "smi" &&
                      !g_set.translateOn && g_set.captionLang == "ja-JP" &&
                      g_set.translateLang == "en" && g_set.theme == "blue" &&
                      g_themeIndex == ThemeIndexFromName("blue") &&
@@ -8058,8 +8311,12 @@ static int RunSelfTest(const std::wstring& file) {
         found = FindSameNameSubtitle(dir + L"\\movie.mkv");
         all &= check("same-name subtitle (exact wins)",
                      found == dir + L"\\movie.srt", WideToUtf8(found));
+        touch(dir + L"\\movie.smi");
+        found = FindSameNameSubtitle(dir + L"\\movie.mkv");
+        all &= check("same-name subtitle (smi beats srt)",
+                     found == dir + L"\\movie.smi", WideToUtf8(found));
         for (auto n : {L"movie.mkv", L"movie.en.srt", L"movie.ko.srt",
-                       L"movie.srt", L"other.srt"})
+                       L"movie.srt", L"movie.smi", L"other.srt"})
             DeleteFileW((dir + L"\\" + n).c_str());
         RemoveDirectoryW(dir.c_str());
     }
@@ -8094,12 +8351,15 @@ static int RunSelfTest(const std::wstring& file) {
              "\xEC\x9D\xB4\xEA\xB2\x83\xEC\x9D\x80 \xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4 "
              "\xEC\x9E\x90\xEB\xA7\x89\xEC\x9E\x85\xEB\x8B\x88\xEB\x8B\xA4. "
              "\xEB\x82\xB4\xEC\x9D\xBC \xEB\xA7\x8C\xEB\x82\x98\xEC\x9A\x94."}};
+        g_set.subFileFormat = "smi";  // default format
         bool namingOk =
             TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko", L"") ==
-                L"D:\\movies\\movie.ko.srt" &&
+                L"D:\\movies\\movie.ko.smi" &&
             TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko",
-                              L"D:\\movies\\movie.ko.srt") ==
-                L"D:\\movies\\movie.ko.translated.srt" &&
+                              L"D:\\movies\\movie.ko.smi") ==
+                L"D:\\movies\\movie.ko.translated.smi" &&
+            TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko", L"",
+                              "srt") == L"D:\\movies\\movie.ko.srt" &&
             TrackLangToSource("eng") == "en" &&
             TrackLangToSource("jpn") == "ja" &&
             TrackLangToSource("kor") == "ko";
@@ -8134,14 +8394,39 @@ static int RunSelfTest(const std::wstring& file) {
                  convCues[0].text == "Hello from vtt";
         DeleteFileW(vtt.c_str());
         DeleteFileW(conv.c_str());
+        // SMI (default format): write Korean cues, read back through
+        // ffmpeg's SAMI demuxer, and check text + timing survive.
+        std::wstring smi = L"D:\\tmp\\easyplayer_selftest_tr.smi";
+        std::wstring smiConv = L"D:\\tmp\\easyplayer_selftest_smi_conv.srt";
+        std::vector<std::string> koTexts = {
+            "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94 "
+            "& <\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8>",
+            "12345",
+            "\xEB\xB2\x88\xEC\x97\xAD\xEB\x90\x9C \xEC\x84\xB8\xEB\xB2\x88\xEC\xA7\xB8 \xEC\xA4\x84"};
+        bool smiOk = WriteSubtitleFile(smi, cues, koTexts, "ko");
+        std::string smiRaw = ReadWholeFileUtf8(smi);
+        smiOk = smiOk &&
+                smiRaw.find("<SAMI>") != std::string::npos &&
+                smiRaw.find("<SYNC Start=1000>") != std::string::npos &&
+                smiRaw.find("&amp;") != std::string::npos &&
+                ConvertSubToSrt(smi, -1, smiConv);
+        auto smiCues = smiOk ? ParseSrt(ReadWholeFileUtf8(smiConv))
+                             : std::vector<SubCue>();
+        smiOk = smiOk && smiCues.size() >= 3 &&
+                smiCues[0].text.find("\xEC\x95\x88\xEB\x85\x95") !=
+                    std::string::npos &&
+                smiCues[2].text.find("\xEB\xB2\x88\xEC\x97\xAD") !=
+                    std::string::npos;
+        DeleteFileW(smi.c_str());
+        DeleteFileW(smiConv.c_str());
         char tb[256];
         snprintf(tb, sizeof tb, "parse=%d write=%d naming=%d detect=%d "
-                               "json=%d conv=%d cues=%zu",
+                               "json=%d conv=%d smi=%d cues=%zu smiCues=%zu",
                  parseOk, writeOk, namingOk, detectOk, jsonOk, convOk,
-                 cues.size());
-        all &= check("subtitle translation units (stage 4)",
+                 smiOk, cues.size(), smiCues.size());
+        all &= check("subtitle translation units (stage 4 + smi)",
                      parseOk && writeOk && namingOk && detectOk && jsonOk &&
-                         convOk,
+                         convOk && smiOk,
                      tb);
     }
 
@@ -8165,14 +8450,29 @@ static int RunSelfTest(const std::wstring& file) {
                 "[00:01:23.000 --> 00:01:25.500] hello", endSec) &&
             std::fabs(endSec - 85.5) < 0.01;
         bool modelOk =
-            WhisperModelById("small").size == 487601967LL &&
+            kWhisperModelCount == 6 &&
+            WhisperModelById("tiny").size == 77691713LL &&
             WhisperModelById("base").size == 147951465LL &&
+            WhisperModelById("small").size == 487601967LL &&
+            WhisperModelById("medium").size == 1533763059LL &&
+            WhisperModelById("large-v3-turbo-q5_0").size ==
+                574041195LL &&
+            WhisperModelById("large-v3-turbo").size == 1624555275LL &&
             std::string(WhisperModelById("bogus").id) == "small" &&
-            strlen(WhisperModelById("small").sha256) == 64 &&
+            Settings().whisperModel == "small" &&
             WhisperLangCode("auto") == "auto" &&
             WhisperLangCode("ko") == "ko" &&
             WhisperLangCode("zh-CN") == "zh" &&
             WhisperLangCode("xx") == "auto";
+        for (int i = 0; i < kWhisperModelCount; i++) {
+            const auto& m = kWhisperModels[i];
+            modelOk = modelOk && strlen(m.sha256) == 64 && m.size > 0 &&
+                      std::wstring(m.url).find(m.fileName) !=
+                          std::wstring::npos &&
+                      std::wstring(m.url).find(
+                          L"huggingface.co/ggerganov/whisper.cpp") !=
+                          std::wstring::npos;
+        }
         std::wstring dir = L"D:\\tmp\\easyplayer_selftest_whisper";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
         auto touch = [&](const std::wstring& path) {
@@ -8181,13 +8481,21 @@ static int RunSelfTest(const std::wstring& file) {
                                    nullptr);
             if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         };
+        g_set.subFileFormat = "smi";  // default format
         bool namingOk =
             WhisperOutputPath(dir + L"\\movie.mkv") ==
-            dir + L"\\movie.srt";
-        touch(dir + L"\\movie.srt");
+            dir + L"\\movie.smi";
+        touch(dir + L"\\movie.smi");
         namingOk = namingOk &&
                    WhisperOutputPath(dir + L"\\movie.mkv") ==
+                       dir + L"\\movie.whisper.smi" &&
+                   WhisperOutputPath(dir + L"\\movie.mkv", "srt") ==
+                       dir + L"\\movie.srt";
+        touch(dir + L"\\movie.srt");
+        namingOk = namingOk &&
+                   WhisperOutputPath(dir + L"\\movie.mkv", "srt") ==
                        dir + L"\\movie.whisper.srt";
+        DeleteFileW((dir + L"\\movie.smi").c_str());
         DeleteFileW((dir + L"\\movie.srt").c_str());
         RemoveDirectoryW(dir.c_str());
         // SHA-256 known vector: "abc"
@@ -8208,15 +8516,17 @@ static int RunSelfTest(const std::wstring& file) {
                             "a9cb410ff61f20015ad";
         DeleteFileW(abcPath.c_str());
         // settings roundtrip for the whisper fields
-        g_set.whisperModel = "base";
+        g_set.whisperModel = "large-v3-turbo";
         g_set.whisperLang = "ja";
         g_set.whisperAutoTranslate = true;
+        g_set.subFileFormat = "srt";
         SaveSettings();
         g_set = Settings();
         LoadSettings();
-        bool settingsOk = g_set.whisperModel == "base" &&
+        bool settingsOk = g_set.whisperModel == "large-v3-turbo" &&
                           g_set.whisperLang == "ja" &&
-                          g_set.whisperAutoTranslate;
+                          g_set.whisperAutoTranslate &&
+                          g_set.subFileFormat == "srt";
         g_set = Settings();
         SaveSettings();
         // bundled engine actually runs (packaging guard)
@@ -8420,6 +8730,33 @@ static int RunSelfTest(const std::wstring& file) {
         SetRate(1.0);
         // ---- stage 2: context menu structure + check states ----
         {
+            // SMI (default format) reload: write a Korean .smi, add it
+            // to mpv, and confirm the cue text is actually displayed
+            // (sub-text) at the current position.
+            {
+                std::wstring smi = L"D:\\tmp\\easyplayer_selftest.smi";
+                std::vector<SubCue> smiCues = {
+                    {"00:00:00,000 --> 01:00:00,000", "x"}};
+                std::string koText =
+                    "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8"
+                    "\xEC\x9A\x94 \xEC\x9D\xB4\xEA\xB2\x83\xEC\x9D\x80 "
+                    "SMI \xEC\x9E\x90\xEB\xA7\x89\xEC\x9E\x85\xEB\x8B"
+                    "\x88\xEB\x8B\xA4";
+                bool smiWrite = WriteSmiFile(smi, smiCues, {koText}, "ko");
+                g_set.ccOn = true;
+                g_mpv.Cmd({"sub-add", WideToUtf8(smi), "select"});
+                std::string subText;
+                for (int i = 0; i < 20; i++) {
+                    Sleep(200);
+                    subText = g_mpv.GetString("sub-text");
+                    if (subText.find("SMI") != std::string::npos) break;
+                }
+                all &= check("smi subtitle loads + displays in mpv",
+                             smiWrite &&
+                                 subText.find(koText) != std::string::npos,
+                             subText);
+                DeleteFileW(smi.c_str());
+            }
             // External subtitle so the 자막 트랙 submenu has a real track.
             std::wstring srt = L"D:\\tmp\\easyplayer_selftest.srt";
             {
@@ -8446,7 +8783,10 @@ static int RunSelfTest(const std::wstring& file) {
                 if (t.type == "video") hasVideo = true;
                 if (t.type == "audio" && audioId < 0) audioId = t.id;
                 if (t.type == "sub") {
-                    if (subIdx < 0) { subIdx = si; subId = t.id; }
+                    // The SMI reload check above added a track first;
+                    // the selected one (this .srt) is what the menu
+                    // must show checked.
+                    if (t.selected) { subIdx = si; subId = t.id; }
                     si++;
                 }
             }
@@ -8795,7 +9135,11 @@ static int RunSelfTest(const std::wstring& file) {
                 SendMessageW(g_ctl.whisperLang, CB_GETCOUNT, 0, 0) ==
                     kLangCount + 1 &&
                 g_ctl.whisperAutoTr != nullptr &&
-                g_ctl.whisperBtn != nullptr;
+                g_ctl.whisperBtn != nullptr &&
+                g_ctl.whisperModelInfo != nullptr &&
+                g_ctl.subFormat &&
+                SendMessageW(g_ctl.subFormat, CB_GETCOUNT, 0, 0) == 2 &&
+                SendMessageW(g_ctl.subFormat, CB_GETCURSEL, 0, 0) == 0;
             SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
             Settings afterCancel = g_set;
             LoadSettings();
@@ -8929,7 +9273,8 @@ static int RunSelfTest(const std::wstring& file) {
 }
 
 // Headless subtitle translation (verification / scripting):
-//   EasyPlayer.exe --translate-subtitle <input> <output.srt> [source] [target]
+//   EasyPlayer.exe --translate-subtitle <input> <output.smi> [source] [target]
+// (output extension picks SMI/SRT)
 // Input is a subtitle file (.srt/.vtt/.ass/.ssa/.smi) or a media file
 // (first embedded text subtitle track). Source defaults to the saved
 // setting ("auto" = LanguageDetector), target to the saved translate
@@ -9051,11 +9396,12 @@ static int RunTranslateSubtitleCli(const std::wstring& input,
 }
 
 // Headless whisper subtitle generation (verification / scripting):
-//   EasyPlayer.exe --whisper-subtitle <media> [output.srt] [lang] [model]
+//   EasyPlayer.exe --whisper-subtitle <media> [output.smi] [lang] [model]
 // Lang defaults to the saved setting ("auto" = detect), model to the
-// saved model ("small"/"base"); the model is downloaded on first use
-// exactly like the GUI path. Output defaults to the naming rule
-// (<stem>.srt / <stem>.whisper.srt). Exit: 0 done, 2 cancelled,
+// saved model; the model is downloaded on first use exactly like the
+// GUI path. Output defaults to the naming rule in the saved subtitle
+// format (SMI unless changed; <stem>.smi / <stem>.whisper.smi), and
+// an explicit output name's extension picks the format. Exit: 0 done, 2 cancelled,
 // 1 error. Progress/messages go to the parent console.
 static double ProbeDurationSec(const std::wstring& mediaPath) {
     std::string listing;
@@ -9077,6 +9423,7 @@ static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
     job.outputOverride = output;
     job.langSetting = langArg.empty() ? g_set.whisperLang : langArg;
     job.modelId = modelArg.empty() ? g_set.whisperModel : modelArg;
+    job.subFormat = g_set.subFileFormat;
     job.durationSec = ProbeDurationSec(mediaPath);
     ConsoleLine(L"음성인식 자막 생성 시작: " + mediaPath + L" (모델 " +
                 Utf8ToWide(job.modelId) + L", 언어 " +
