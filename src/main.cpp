@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.9";
+static const wchar_t* kAppVersion = L"2.0.10";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -832,6 +832,8 @@ es.onmessage = (e) => {
   else if (c.cmd === 'seek') { loadAt(c.pos || 0, wantPlay); }
   else if (c.cmd === 'play') { wantPlay = true; if (!loaded) loadAt(c.pos || 0, true); else tryPlay(); }
   else if (c.cmd === 'pause') { wantPlay = false; au.pause(); }
+  else if (c.cmd === 'stop') { wantPlay = false; loaded = false; au.pause(); au.removeAttribute('src'); au.load(); }
+  else if (c.cmd === 'reload') { location.reload(); }
   else if (c.cmd === 'rate') { rate = c.rate || 1; au.playbackRate = rate; }
   else if (c.cmd === 'volume') { vol = c.volume; applyVol(); }
   else if (c.cmd === 'mute') { muted = !!c.muted; applyVol(); }
@@ -1022,7 +1024,12 @@ static void HandleConn(SOCKET s) {
         }
         std::wstring file;
         { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
-        if (!file.empty()) {
+        if (!g_set.captionOn) {
+            // Captions off: the audio page must stay silent (the pref
+            // stays on; only the feed is stopped). A page reload while
+            // off lands here and gets told to stop again.
+            BroadcastCmd("{\"cmd\":\"stop\"}");
+        } else if (!file.empty()) {
             double pos = std::max(0.0, g_mpv.GetDouble("time-pos", 0) -
                                            g_set.audioDelayMs / 1000.0);
             bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
@@ -1239,7 +1246,9 @@ static void SeedChromeProfile() {
     SHCreateDirectoryExW(nullptr, def.c_str(), nullptr);
     std::string json =
         "{\"accessibility\":{\"captions\":{"
-        "\"live_caption_enabled\":" + std::string(g_set.captionOn ? "true" : "false") +
+        // Pref always seeded on: the toggle stops the audio feed,
+        // never the caption engine itself (see toggle section).
+        "\"live_caption_enabled\":true"
         ",\"live_caption_language\":\"" + g_set.captionLang + "\""
         ",\"live_translate_enabled\":" + std::string(g_set.translateOn ? "true" : "false") +
         ",\"live_translate_target_language\":\"" + g_set.translateLang + "\""
@@ -1594,12 +1603,13 @@ static bool OpenCaptionSettings() {
 // On failure the caller reverts the toggle state.
 // Turning captions back ON needs more than the pref flip: measured
 // 2026-12-21, after off->on the pref and live_translate were both true
-// again yet no bubble returned for the already-playing audio element.
-// Live Caption attaches per media playback session, so re-enabling
-// must restart the Chrome audio stream at the current position (new
-// load while the pref is on and the audio tab is foreground again).
-// The restart is scheduled in WM_APP_CAPTION_TOGGLE_DONE and executed
-// by SyncTick; video (mpv) never pauses for it.
+// again yet no bubble returned, and restarting the audio stream
+// (v2.0.4) still did not bring it back on the user's machine. So the
+// pref is never flipped off anymore: off stops the audio feed (and
+// sound goes native), on reloads the whole audio page for a fresh
+// document/audio element with the engine armed. The reload is
+// scheduled in WM_APP_CAPTION_TOGGLE_DONE and executed by SyncTick;
+// video (mpv) never pauses for it, native sound covers the gap.
 // The four Chrome caption preferences EasyPlayer manages (음성인식·번역 tab).
 struct CaptionPrefs {
     bool captionOn = true;
@@ -1613,7 +1623,14 @@ struct CaptionPrefs {
     bool operator!=(const CaptionPrefs& o) const { return !(*this == o); }
 };
 static CaptionPrefs CaptionPrefsFromSettings() {
-    return CaptionPrefs{g_set.captionOn, g_set.translateOn,
+    // The live_caption_enabled pref itself is ALWAYS kept on. Turning
+    // captions off by flipping the pref killed the caption engine for
+    // the rest of the session: flipping it back on plus restarting the
+    // audio stream did not bring the bubble back on the user's machine
+    // (v2.0.4-v2.0.9, reported again 2026-12-21). The toggle now only
+    // stops/resumes the audio feed to Chrome (see SetChromeCaption),
+    // so the engine is never torn down.
+    return CaptionPrefs{true, g_set.translateOn,
                         g_set.captionLang, g_set.translateLang};
 }
 static std::string CaptionPrefsToString(const CaptionPrefs& c) {
@@ -2325,12 +2342,19 @@ static void RequestCaptionPrefApply(const CaptionPrefs& prefs,
         if (again) RequestCaptionPrefApply(req.prefs, req.prev, req.restartOnDone);
     }).detach();
 }
+// Apply the caption toggle state. The Chrome pref stays on always;
+// off = stop feeding audio to Chrome (bubble has nothing to caption
+// and closes) and play sound natively; on = make sure the pref is on
+// (the user may have turned it off in Chrome settings, or an older
+// version left it off), then reload the audio page so a fresh
+// document/audio element starts playback with the engine armed -
+// the same condition as first launch, which is known to attach.
+static void ApplyCaptionToggleState(bool prevCaptionOn);
 static void SetChromeCaption(bool on) {
-    CaptionPrefs prev = CaptionPrefsFromSettings();
+    bool prev = g_set.captionOn;
     g_set.captionOn = on;
     SaveSettings();
-    // Re-enabling needs the stream restart for the bubble to return.
-    RequestCaptionPrefApply(CaptionPrefsFromSettings(), prev, on);
+    ApplyCaptionToggleState(prev);
     if (g_main) PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
 }
 static void ToggleChromeCaption() { SetChromeCaption(!g_set.captionOn); }
@@ -2348,8 +2372,13 @@ static void SyncCaptionPrefOnStartup() {
         SaveSettings();
     }
     CaptionPrefs want = CaptionPrefsFromSettings();
-    if (pref != want)
-        RequestCaptionPrefApply(want, want, false);
+    if (pref != want) {
+        // Includes pref left off by an older version's toggle: arm it
+        // again. The bubble itself is governed by the audio feed.
+        CaptionPrefs prev = want;
+        prev.captionOn = g_set.captionOn;
+        RequestCaptionPrefApply(want, prev, false);
+    }
 }
 
 // ---------- file association (user opt-in only, per extension) ----------
@@ -2704,6 +2733,17 @@ static long long g_lastSeekMs = 0;
 // restarted at the current position for Live Caption to re-attach
 // (see caption toggle section). Due time (ms), 0 = none scheduled.
 static long long g_captionRestartDueMs = 0;
+// While the audio page reloads for a caption re-enable, native (mpv)
+// sound covers the gap so the user hears no dropout; SyncTick hands
+// sound back to Chrome once its audio is playing in sync again.
+static bool g_captionCoverActive = false;
+static long long g_captionCoverUntilMs = 0;
+// mpv is muted only while Chrome is the audible output AND captions
+// are on (captions off = Chrome feed stopped, native sound plays).
+static bool MpvMuted() {
+    return g_set.captionOn && g_set.soundOutput == 0 &&
+           !g_captionCoverActive;
+}
 static void RefreshPlaylistUi();  // fwd
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
@@ -2715,6 +2755,11 @@ static double ChromePosFor(double videoPos) {
     return std::max(0.0, videoPos - g_set.audioDelayMs / 1000.0);
 }
 static void SendLoadCmd(double pos, bool playing) {
+    if (!g_set.captionOn) {
+        // Captions off: never feed audio to Chrome (see toggle note).
+        BroadcastCmd("{\"cmd\":\"stop\"}");
+        return;
+    }
     char j[256];
     snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
              ChromePosFor(pos), playing ? "true" : "false",
@@ -2906,7 +2951,7 @@ static void LoadFileAt(int index) {
     // at the position the audio actually reached.
     g_mpv.SetProp("pause", "yes");
     g_mpv.Cmd({"loadfile", WideToUtf8(path), "replace"});
-    g_mpv.SetProp("mute", ChromeMuted() ? "no" : "yes");
+    g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
     char vb[64];
     snprintf(vb, sizeof vb, "%.1f", g_set.muted ? 0.0 : g_set.volume * 100.0);
     g_mpv.SetProp("volume", vb);
@@ -2919,8 +2964,14 @@ static void LoadFileAt(int index) {
     // Live Caption attaches without ever showing the window. Just make
     // sure the ghost attributes are still in place.
     EnsureChromeGhost();
-    g_pendingStart = true;
-    g_pendingStartMs = NowMs();
+    if (g_set.captionOn) {
+        g_pendingStart = true;
+        g_pendingStartMs = NowMs();
+    } else {
+        // No Chrome audio to handshake with: start right away.
+        g_pendingStart = false;
+        g_mpv.SetProp("pause", "no");
+    }
     g_captionRestartDueMs = 0;  // this load already restarts the stream
     g_lastCorrectionMs = NowMs();
     g_pendingSubApply = true;
@@ -2943,19 +2994,19 @@ static void TogglePlay() {
     if (g_mpv.GetFlag("eof-reached", false)) {
         SeekTo(0);
         g_mpv.SetProp("pause", "no");
-        char j[128];
-        snprintf(j, sizeof j, "{\"cmd\":\"play\",\"pos\":0}");
-        BroadcastCmd(j);
+        if (g_set.captionOn) BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
         return;
     }
     bool paused = g_mpv.GetFlag("pause", false);
     if (paused) g_eofHandled = false;  // playing again after 정지
     g_mpv.SetProp("pause", paused ? "no" : "yes");
     if (paused) {
-        char j[128];
-        snprintf(j, sizeof j, "{\"cmd\":\"play\",\"pos\":%.3f}",
-                 ChromePosFor(g_mpv.GetDouble("time-pos", 0)));
-        BroadcastCmd(j);
+        if (g_set.captionOn) {
+            char j[128];
+            snprintf(j, sizeof j, "{\"cmd\":\"play\",\"pos\":%.3f}",
+                     ChromePosFor(g_mpv.GetDouble("time-pos", 0)));
+            BroadcastCmd(j);
+        }
         g_lastCorrectionMs = NowMs();
     } else {
         BroadcastCmd("{\"cmd\":\"pause\"}");
@@ -2968,9 +3019,12 @@ static void SeekTo(double pos) {
     char b[64];
     snprintf(b, sizeof b, "%.3f", pos);
     g_mpv.Cmd({"seek", b, "absolute"});
-    char j[128];
-    snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}", ChromePosFor(pos));
-    BroadcastCmd(j);
+    if (g_set.captionOn) {
+        char j[128];
+        snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}",
+                 ChromePosFor(pos));
+        BroadcastCmd(j);
+    }
     g_lastSeekMs = NowMs();
     g_lastCorrectionMs = NowMs();
     g_eofHandled = false;
@@ -2996,7 +3050,7 @@ static void ApplyVolume() {
     char b[64];
     snprintf(b, sizeof b, "%.1f", g_set.muted ? 0.0 : g_set.volume * 100.0);
     g_mpv.SetProp("volume", b);
-    g_mpv.SetProp("mute", ChromeMuted() ? "no" : "yes");
+    g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
     char j[160];
     snprintf(j, sizeof j, "{\"cmd\":\"volume\",\"volume\":%.3f}",
              g_set.muted ? 0.0 : g_set.volume);
@@ -3004,6 +3058,24 @@ static void ApplyVolume() {
     snprintf(j, sizeof j, "{\"cmd\":\"mute\",\"muted\":%s}",
              ChromeMuted() ? "true" : "false");
     BroadcastCmd(j);
+}
+// Caption toggle apply (see SetChromeCaption). Off: stop the Chrome
+// audio feed and switch sound to native; the live_caption pref is
+// left ON so the engine is never torn down. On: re-assert the prefs
+// (in case the pref was turned off outside the toggle) and schedule
+// an audio-page reload (SyncTick) for a fresh media session.
+static void ApplyCaptionToggleState(bool prevCaptionOn) {
+    if (!g_set.captionOn) {
+        g_captionRestartDueMs = 0;
+        g_captionCoverActive = false;
+        BroadcastCmd("{\"cmd\":\"stop\"}");
+        ApplyVolume();  // mpv unmuted: native sound while captions off
+        CaptionToggleLog("caption off: audio feed stopped, pref stays on");
+        return;
+    }
+    CaptionPrefs prev = CaptionPrefsFromSettings();
+    prev.captionOn = prevCaptionOn;  // revert target if CDP apply fails
+    RequestCaptionPrefApply(CaptionPrefsFromSettings(), prev, true);
 }
 static void SelectAudioTrack(const Track& t) {
     g_mpv.SetProp("aid", std::to_string(t.id));
@@ -3072,18 +3144,41 @@ static void SyncTick() {
         return;
     }
 
-    // Caption re-enable: restart the Chrome audio stream at the
-    // current position so Live Caption re-attaches to a fresh media
-    // session. Runs ~0.7s after the pref flip (settings tab closed,
-    // audio tab foreground again). Video keeps playing; only the
-    // audio reloads (brief loudnorm buffering, position unchanged).
-    // If the user toggled off again meanwhile, skip it.
+    // Caption re-enable: reload the whole audio page so a fresh
+    // document/audio element starts playback with the caption engine
+    // armed - the first-launch condition. Restarting only the stream
+    // (new src on the same element) after a pref off->on did NOT bring
+    // the bubble back on the user's machine (v2.0.4-v2.0.9). The page
+    // reconnects over /events and the server sends load at the
+    // current position. Video keeps playing; native sound covers the
+    // reload gap when Chrome is the audible output. If the user
+    // toggled off again meanwhile, skip it.
     if (g_captionRestartDueMs && now >= g_captionRestartDueMs) {
         g_captionRestartDueMs = 0;
         if (g_set.captionOn && !g_mpv.GetFlag("eof-reached", false)) {
-            SendLoadCmd(mpvPos, !mpvPaused);
+            BroadcastCmd("{\"cmd\":\"reload\"}");
+            if (!mpvPaused && g_set.soundOutput == 0) {
+                g_captionCoverActive = true;
+                g_captionCoverUntilMs = now + 10000;
+                g_mpv.SetProp("mute", "no");
+            }
             g_lastCorrectionMs = now;
-            CaptionToggleLog("audio stream restarted for caption re-attach");
+            CaptionToggleLog("audio page reload for caption re-attach");
+        }
+    }
+    // Hand sound back to Chrome once its reloaded audio is playing
+    // near the video position (or after the cover timeout).
+    if (g_captionCoverActive) {
+        double diff = (chromePos - mpvPos) + g_set.audioDelayMs / 1000.0;
+        bool chromeBack = connected && !chromePaused &&
+                          now - reportMs < 1500 && chromePos > 0 &&
+                          std::fabs(diff) < 2.5;
+        if (!g_set.captionOn || chromeBack || now >= g_captionCoverUntilMs) {
+            g_captionCoverActive = false;
+            g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
+            CaptionToggleLog(chromeBack
+                ? "native cover ended: chrome audio back in sync"
+                : "native cover ended: timeout/off");
         }
     }
 
@@ -3102,7 +3197,8 @@ static void SyncTick() {
         } else if (next == g_playIndex) {
             SeekTo(0);
             g_mpv.SetProp("pause", "no");
-            BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
+            if (g_set.captionOn)
+                BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
         } else {
             BroadcastCmd("{\"cmd\":\"pause\"}");
         }
@@ -3116,6 +3212,7 @@ static void SyncTick() {
         SaveCurrentPosition();
         SaveSettings();
     }
+    if (!g_set.captionOn) return;  // feed stopped; nothing to sync
     if (!connected || now - reportMs > 3000) return;
     if (mpvPaused && !chromePaused) {
         BroadcastCmd("{\"cmd\":\"pause\"}");
@@ -5532,7 +5629,7 @@ static void StopPlayback() {
     g_mpv.SetProp("pause", "yes");
     g_mpv.Cmd({"seek", "0", "absolute+exact"});
     BroadcastCmd("{\"cmd\":\"pause\"}");
-    BroadcastCmd("{\"cmd\":\"seek\",\"pos\":0}");
+    if (g_set.captionOn) BroadcastCmd("{\"cmd\":\"seek\",\"pos\":0}");
     ClearResumePos(file);
     g_set.lastPos = 0;
     SaveSettings();
@@ -6450,15 +6547,17 @@ static void ApplySettingsDraft(const Settings& draft,
                      0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (d.updateAuto && !old.updateAuto) StartUpdateCheck();
     CaptionPrefs newPrefs = CaptionPrefsFromSettings();
-    CaptionPrefs oldPrefs{old.captionOn, old.translateOn, old.captionLang,
+    CaptionPrefs oldPrefs{true, old.translateOn, old.captionLang,
                           old.translateLang};
-    if (newPrefs != oldPrefs) {
-        bool restart = newPrefs.captionOn &&
-                       (!oldPrefs.captionOn ||
-                        newPrefs.lang != oldPrefs.lang ||
-                        newPrefs.target != oldPrefs.target ||
-                        newPrefs.translateOn != oldPrefs.translateOn);
-        RequestCaptionPrefApply(newPrefs, oldPrefs, restart);
+    if (d.captionOn != old.captionOn) {
+        // Same path as the main-bar toggle: feed stop / page reload.
+        ApplyCaptionToggleState(old.captionOn);
+    } else if (newPrefs != oldPrefs) {
+        // Language/translate change: re-assert prefs; reload the audio
+        // page so captions re-attach with the new language.
+        CaptionPrefs prev = oldPrefs;
+        prev.captionOn = old.captionOn;  // revert target
+        RequestCaptionPrefApply(newPrefs, prev, d.captionOn);
     }
     if (g_main) RefreshUi();
 }
@@ -7505,12 +7604,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_CAPTION_TOGGLE_DONE: {
         bool want = lp != 0;
         if (wp && want && g_set.captionOn && g_captionRestartOnDone) {
-            // Pref is back on, but Live Caption does not re-attach to
-            // the already-playing audio element (measured 2026-12-21:
-            // pref+translate true, still no bubble). Restart the
-            // Chrome audio stream shortly (SyncTick) at the current
-            // position. Rapid off/on toggling just reschedules; a
-            // final off state skips the restart in SyncTick.
+            // Prefs are armed; reload the audio page shortly
+            // (SyncTick) so a fresh document/audio element starts
+            // playback - the first-launch condition. Stream restart
+            // alone did not bring the bubble back (v2.0.4-v2.0.9).
+            // Rapid off/on toggling just reschedules; a final off
+            // state skips the reload in SyncTick.
             g_captionRestartDueMs = NowMs() + 700;
         }
         if (!wp) {
@@ -7751,7 +7850,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.9", std::wstring(kAppVersion) == L"2.0.9",
+    all &= check("version is 2.0.10", std::wstring(kAppVersion) == L"2.0.10",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -8639,8 +8738,18 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.captionOn = true;
         g_captionRestartDueMs = 1;
         SyncTick();
-        all &= check("caption re-enable stream restart scheduling",
+        all &= check("caption re-enable page reload scheduling",
                      skipped && g_captionRestartDueMs == 0);
+        std::string page = AudioPageHtml();
+        all &= check("audio page stop/reload commands",
+                     page.find("c.cmd === 'stop'") != std::string::npos &&
+                     page.find("c.cmd === 'reload'") != std::string::npos &&
+                     page.find("removeAttribute('src')") != std::string::npos);
+        // Pref stays armed regardless of the toggle state.
+        g_set.captionOn = false;
+        bool prefArmed = CaptionPrefsFromSettings().captionOn;
+        g_set.captionOn = true;
+        all &= check("caption pref stays on when toggle off", prefArmed);
     }
     // settings dialog: tab switch keeps values, cancel discards,
     // confirm applies + persists. Dialog is created hidden.
