@@ -1,5 +1,8 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.13: playlist window narrow + docked right with magnet
+// (launcher side), caption-settings button shows a loading
+// spinner while the settings page opens.
 // v1.1.12: volume slider widened 50% (56px -> 84px, user request).
 // v1.1.11: update notice. The launcher checks versions.json at
 // startup and every 30 min; a newer version only shows an update
@@ -98,6 +101,15 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
   button:hover { background: #24364a; }
   button.primary { background: #0e7490; border-color: #155e75; }
   button.primary:hover { background: #0891b2; }
+  /* Caption-settings loading state: the settings page can take a
+     moment to appear, so the button spins instead of looking dead. */
+  .btnSpin { display: inline-block; width: 13px; height: 13px;
+    border-radius: 50%; vertical-align: -2px; margin-right: 7px;
+    border: 2px solid rgba(128,140,150,.4); border-top-color: #0e7490;
+    animation: sp 0.8s linear infinite; }
+  button.primary .btnSpin { border-color: rgba(255,255,255,.35);
+    border-top-color: #fff; }
+  button:disabled { opacity: .75; cursor: default; }
   /* Main bar controls are compact icon-only buttons; the tooltip
      carries the label so the bar stays one slim row. */
   button.iconBtn { width: 32px; height: 28px; padding: 0; font-size: 15px;
@@ -1327,13 +1339,33 @@ refreshUpdate();
 setInterval(refreshUpdate, 5 * 60 * 1000);
 
 // caption settings (dedicated profile; this --app window has no address bar)
+// Opening takes a moment (Chrome has to create the settings page),
+// so both buttons immediately switch to a loading spinner until
+// the launcher confirms, instead of looking like nothing happened.
+let captionOpening = false;
 function openCaptionSettings() {
+  if (captionOpening) return;
+  captionOpening = true;
+  const btns = [$('captionBtn'), $('guideSettingsBtn')].filter(Boolean);
+  const saved = btns.map(b => b.innerHTML);
+  btns.forEach(b => {
+    b.disabled = true;
+    b.innerHTML = '<span class="btnSpin"></span>자막 설정 여는 중…';
+  });
+  const done = () => {
+    captionOpening = false;
+    btns.forEach((b, i) => { b.disabled = false; b.innerHTML = saved[i]; });
+  };
   fetch('open-caption-settings', { method: 'POST' })
     .then(r => {
       if (!r.ok) throw new Error(r.status);
+      done();
       toast('자막 설정 창을 열었습니다. 실시간 자막/실시간 번역 토글과 언어 팩을 확인하세요.', 6000);
     })
-    .catch(() => toast('자막 설정 창을 열지 못했습니다. 크롬이 설치되어 있는지 확인하세요.', 6000));
+    .catch(() => {
+      done();
+      toast('자막 설정 창을 열지 못했습니다. 크롬이 설치되어 있는지 확인하세요.', 6000);
+    });
 }
 $('captionBtn').onclick = openCaptionSettings;
 $('guideSettingsBtn').onclick = openCaptionSettings;
@@ -1423,12 +1455,12 @@ static const char kPlaylistHtml[] = R"EPHTML(<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; background: #0e151e; color: #e6edf3;
     font-family: "Malgun Gothic", "Segoe UI", sans-serif; }
-  #head { padding: 10px 14px; font-size: 14px; font-weight: 700;
+  #head { padding: 8px 10px; font-size: 13px; font-weight: 700;
     color: #5eead4; border-bottom: 1px solid #22303f;
     display: flex; align-items: center; gap: 8px; }
   #count { color: #7d93a8; font-size: 12px; font-weight: 400; }
-  #list { overflow-y: auto; height: calc(100% - 43px); }
-  .plItem { padding: 9px 14px; font-size: 14px; cursor: pointer;
+  #list { overflow-y: auto; height: calc(100% - 37px); }
+  .plItem { padding: 7px 10px; font-size: 13px; cursor: pointer;
     color: #c9d6e2; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; border-bottom: 1px solid #16222f; }
   .plItem:hover { background: #16222f; }

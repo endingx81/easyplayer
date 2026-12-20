@@ -1,4 +1,11 @@
-// EasyPlayer v1.1.12
+// EasyPlayer v1.1.13
+// v1.1.13: playlist window is narrow (280px), opens docked to the
+// right of the player window, and has a magnet: it follows the
+// player when docked and snaps to either side when dragged near.
+// Caption-settings open is fast again (the DevTools HTTP endpoint
+// is keep-alive, so reading until close burned the full 3s receive
+// timeout per request; now the body is parsed by Content-Length)
+// and the button shows a loading spinner while it opens.
 // v1.1.12: volume slider widened 50% (56px -> 84px) in player_html.h.
 // v1.1.11: update check (launcher side, reusing the shared
 // AiOpenUpdater manifest/download/hash helpers). Checks
@@ -58,6 +65,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -76,6 +84,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 // ---------- media items ----------
 struct TrackInfo {
@@ -130,7 +139,8 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.12";
+static const wchar_t* kAppVersion = L"1.1.13";
+static bool g_magnetTest = false;  // --magnet-test: run magnet loop in selftest
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
 // without launching the installer.
@@ -662,9 +672,9 @@ static bool LaunchChromeWindow(int playServerIndex = -1) {
 }
 struct FindWinCtx { const wchar_t* part; const wchar_t* exclude; HWND found; };
 static BOOL CALLBACK FindWindowProc(HWND hwnd, LPARAM lp) {
-    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE)) return TRUE;
     wchar_t title[512] = {};
-    GetWindowTextW(hwnd, title, 512);
+    InternalGetWindowText(hwnd, title, 512);
     FindWinCtx* ctx = (FindWinCtx*)lp;
     if (wcsstr(title, ctx->part) != nullptr &&
         (!ctx->exclude || wcsstr(title, ctx->exclude) == nullptr)) {
@@ -685,38 +695,377 @@ static HWND FindPlayerWindow() {
 static void BringWindowToFront(HWND hwnd) {
     if (!hwnd) return;
     if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-    BringWindowToTop(hwnd);
+    SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
     SetForegroundWindow(hwnd);
 }
 static void BringPlayerWindowToFront() {
     BringWindowToFront(FindPlayerWindow());
 }
+// ---------- playlist magnet (dock + snap, v1.1.13) ----------
+// The playlist window is narrow, opens attached to the right side
+// of the player window, follows it while docked, and snaps to
+// either side when dragged near (user request: "목록창은 오른쪽에
+// 붙고 자석기능이 있고, 좌우가 좁아야지"). Chrome --app windows
+// cannot be parented, so the launcher watches both HWNDs in a
+// thread and SetWindowPos'es the playlist window. Positions use
+// DWM extended frame bounds (the visible edges), not the raw
+// window rect, so "attached" means no visible gap/overlap.
+static const int kPlaylistWidth = 280;
+static const int kSnapThreshold = 28;
+enum class DockSide { None, Right, Left };
+struct MagnetState {
+    std::mutex m;
+    HWND main = nullptr, pl = nullptr;
+    DockSide dock = DockSide::None;
+    int dockDy = 0;          // playlist top - player top while docked
+    bool syncHeight = false; // playlist height matched player's at dock
+    RECT lastMain{}, lastPl{}, expectedPl{}, plCandidate{};
+    bool hasLast = false, hasExpected = false, plUserMoving = false;
+    long long expectedAt = 0;  // async move may land a bit late
+    long long plStableSince = 0;
+    bool threadStarted = false;
+};
+static MagnetState g_magnet;
+static int RectW(const RECT& r) { return (int)(r.right - r.left); }
+static int RectH(const RECT& r) { return (int)(r.bottom - r.top); }
+static bool RectNear(const RECT& a, const RECT& b, int tol) {
+    return abs((int)a.left - (int)b.left) <= tol &&
+           abs((int)a.top - (int)b.top) <= tol &&
+           abs((int)a.right - (int)b.right) <= tol &&
+           abs((int)a.bottom - (int)b.bottom) <= tol;
+}
+static bool PosNear(const RECT& a, const RECT& b, int tol) {
+    return abs((int)a.left - (int)b.left) <= tol &&
+           abs((int)a.top - (int)b.top) <= tol;
+}
+static bool VisualRect(HWND hwnd, RECT& out) {
+    if (!hwnd || !GetWindowRect(hwnd, &out)) return false;
+    RECT frame{};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                        &frame, sizeof(frame))) &&
+        RectW(frame) > 0 && RectH(frame) > 0)
+        out = frame;
+    return true;
+}
+// Move/resize so the *visible* frame lands at x,y,w,h.
+static bool MoveWindowVisual(HWND hwnd, int x, int y, int w, int h) {
+    RECT rc{}, frame{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    frame = rc;
+    DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame,
+                          sizeof(frame));
+    int winX = x - (int)(frame.left - rc.left);
+    int winY = y - (int)(frame.top - rc.top);
+    int winW = w - (RectW(frame) - RectW(rc));
+    int winH = h - (RectH(frame) - RectH(rc));
+    return SetWindowPos(hwnd, nullptr, winX, winY, winW, winH,
+                        SWP_NOZORDER | SWP_NOACTIVATE |
+                            SWP_ASYNCWINDOWPOS) != FALSE;
+}
+static void WorkAreaFor(HWND hwnd, RECT& work, RECT& monitor) {
+    work = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN)};
+    monitor = work;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+        monitor = mi.rcMonitor;
+    }
+}
+static bool TitleMatches(HWND hwnd, const wchar_t* part,
+                         const wchar_t* exclude) {
+    if (!hwnd || !IsWindow(hwnd) ||
+        !(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE))
+        return false;
+    wchar_t title[512] = {};
+    InternalGetWindowText(hwnd, title, 512);
+    return wcsstr(title, part) != nullptr &&
+           (!exclude || wcsstr(title, exclude) == nullptr);
+}
+// Caller holds g_magnet.m.
+static void RefreshMagnetWindowsLocked() {
+    if (!TitleMatches(g_magnet.main, L"EasyPlayer", L"재생목록")) {
+        HWND found = FindPlayerWindow();
+        if (found != g_magnet.main) {
+            g_magnet.main = found;
+            g_magnet.hasLast = false;
+        }
+    }
+    if (!TitleMatches(g_magnet.pl, L"재생목록", nullptr)) {
+        HWND found = FindWindowByTitle(L"재생목록", nullptr);
+        if (found != g_magnet.pl) {
+            g_magnet.pl = found;
+            g_magnet.dock = DockSide::None;
+            g_magnet.hasLast = false;
+            g_magnet.hasExpected = false;
+            g_magnet.plUserMoving = false;
+        }
+    }
+}
+// Caller holds g_magnet.m. Reposition the docked playlist window
+// against the player's current rect.
+static void ApplyDockLocked(const RECT& mainRc) {
+    if (g_magnet.dock == DockSide::None || !g_magnet.pl) return;
+    RECT plRc{}, work{}, monitor{};
+    if (!VisualRect(g_magnet.pl, plRc)) return;
+    WorkAreaFor(g_magnet.main, work, monitor);
+    int w = RectW(plRc);
+    int h = g_magnet.syncHeight ? RectH(mainRc) : RectH(plRc);
+    h = std::max(240, std::min(h, RectH(work)));
+    int x = (g_magnet.dock == DockSide::Right)
+                ? (int)mainRc.right
+                : (int)mainRc.left - w;
+    int y = (int)mainRc.top + g_magnet.dockDy;
+    y = std::max((int)work.top, std::min(y, (int)work.bottom - h));
+    MoveWindowVisual(g_magnet.pl, x, y, w, h);
+    g_magnet.expectedPl = RECT{x, y, x + w, y + h};
+    g_magnet.hasExpected = true;
+    g_magnet.expectedAt = (long long)GetTickCount64();
+    g_magnet.lastPl = g_magnet.expectedPl;
+}
+// Caller holds g_magnet.m. Attach the playlist window to a side of
+// the player (right by default), narrow, top-aligned, clamped to
+// the work area. Falls back to the other side, then to an overlay
+// at the right edge of the work area (undocked) if neither fits.
+static bool DockPlaylistLocked(DockSide side, bool resize) {
+    RefreshMagnetWindowsLocked();
+    if (!g_magnet.main || !g_magnet.pl) return false;
+    RECT mainRc{}, plRc{}, work{}, monitor{};
+    if (!VisualRect(g_magnet.main, mainRc) ||
+        !VisualRect(g_magnet.pl, plRc))
+        return false;
+    WorkAreaFor(g_magnet.main, work, monitor);
+    int w = resize ? kPlaylistWidth : RectW(plRc);
+    int h = resize ? std::max(360, std::min(RectH(mainRc), RectH(work)))
+                   : RectH(plRc);
+    int xRight = (int)mainRc.right;
+    int xLeft = (int)mainRc.left - w;
+    DockSide dock = side;
+    int x = (side == DockSide::Right) ? xRight : xLeft;
+    if (x < work.left || x + w > work.right) {
+        int otherX = (side == DockSide::Right) ? xLeft : xRight;
+        if (otherX >= work.left && otherX + w <= work.right) {
+            x = otherX;
+            dock = (side == DockSide::Right) ? DockSide::Left
+                                             : DockSide::Right;
+        } else {
+            x = (int)work.right - w;
+            dock = DockSide::None;
+        }
+    }
+    int y = std::max((int)work.top,
+                     std::min((int)mainRc.top, (int)work.bottom - h));
+    MoveWindowVisual(g_magnet.pl, x, y, w, h);
+    g_magnet.dock = dock;
+    g_magnet.dockDy = y - (int)mainRc.top;
+    g_magnet.syncHeight = (h == RectH(mainRc));
+    g_magnet.expectedPl = RECT{x, y, x + w, y + h};
+    g_magnet.hasExpected = true;
+    g_magnet.expectedAt = (long long)GetTickCount64();
+    g_magnet.lastPl = g_magnet.expectedPl;
+    g_magnet.lastMain = mainRc;
+    g_magnet.hasLast = true;
+    g_magnet.plUserMoving = false;
+    return true;
+}
+static void MagnetLoop() {
+    for (;;) {
+        Sleep(30);
+        std::lock_guard<std::mutex> lk(g_magnet.m);
+        RefreshMagnetWindowsLocked();
+        if (!g_magnet.main || !g_magnet.pl) {
+            g_magnet.dock = DockSide::None;
+            g_magnet.hasLast = false;
+            continue;
+        }
+        RECT mainRc{}, plRc{}, work{}, monitor{};
+        if (!VisualRect(g_magnet.main, mainRc) ||
+            !VisualRect(g_magnet.pl, plRc))
+            continue;
+        WorkAreaFor(g_magnet.main, work, monitor);
+        // Maximized / minimized / fullscreen player: never drag the
+        // playlist off-screen after it. Undock and clamp it inside
+        // the work area once; the user can re-snap afterwards.
+        bool covered = IsZoomed(g_magnet.main) ||
+                       IsIconic(g_magnet.main) ||
+                       (RectW(mainRc) >= RectW(monitor) - 2 &&
+                        RectH(mainRc) >= RectH(monitor) - 2);
+        if (covered) {
+            if (g_magnet.dock != DockSide::None) {
+                g_magnet.dock = DockSide::None;
+                int w = RectW(plRc), h = RectH(plRc);
+                int x = std::max((int)work.left,
+                                 std::min((int)plRc.left,
+                                          (int)work.right - w));
+                int y = std::max((int)work.top,
+                                 std::min((int)plRc.top,
+                                          (int)work.bottom - h));
+                if (x != plRc.left || y != plRc.top) {
+                    MoveWindowVisual(g_magnet.pl, x, y, w, h);
+                    g_magnet.expectedPl = RECT{x, y, x + w, y + h};
+                    g_magnet.hasExpected = true;
+    g_magnet.expectedAt = (long long)GetTickCount64();
+                    plRc = g_magnet.expectedPl;
+                }
+            }
+            g_magnet.lastMain = mainRc;
+            g_magnet.lastPl = plRc;
+            g_magnet.hasLast = true;
+            continue;
+        }
+        if (!g_magnet.hasLast) {
+            g_magnet.lastMain = mainRc;
+            g_magnet.lastPl = plRc;
+            g_magnet.hasLast = true;
+            g_magnet.plUserMoving = true;
+            g_magnet.plCandidate = plRc;
+            g_magnet.plStableSince = (long long)GetTickCount64();
+            continue;
+        }
+        long long now = (long long)GetTickCount64();
+        bool plChanged = !RectNear(plRc, g_magnet.lastPl, 2);
+        bool plOurs = g_magnet.hasExpected &&
+                      PosNear(plRc, g_magnet.expectedPl, 4);
+        bool plAwaiting = g_magnet.hasExpected && !plOurs &&
+                          now - g_magnet.expectedAt < 600;
+        if (plAwaiting) {
+            // Async SetWindowPos has not landed yet; the old rect
+            // is not a user move.
+        } else if (plOurs) {
+            g_magnet.hasExpected = false;
+            g_magnet.plUserMoving = false;
+            g_magnet.lastPl = plRc;
+        } else if (plChanged) {
+            g_magnet.hasExpected = false;
+            // The user (or Chrome) moved/resized the playlist.
+            // Docking breaks until it settles near a side again.
+            g_magnet.dock = DockSide::None;
+            g_magnet.plUserMoving = true;
+            g_magnet.plCandidate = plRc;
+            g_magnet.plStableSince = now;
+            g_magnet.lastPl = plRc;
+        }
+        // Snap once the playlist window settles near a side.
+        if (g_magnet.plUserMoving &&
+            RectNear(plRc, g_magnet.plCandidate, 2) &&
+            now - g_magnet.plStableSince >= 120) {
+            g_magnet.plUserMoving = false;
+            int overlap = std::min((int)plRc.bottom, (int)mainRc.bottom) -
+                          std::max((int)plRc.top, (int)mainRc.top);
+            if (overlap >= 40) {
+                int gapRight = abs((int)plRc.left - (int)mainRc.right);
+                int gapLeft = abs((int)plRc.right - (int)mainRc.left);
+                DockSide side = DockSide::None;
+                if (gapRight <= kSnapThreshold &&
+                    gapRight <= gapLeft)
+                    side = DockSide::Right;
+                else if (gapLeft <= kSnapThreshold)
+                    side = DockSide::Left;
+                if (side != DockSide::None) {
+                    int w = RectW(plRc), h = RectH(plRc);
+                    int x = (side == DockSide::Right)
+                                ? (int)mainRc.right
+                                : (int)mainRc.left - w;
+                    int y = std::max((int)work.top,
+                                     std::min((int)plRc.top,
+                                              (int)work.bottom - h));
+                    MoveWindowVisual(g_magnet.pl, x, y, w, h);
+                    g_magnet.dock = side;
+                    g_magnet.dockDy = y - (int)mainRc.top;
+                    g_magnet.syncHeight = (h == RectH(mainRc));
+                    g_magnet.expectedPl = RECT{x, y, x + w, y + h};
+                    g_magnet.hasExpected = true;
+    g_magnet.expectedAt = (long long)GetTickCount64();
+                    g_magnet.lastPl = g_magnet.expectedPl;
+                }
+            }
+        }
+        // Player moved/resized: docked playlist follows.
+        if (!RectNear(mainRc, g_magnet.lastMain, 1) &&
+            g_magnet.dock != DockSide::None &&
+            !g_magnet.plUserMoving)
+            ApplyDockLocked(mainRc);
+        g_magnet.lastMain = mainRc;
+    }
+}
+static void EnsureMagnetThread() {
+    std::lock_guard<std::mutex> lk(g_magnet.m);
+    if (g_magnet.threadStarted) return;
+    g_magnet.threadStarted = true;
+    std::thread(MagnetLoop).detach();
+}
+static std::string MagnetStateJson() {
+    std::lock_guard<std::mutex> lk(g_magnet.m);
+    const char* dock = g_magnet.dock == DockSide::Right  ? "right"
+                       : g_magnet.dock == DockSide::Left ? "left"
+                                                         : "none";
+    return std::string("{\"ok\":true,\"dock\":\"") + dock +
+           "\",\"playlistWidth\":" + std::to_string(kPlaylistWidth) + "}";
+}
 // Dragging the video moves the window like a title bar. The page
 // sends pointer deltas; only the launcher can move the Chrome
-// --app window (window.moveTo is a no-op there).
+// --app window (window.moveTo is a no-op there). A docked
+// playlist window moves with it in the same step (tight follow;
+// the magnet thread covers native title-bar drags).
 static bool MovePlayerWindow(int dx, int dy) {
-    HWND hwnd = FindPlayerWindow();
+    std::lock_guard<std::mutex> lk(g_magnet.m);
+    RefreshMagnetWindowsLocked();
+    HWND hwnd = g_magnet.main;
     if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return false;
     RECT rc{};
     if (!GetWindowRect(hwnd, &rc)) return false;
-    return SetWindowPos(hwnd, nullptr, rc.left + dx, rc.top + dy, 0, 0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    if (!SetWindowPos(hwnd, nullptr, rc.left + dx, rc.top + dy, 0, 0,
+                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                          SWP_ASYNCWINDOWPOS))
+        return false;
+    RECT mainRc{};
+    if (VisualRect(hwnd, mainRc)) {
+        // Async move may not have landed yet; use the target rect.
+        OffsetRect(&mainRc, dx, dy);
+        if (g_magnet.dock != DockSide::None && g_magnet.pl)
+            ApplyDockLocked(mainRc);
+        g_magnet.lastMain = mainRc;
+        g_magnet.hasLast = true;
+    }
+    return true;
 }
-// Playlist lives in its own window: a second Chrome --app window on
-// the same profile/server. Already open -> bring it to front.
+// Playlist lives in its own narrow window: a second Chrome --app
+// window on the same profile/server, opened attached to the right
+// of the player window. Already open -> bring it to front (and
+// re-attach it if it was left undocked).
 static bool OpenPlaylistWindow() {
-    HWND existing = FindWindowByTitle(L"재생목록", nullptr);
-    if (existing) { BringWindowToFront(existing); return true; }
+    EnsureMagnetThread();
+    {
+        std::lock_guard<std::mutex> lk(g_magnet.m);
+        RefreshMagnetWindowsLocked();
+        if (g_magnet.pl) {
+            if (g_magnet.dock == DockSide::None)
+                DockPlaylistLocked(DockSide::Right, true);
+            BringWindowToFront(g_magnet.pl);
+            return true;
+        }
+    }
     if (g_chromePath.empty()) g_chromePath = FindChrome();
     if (g_chromePath.empty() || g_port == 0) return false;
     if (g_profileDir.empty()) g_profileDir = ProfileDir();
     SeedProfileIfNew(g_profileDir);
     std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_port) + L"/" +
                        Utf8ToWide(g_token) + L"/playlist";
+    std::wstring pos;
+    {
+        std::lock_guard<std::mutex> lk(g_magnet.m);
+        RefreshMagnetWindowsLocked();
+        RECT mainRc{};
+        if (g_magnet.main && VisualRect(g_magnet.main, mainRc))
+            pos = L" --window-position=" + std::to_wstring(mainRc.right) +
+                  L"," + std::to_wstring(mainRc.top);
+    }
     std::wstring cmd = L"\"" + g_chromePath + L"\" --app=" + url +
         L" --user-data-dir=\"" + g_profileDir + L"\"" +
-        L" --no-first-run --no-default-browser-check --window-size=380,640"
-        L" --remote-debugging-port=0";
+        L" --no-first-run --no-default-browser-check --window-size=280,640" +
+        pos + L" --remote-debugging-port=0";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
@@ -725,6 +1074,21 @@ static bool OpenPlaylistWindow() {
                         0, nullptr, nullptr, &si, &pi)) return false;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    // Chrome may restore its own remembered bounds for the app
+    // window, so once the window exists, force it narrow and
+    // attached to the player's right side.
+    std::thread([]() {
+        for (int i = 0; i < 80; i++) {
+            Sleep(100);
+            std::lock_guard<std::mutex> lk(g_magnet.m);
+            RefreshMagnetWindowsLocked();
+            if (g_magnet.pl) {
+                DockPlaylistLocked(DockSide::Right, true);
+                BringWindowToFront(g_magnet.pl);
+                return;
+            }
+        }
+    }).detach();
     return true;
 }
 // Opens the caption-settings page in the SAME dedicated profile.
@@ -740,6 +1104,30 @@ static bool OpenPlaylistWindow() {
 // Chrome instance, over its loopback DevTools HTTP endpoint, to
 // open the one fixed settings page. The port Chrome picked is read
 // from DevToolsActivePort in the profile dir.
+// True once the full HTTP body arrived. Chrome's DevTools HTTP
+// endpoint is keep-alive: it does NOT close the connection even
+// when asked (Connection: close), so reading until close burned
+// the whole 3s receive timeout on every request -- two requests
+// meant ~6s before the caption settings page even started to
+// open (measured 2026-12-20). Parse Content-Length / chunked
+// framing and return as soon as the body is complete.
+static bool CdpResponseComplete(const std::string& r) {
+    size_t headEnd = r.find("\r\n\r\n");
+    if (headEnd == std::string::npos) return false;
+    std::string head = r.substr(0, headEnd);
+    for (auto& c : head) c = (char)tolower((unsigned char)c);
+    size_t bodyLen = r.size() - (headEnd + 4);
+    size_t cl = head.find("content-length:");
+    if (cl != std::string::npos) {
+        long long want = atoll(head.c_str() + cl + 15);
+        return want >= 0 && (long long)bodyLen >= want;
+    }
+    if (head.find("transfer-encoding:") != std::string::npos &&
+        head.find("chunked") != std::string::npos)
+        return r.size() >= 5 &&
+               r.compare(r.size() - 5, 5, "0\r\n\r\n") == 0;
+    return false;
+}
 static bool CdpHttp(int port, const char* method, const std::string& path,
                     std::string& response) {
     WSADATA wsa{};
@@ -772,6 +1160,7 @@ static bool CdpHttp(int port, const char* method, const std::string& path,
                 if (n <= 0) break;
                 response.append(buf, (size_t)n);
                 if (response.size() > 1024 * 1024) break;
+                if (CdpResponseComplete(response)) break;
             }
             ok = response.find(" 200 ") != std::string::npos;
         }
@@ -2374,6 +2763,13 @@ static void HandleClient(SOCKET s) {
             SendText(s, 500, "Internal Server Error", "{\"ok\":false}",
                      "application/json; charset=utf-8");
         }
+    } else if (sub == "/magnet-state") {
+        if (method != "GET") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            SendText(s, 200, "OK", MagnetStateJson(),
+                     "application/json; charset=utf-8");
+        }
     } else if (sub == "/move-window") {
         if (method != "POST") {
             SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
@@ -2758,6 +3154,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         if (a == L"--selftest") { g_selfTest = true; continue; }
         if (a == L"--instance-test") { g_instanceTest = true; continue; }
+        if (a == L"--magnet-test") { g_magnetTest = true; continue; }
         if (a.rfind(L"--update-manifest=", 0) == 0) {
             g_updateManifestOverride = a.substr(18); continue;
         }
@@ -2860,6 +3257,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     if (!g_selfTest && !g_instanceTest && isPrimary) StartUpdateLoop();
+    if ((isPrimary && !g_selfTest && !g_instanceTest) || g_magnetTest)
+        EnsureMagnetThread();
 
     // Lifetime: page heartbeat every 5s. Exit when the page is gone.
     for (;;) {

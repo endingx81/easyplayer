@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.12 selftest verification (no GUI)
+# EasyPlayer v1.1.13 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -221,6 +221,19 @@ check("exe remote debugging port for caption settings",
 check("exe cdp caption settings open",
       b"/json/new?chrome://settings/accessibility" in exe_bytes and
       "DevToolsActivePort".encode("utf-16le") in exe_bytes)
+# v1.1.13: caption settings was slow because the DevTools HTTP
+# endpoint is keep-alive and CdpHttp read until close, burning the
+# 3s receive timeout per request (~6s total). It must stop at the
+# Content-Length body end, and the button must show loading.
+check("exe cdp stops at content-length body end",
+      b"content-length:" in exe_bytes and b"chunked" in exe_bytes)
+check("ui caption settings loading spinner",
+      b"btnSpin" in body and b"captionOpening" in body and
+      "자막 설정 여는 중".encode() in body)
+# v1.1.13: playlist window narrow (280px), docked right, magnet.
+check("exe playlist window narrow 280 + magnet endpoint",
+      "--window-size=280,640".encode("utf-16le") in exe_bytes and
+      b"magnet-state" in exe_bytes and b"playlistWidth" in exe_bytes)
 # v1.1.11: update notice. Launcher checks versions.json (startup +
 # 30 min), main-bar button appears only when a newer version exists
 # (no popup), settings window holds current version/manual check/
@@ -723,6 +736,142 @@ if _ubase:
     except subprocess.TimeoutExpired:
         check("update selftest exits after bye", False); _up.kill()
 _upd_srv.shutdown()
+
+
+# v1.1.13 magnet: fake player/playlist windows in this session,
+# a --magnet-test selftest instance watches them. Snap right,
+# follow on player move, snap left, follow, undock when dragged
+# far away. (Session 0 windows; the user's desktop is untouched.)
+try:
+    import ctypes
+    from ctypes import wintypes
+    _u32 = ctypes.windll.user32
+    _u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
+        wintypes.HINSTANCE, wintypes.LPVOID]
+    _u32.CreateWindowExW.restype = wintypes.HWND
+    _u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    _u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _u32.DestroyWindow.argtypes = [wintypes.HWND]
+    _u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                  wintypes.WPARAM, wintypes.LPARAM]
+    _cls = "EpMagnetTestWnd"
+    class _WNDCLASS(ctypes.Structure):
+        _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", ctypes.c_void_p),
+                    ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+    _wc = _WNDCLASS()
+    _wc.lpfnWndProc = ctypes.cast(_u32.DefWindowProcW, ctypes.c_void_p)
+    _wc.hInstance = ctypes.windll.kernel32.GetModuleHandleW(None)
+    _wc.lpszClassName = _cls
+    _u32.RegisterClassW(ctypes.byref(_wc))
+    def _mkwin(title, x, y, w, h):
+        return _u32.CreateWindowExW(0, _cls, title, 0x00CF0000 | 0x10000000,
+                                    x, y, w, h, None, None, _wc.hInstance, None)
+    def _rect(hwnd):
+        r = wintypes.RECT()
+        _u32.GetWindowRect(hwnd, ctypes.byref(r))
+        return r.left, r.top, r.right, r.bottom
+    def _move(hwnd, x, y):
+        l, t, rr, bb = _rect(hwnd)
+        _u32.SetWindowPos(hwnd, None, x, y, rr - l, bb - t, 0x0004 | 0x0010)
+    # Windows live on a pumping thread, like Chrome's UI thread;
+    # otherwise async SetWindowPos from the launcher never lands.
+    _wins = {}
+    def _pump():
+        _wins["main"] = _mkwin("EasyPlayer", 100, 80, 700, 500)
+        _wins["pl"] = _mkwin("재생목록 - EasyPlayer", 812, 80, 280, 500)
+        _msg = wintypes.MSG()
+        while _u32.GetMessageW(ctypes.byref(_msg), None, 0, 0) > 0:
+            _u32.TranslateMessage(ctypes.byref(_msg))
+            _u32.DispatchMessageW(ctypes.byref(_msg))
+    _pump_t = threading.Thread(target=_pump, daemon=True)
+    _pump_t.start()
+    for _ in range(50):
+        if _wins.get("main") and _wins.get("pl"): break
+        time.sleep(0.1)
+    _main_w = _wins.get("main"); _pl_w = _wins.get("pl")
+    check("magnet fake windows created", bool(_main_w) and bool(_pl_w))
+    _minfo = os.path.join(DIR, "magnet-info.txt")
+    if os.path.exists(_minfo): os.remove(_minfo)
+    _mp = subprocess.Popen([EXE, "--selftest-info=" + _minfo, "--magnet-test"])
+    _mport = _mtoken = None
+    for _ in range(50):
+        if os.path.exists(_minfo):
+            for _line in open(_minfo).read().splitlines():
+                if _line.startswith("PORT="):
+                    _kv = dict(x.split("=", 1) for x in _line.split())
+                    _mport, _mtoken = int(_kv["PORT"]), _kv["TOKEN"]
+            if _mport: break
+        time.sleep(0.2)
+    def _dock():
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{_mport}/{_mtoken}/magnet-state",
+                    timeout=5) as r:
+                return json.loads(r.read()).get("dock")
+        except Exception:
+            return None
+    def _wait_dock(want, timeout=4):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if _dock() == want: return True
+            time.sleep(0.15)
+        return _dock() == want
+    # playlist left edge 812, player right edge 800: within snap
+    # threshold, settles -> snaps right (gap closed)
+    check("magnet snaps right", _wait_dock("right"), _dock())
+    _pl0 = _rect(_pl_w); _mn0 = _rect(_main_w)
+    check("magnet right gap closed", abs(_pl0[0] - _mn0[2]) <= 16,
+          f"pl={_pl0} main={_mn0}")
+    # player moves: docked playlist follows
+    _move(_main_w, 150, 120)
+    time.sleep(0.8)
+    _pl1 = _rect(_pl_w); _mn1 = _rect(_main_w)
+    check("magnet follows player move (right)",
+          _dock() == "right" and abs(_pl1[0] - _mn1[2]) <= 16 and
+          abs(_pl1[1] - _mn1[1]) <= 16, f"pl={_pl1} main={_mn1}")
+    # drag playlist near the player's left side: snaps left
+    _move(_main_w, 500, 120)
+    time.sleep(0.8)
+    _mn2 = _rect(_main_w)
+    _move(_pl_w, _mn2[0] - 280 - 10, 120)
+    check("magnet snaps left", _wait_dock("left"), _dock())
+    _pl2 = _rect(_pl_w)
+    check("magnet left gap closed", abs(_pl2[2] - _mn2[0]) <= 16,
+          f"pl={_pl2} main={_mn2}")
+    # player moves again: left-docked playlist follows
+    _move(_main_w, 560, 160)
+    time.sleep(0.8)
+    _pl3 = _rect(_pl_w); _mn3 = _rect(_main_w)
+    check("magnet follows player move (left)",
+          _dock() == "left" and abs(_pl3[2] - _mn3[0]) <= 16 and
+          abs(_pl3[1] - _mn3[1]) <= 16, f"pl={_pl3} main={_mn3}")
+    # drag playlist far away: undocks and stays put
+    _move(_pl_w, 60, 620)
+    check("magnet undocks when dragged far", _wait_dock("none"), _dock())
+    _pl4 = _rect(_pl_w)
+    _move(_main_w, 600, 180)
+    time.sleep(0.8)
+    check("magnet undocked playlist stays", _rect(_pl_w) == _pl4,
+          f"pl={_rect(_pl_w)} was={_pl4}")
+    try:
+        urllib.request.urlopen(
+            f"http://127.0.0.1:{_mport}/{_mtoken}/bye", timeout=5).read()
+    except Exception:
+        pass
+    try:
+        _mp.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        _mp.kill()
+    _u32.PostMessageW(_pl_w, 0x0010, 0, 0)   # WM_CLOSE
+    _u32.PostMessageW(_main_w, 0x0010, 0, 0)
+except Exception as _e:
+    check("magnet test ran", False, repr(_e))
 
 print("RESULT", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)
