@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ai-open.kr"
             VALUE "FileDescription", "EasyPlayer - 자동 번역 자막 미디어 플레이어"
-            VALUE "FileVersion", "1.1.15.0"
+            VALUE "FileVersion", "1.1.16.0"
             VALUE "InternalName", "EasyPlayer"
             VALUE "LegalCopyright", "ai-open.kr"
             VALUE "OriginalFilename", "EasyPlayer.exe"
             VALUE "ProductName", "EasyPlayer"
-            VALUE "ProductVersion", "1.1.15"
+            VALUE "ProductVersion", "1.1.16"
         END
     END
     BLOCK "VarFileInfo"

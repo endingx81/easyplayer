@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.15 selftest verification (no GUI)
+# EasyPlayer v1.1.16 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -174,6 +174,14 @@ check("ui borderless fullscreen via launcher",
       b"if (!anyOpen && fsActive) toggleFs();" in body and
       b"k === 'f11'" in body and
       b"$('stage').requestFullscreen()" in body)  # API fallback only
+# v1.1.16: fullscreen control bar auto-hides as a video overlay;
+# mouse move shows it, idle hides it + cursor, pinned while
+# paused/settings/menu/mouse-on-bar; windowed mode always shows.
+check("ui fullscreen bar auto-hide overlay",
+      b"body.fs #bar" in body and b"body.fs.barShow #bar" in body and
+      b"hideCursor" in body and b"showBarTemp" in body and
+      b"scheduleBarHide" in body and b"barPinned" in body and
+      b"setFsActive" in body and b"mouseOnBar" in body)
 check("ui video click never pauses",
       b"v.addEventListener('click'" not in body)
 check("ui wheel volume anywhere + persistence",

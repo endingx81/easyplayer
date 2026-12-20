@@ -1,5 +1,8 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.16: in fullscreen the control bar auto-hides (overlay on
+// the video; mouse move shows it, 2.5s idle hides it and the
+// cursor; paused/settings/menu/mouse-on-bar keeps it visible).
 // v1.1.13: playlist window narrow + docked right with magnet
 // (launcher side), caption-settings button shows a loading
 // spinner while the settings page opens.
@@ -92,6 +95,14 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     animation: sp 0.9s linear infinite; }
   @keyframes sp { to { transform: rotate(360deg); } }
   #bar { background: #111820; border-top: 1px solid #22303f; padding: 3px 8px 5px; }
+  /* Fullscreen: the bar becomes an overlay on the video and
+     auto-hides; mouse movement brings it back. Windowed mode
+     keeps it always visible in the normal layout. */
+  body.fs #bar { position: fixed; left: 0; right: 0; bottom: 0;
+    z-index: 35; transform: translateY(100%);
+    transition: transform .25s ease; }
+  body.fs.barShow #bar { transform: translateY(0); }
+  body.fs.hideCursor, body.fs.hideCursor * { cursor: none !important; }
   #seekRow { display: flex; align-items: center; gap: 8px; }
   #seek { flex: 1; accent-color: #2dd4bf; height: 16px; cursor: pointer; min-width: 60px; }
   .time { font-size: 12px; color: #9fb3c8; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -965,6 +976,7 @@ function openSettings() {
   $('assocChk').checked = assocOn;
   $('skipSel').value = String(skipSec);
   $('settingsMenu').classList.add('open');
+  showBarTemp();
 }
 function closeSettings() { $('settingsMenu').classList.remove('open'); }
 $('settingsMenuBtn').onclick = openSettings;
@@ -1132,9 +1144,50 @@ $('fsBtn').onclick = toggleFs;
 // off-screen), so no bubble appears. The API remains only as a
 // fallback if the launcher cannot find the player window.
 let fsActive = false, fsBusy = false;
+// Fullscreen control-bar auto-hide: the bar overlays the video,
+// mouse movement shows it, 2.5s without movement hides it (and
+// the cursor). It stays while paused, while settings/guide/a
+// menu is open, while the mouse is on the bar, or while seeking.
+let barTimer = null, mouseOnBar = false;
+function barPinned() {
+  return !fsActive || v.paused || !v.src || seeking || mouseOnBar ||
+    $('settingsMenu').classList.contains('open') ||
+    $('guide').classList.contains('open') ||
+    $('ctxMenu').classList.contains('open') ||
+    $('ccMenu').classList.contains('open');
+}
+function scheduleBarHide() {
+  clearTimeout(barTimer);
+  if (!fsActive) return;
+  barTimer = setTimeout(() => {
+    if (barPinned()) { scheduleBarHide(); return; }
+    document.body.classList.remove('barShow');
+    document.body.classList.add('hideCursor');
+  }, 2500);
+}
+function showBarTemp() {
+  document.body.classList.add('barShow');
+  document.body.classList.remove('hideCursor');
+  scheduleBarHide();
+}
+function setFsActive(on) {
+  fsActive = !!on;
+  document.body.classList.toggle('fs', fsActive);
+  if (fsActive) showBarTemp();
+  else {
+    clearTimeout(barTimer);
+    document.body.classList.remove('barShow', 'hideCursor');
+  }
+}
+window.addEventListener('mousemove', () => { if (fsActive) showBarTemp(); });
+window.addEventListener('pointerdown', () => { if (fsActive) showBarTemp(); }, true);
+$('bar').addEventListener('mouseenter', () => { mouseOnBar = true; showBarTemp(); });
+$('bar').addEventListener('mouseleave', () => { mouseOnBar = false; scheduleBarHide(); });
+v.addEventListener('pause', showBarTemp);
+v.addEventListener('play', scheduleBarHide);
 async function toggleFs() {
   if (document.fullscreenElement) {  // API fallback was used
-    fsActive = false;
+    setFsActive(false);
     document.exitFullscreen().catch(() => {});
     return;
   }
@@ -1148,7 +1201,7 @@ async function toggleFs() {
     });
     const j = await r.json();
     if (!j || !j.ok) throw new Error('toggle failed');
-    fsActive = !!j.fullscreen;
+    setFsActive(!!j.fullscreen);
   } catch (e) {
     if (!fsActive) $('stage').requestFullscreen().catch(() => {});
   } finally { fsBusy = false; }
@@ -1156,11 +1209,11 @@ async function toggleFs() {
 // After a page reload the launcher may still be in borderless
 // fullscreen; resync so Esc/drag behave correctly.
 fetch('fullscreen-state').then(r => r.json())
-  .then(j => { if (j && j.ok) fsActive = !!j.fullscreen; })
+  .then(j => { if (j && j.ok) setFsActive(!!j.fullscreen); })
   .catch(() => {});
 document.addEventListener('fullscreenchange', () => {
-  if (document.fullscreenElement) fsActive = true;
-  else if (!fsBusy) fsActive = false;
+  if (document.fullscreenElement) setFsActive(true);
+  else if (!fsBusy) setFsActive(false);
 });
 // Clicking the video never pauses. Spacebar is the only toggle.
 v.addEventListener('dblclick', toggleFs);
@@ -1286,6 +1339,7 @@ function openCtxMenu(x, y) {
   $('ctxSubCheck').textContent = subOn ? '✓' : '';
   const m = $('ctxMenu');
   m.classList.add('open');
+  showBarTemp();
   const w = m.offsetWidth, h = m.offsetHeight;
   m.style.left = Math.max(0, Math.min(x, innerWidth - w - 2)) + 'px';
   m.style.top = Math.max(0, Math.min(y, innerHeight - h - 2)) + 'px';

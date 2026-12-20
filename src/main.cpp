@@ -1,4 +1,6 @@
-// EasyPlayer v1.1.15
+// EasyPlayer v1.1.16
+// v1.1.16: fullscreen control bar auto-hides (page-side overlay;
+// mouse move shows it, idle hides it and the cursor).
 // v1.1.15: fullscreen no longer shows Chrome's "press Esc to exit"
 // bubble. The Fullscreen API (and F11/browser fullscreen too) always
 // shows that exit instruction; there is no flag/policy to hide it.
@@ -153,7 +155,7 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.15";
+static const wchar_t* kAppVersion = L"1.1.16";
 static bool g_magnetTest = false;  // --magnet-test: run magnet loop in selftest
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
