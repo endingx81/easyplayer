@@ -1,8 +1,10 @@
 bin/
 obj/
 dist/
+staging/
 *.dll
 ffmpeg.exe
 ffprobe.exe
+selftest.log
 *.user
 .vs/
