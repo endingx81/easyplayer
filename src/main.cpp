@@ -10,6 +10,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -31,8 +33,11 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.5";
+static const wchar_t* kAppVersion = L"2.0.6";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -274,13 +279,14 @@ struct Mpv {
         return out;
     }
     void SetProp(const char* name, const std::string& v) { if (h) set_prop(h, name, v.c_str()); }
-    void Cmd(std::vector<std::string> args) {
-        if (!h) return;
+    int CmdRet(std::vector<std::string> args) {
+        if (!h) return -1;
         std::vector<const char*> a;
         for (auto& s : args) a.push_back(s.c_str());
         a.push_back(nullptr);
-        command(h, a.data());
+        return command(h, a.data());
     }
+    void Cmd(std::vector<std::string> args) { CmdRet(args); }
     void Shutdown() {
         if (h) { destroy(h); h = nullptr; }
     }
@@ -550,6 +556,33 @@ static bool IsAudioFile(const std::wstring& path) {
     std::wstring e = FileExtLower(path);
     for (auto a : kAudioExts) if (e == a) return true;
     return false;
+}
+static bool IsMediaFile(const std::wstring& path) {
+    std::wstring e = FileExtLower(path);
+    for (auto a : kVideoExts) if (e == a) return true;
+    for (auto a : kAudioExts) if (e == a) return true;
+    return false;
+}
+// Media files directly inside a folder (not recursive), natural name
+// order (ep2 before ep10) for 폴더 열기 -> playlist.
+static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) {
+    std::vector<std::wstring> out;
+    std::wstring pattern = folder + L"\\*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (IsMediaFile(name)) out.push_back(folder + L"\\" + name);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  return StrCmpLogicalW(BaseName(a).c_str(),
+                                        BaseName(b).c_str()) < 0;
+              });
+    return out;
 }
 // Next playlist index at end of file; -1 = stop.
 static int NextIndexOnEof(int index, int count, int repeatMode) {
@@ -2728,6 +2761,7 @@ static void TogglePlay() {
         return;
     }
     bool paused = g_mpv.GetFlag("pause", false);
+    if (paused) g_eofHandled = false;  // playing again after 정지
     g_mpv.SetProp("pause", paused ? "no" : "yes");
     if (paused) {
         char j[128];
@@ -2758,6 +2792,10 @@ static void SeekRel(double delta) {
 }
 static void SetRate(double rate) {
     g_rate = rate;
+    // Menu/button rate changes are also the settings default rate, so
+    // the 재생 tab and the next launch show the same value.
+    g_set.defaultRate = rate;
+    SaveSettings();
     char b[64];
     snprintf(b, sizeof b, "%.3f", rate);
     g_mpv.SetProp("speed", b);
@@ -2943,11 +2981,16 @@ enum {
     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC,
     ID_MENU_PLAY = 2001, ID_MENU_BACK, ID_MENU_FWD, ID_MENU_PLAYLIST,
     ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CAPTION_TOGGLE,
-    ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301,
+    ID_MENU_OPEN, ID_MENU_OPEN_FOLDER, ID_MENU_STOP, ID_MENU_SCREENSHOT,
+    ID_MENU_MUTE, ID_MENU_INFO, ID_MENU_EXIT,
+    ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301, ID_MENU_SUB_OFF = 3302,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
-    ID_RECENT_BASE = 3400
+    ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
+    ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540
 };
-static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
+static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
+static const int kSubDelaySteps[] = {-500, -100, 0, 100, 500};  // 0 = 초기화
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
 static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
@@ -3139,10 +3182,117 @@ static void OpenSubtitleDialog() {
     RefreshTracks();
 }
 
-// ---------- menus ----------
+// ---------- menus (PotPlayer-style submenus, stage 2) ----------
+// Right-click menu: 열기/재생/영상/소리/자막/재생목록/설정/정보/종료.
+// Every item is wired to a real action; check marks show the current
+// state and menu changes write through to the same settings the
+// settings dialog edits (SaveSettings), so the two never disagree.
+static bool HasFileNow() {
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    return g_st.hasFile;
+}
+static void SetStatusNote(const std::wstring& note) {
+    g_statusNote = note;
+    g_statusNoteMs = NowMs();
+    if (g_main) RefreshUi();
+}
+static void ToggleMute() {
+    g_set.muted = !g_set.muted;
+    SaveSettings();
+    ApplyVolume();
+    if (g_main) RefreshUi();
+}
+// 정지: pause, back to the start, Chrome audio too. The saved resume
+// position is cleared so reopening the file also starts at the top.
+static void StopPlayback() {
+    std::wstring file;
+    bool hasFile;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; hasFile = g_st.hasFile; }
+    if (!hasFile) return;
+    g_pendingStart = false;
+    g_captionRestartDueMs = 0;
+    g_eofHandled = true;  // do not let the EOF handler advance the list
+    g_mpv.SetProp("pause", "yes");
+    g_mpv.Cmd({"seek", "0", "absolute+exact"});
+    BroadcastCmd("{\"cmd\":\"pause\"}");
+    BroadcastCmd("{\"cmd\":\"seek\",\"pos\":0}");
+    ClearResumePos(file);
+    g_set.lastPos = 0;
+    SaveSettings();
+    SetStatusNote(L"정지");
+}
+// 화면 캡처: current frame as PNG via mpv screenshot-to-file.
+// "subtitles" includes the embedded subtitle; if that fails (no VO,
+// e.g. selftest vo=null) retry with the raw video frame.
+static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath) {
+    if (!HasFileNow() || !g_mpv.h) return false;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[128];
+    swprintf(name, 128, L"EasyPlayer_%04d%02d%02d_%02d%02d%02d.png",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring path = dir + L"\\" + name;
+    for (int i = 2; FileExists(path) && i < 100; i++) {
+        wchar_t alt[160];
+        swprintf(alt, 160, L"EasyPlayer_%04d%02d%02d_%02d%02d%02d_%d.png",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                 st.wSecond, i);
+        path = dir + L"\\" + alt;
+    }
+    auto tryShot = [&](const char* flags) {
+        int r = g_mpv.CmdRet({"screenshot-to-file", WideToUtf8(path), flags});
+        if (r < 0) return false;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        return GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                                    &fad) &&
+               (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0);
+    };
+    if (tryShot("subtitles") || tryShot("video")) {
+        outPath = path;
+        return true;
+    }
+    DeleteFileW(path.c_str());
+    return false;
+}
+static void CaptureScreenshot() {
+    wchar_t pics[MAX_PATH] = {};
+    std::wstring dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_MYPICTURES, nullptr, 0,
+                                   pics)) &&
+        pics[0])
+        dir = pics;
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    std::wstring out;
+    if ((!dir.empty() && CaptureScreenshotTo(dir, out)) ||
+        (!file.empty() && CaptureScreenshotTo(DirName(file), out))) {
+        SetStatusNote(L"화면 캡처 저장: " + out);
+    } else {
+        SetStatusNote(L"화면 캡처 실패 (저장할 영상 프레임이 없습니다)");
+    }
+}
+static void OpenFolderDialog() {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = g_main;
+    bi.lpszTitle = L"폴더 열기 — 폴더 안 미디어 파일을 재생목록에 넣고 첫 파일을 재생합니다";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {};
+    bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok || !path[0]) return;
+    auto files = CollectFolderMedia(path);
+    if (files.empty()) {
+        SetStatusNote(L"폴더에 미디어 파일이 없습니다: " + std::wstring(path));
+        return;
+    }
+    LoadFiles(files);
+}
+
 static HMENU BuildSpeedMenu() {
     HMENU m = CreatePopupMenu();
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < kRateCount; i++) {
         wchar_t label[32];
         swprintf(label, 32, L"%.2gx", kRates[i]);
         UINT flags = MF_STRING | (std::fabs(g_rate - kRates[i]) < 0.001 ? MF_CHECKED : 0);
@@ -3163,6 +3313,7 @@ static HMENU BuildAudioMenu() {
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"오디오 트랙 없음");
     return m;
 }
+// CC button menu (main bar): embedded subtitle on/off + tracks + file.
 static HMENU BuildSubMenu() {
     RefreshTracks();
     HMENU m = CreatePopupMenu();
@@ -3178,12 +3329,194 @@ static HMENU BuildSubMenu() {
     }
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_MENU_SUB_FILE, L"자막 파일 불러오기…");
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_FILE, L"자막 파일 불러오기…");
+    return m;
+}
+static HMENU BuildRecentMenu() {
+    HMENU m = CreatePopupMenu();
+    if (!g_set.recentOn) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
+                    L"최근 파일 기록 꺼짐 (설정 > 일반)");
+    } else if (g_set.recent.empty()) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"최근 파일 없음");
+    } else {
+        for (size_t i = 0; i < g_set.recent.size() && i < 10; i++) {
+            bool exists = FileExists(g_set.recent[i]);
+            std::wstring label = BaseName(g_set.recent[i]);
+            if (!exists) label += L" (없음)";
+            AppendMenuW(m, MF_STRING | (exists ? 0 : MF_GRAYED),
+                        ID_RECENT_BASE + (int)i, label.c_str());
+        }
+    }
+    return m;
+}
+static HMENU BuildOpenMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_MENU_OPEN, L"파일 열기\tCtrl+O");
+    AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER, L"폴더 열기");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRecentMenu(), L"최근 파일");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_FILE, L"자막 파일 열기");
+    return m;
+}
+static HMENU BuildRepeatMenu() {
+    static const wchar_t* labels[] = {L"반복 없음 (목록 한 번 재생)",
+                                      L"한 파일 반복", L"전체 목록 반복"};
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 3; i++)
+        AppendMenuW(m, MF_STRING | (g_set.repeatMode == i ? MF_CHECKED : 0),
+                    ID_REPEAT_BASE + i, labels[i]);
+    return m;
+}
+static HMENU BuildPlayMenu() {
+    HMENU m = CreatePopupMenu();
+    bool hasFile = HasFileNow();
+    UINT fileFlags = MF_STRING | (hasFile ? 0 : MF_GRAYED);
+    bool paused = !hasFile || g_mpv.GetFlag("pause", false);
+    AppendMenuW(m, fileFlags, ID_MENU_PLAY,
+                paused ? L"재생\tSpace" : L"일시정지\tSpace");
+    AppendMenuW(m, fileFlags, ID_MENU_STOP, L"정지");
+    wchar_t back[64], fwd[64];
+    swprintf(back, 64, L"-%d초\t←", g_set.skipSec);
+    swprintf(fwd, 64, L"+%d초\t→", g_set.skipSec);
+    AppendMenuW(m, fileFlags, ID_MENU_BACK, back);
+    AppendMenuW(m, fileFlags, ID_MENU_FWD, fwd);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSpeedMenu(), L"배속");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRepeatMenu(), L"반복");
+    return m;
+}
+static HMENU BuildAspectMenu() {
+    static const wchar_t* labels[] = {L"원본 비율", L"16:9", L"4:3",
+                                      L"꽉 채우기 (늘리기)"};
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 4; i++)
+        AppendMenuW(m, MF_STRING | (g_set.aspectMode == i ? MF_CHECKED : 0),
+                    ID_ASPECT_BASE + i, labels[i]);
+    return m;
+}
+static HMENU BuildRotateMenu() {
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 4; i++) {
+        std::wstring label = std::to_wstring(i * 90) + L"도";
+        AppendMenuW(m, MF_STRING | (g_set.rotation == i * 90 ? MF_CHECKED : 0),
+                    ID_ROTATE_BASE + i, label.c_str());
+    }
+    return m;
+}
+static HMENU BuildVideoMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAspectMenu(), L"화면 비율");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRotateMenu(), L"회전");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_fullscreen ? MF_CHECKED : 0),
+                ID_MENU_FULL, L"전체화면\tEnter");
+    RefreshTracks();
+    bool hasVideo = false;
+    for (auto& t : g_tracks) if (t.type == "video") hasVideo = true;
+    AppendMenuW(m, MF_STRING | (HasFileNow() && hasVideo ? 0 : MF_GRAYED),
+                ID_MENU_SCREENSHOT, L"화면 캡처 (PNG 저장)");
+    return m;
+}
+static HMENU BuildSoundOutputMenu() {
+    static const wchar_t* labels[] = {
+        L"크롬에서 소리 (자막이 확실히 들음)",
+        L"플레이어에서 소리 (크롬 음소거)"};
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 2; i++)
+        AppendMenuW(m, MF_STRING | (g_set.soundOutput == i ? MF_CHECKED : 0),
+                    ID_SOUND_BASE + i, labels[i]);
+    return m;
+}
+static HMENU BuildSoundMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (g_set.muted ? MF_CHECKED : 0),
+                ID_MENU_MUTE, L"음소거\tM");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundOutputMenu(), L"소리 출력");
+    return m;
+}
+static HMENU BuildSubTrackMenu() {
+    RefreshTracks();
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (!g_set.ccOn ? MF_CHECKED : 0),
+                ID_MENU_SUB_OFF, L"끄기");
+    int idx = 0;
+    for (auto& t : g_tracks) {
+        if (t.type != "sub") continue;
+        AppendMenuW(m, MF_STRING | (t.selected && g_set.ccOn ? MF_CHECKED : 0),
+                    ID_SUB_BASE + idx, TrackLabel(t).c_str());
+        idx++;
+    }
+    if (idx == 0) {
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
+    }
+    return m;
+}
+static HMENU BuildSubDelayMenu() {
+    static const wchar_t* labels[] = {L"-0.5초", L"-0.1초", L"초기화 (0초)",
+                                      L"+0.1초", L"+0.5초"};
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < 5; i++) {
+        UINT flags = MF_STRING |
+            (kSubDelaySteps[i] == 0 && g_set.subDelayMs == 0 ? MF_CHECKED : 0);
+        AppendMenuW(m, flags, ID_SUBDELAY_BASE + i, labels[i]);
+    }
+    return m;
+}
+static HMENU BuildCaptionMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (g_set.ccOn ? MF_CHECKED : 0),
+                ID_MENU_CC_TOGGLE, L"내장 자막 켜기");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubTrackMenu(), L"내장 자막 트랙");
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_FILE, L"자막 파일 열기");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // Same toggle as the main-bar 번역 button (g_set.captionOn).
+    AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
+                ID_MENU_CAPTION_TOGGLE, L"크롬 자막 켜기");
+    wchar_t delayLabel[96];
+    swprintf(delayLabel, 96, L"자막 지연 (현재 %+.2f초)",
+             g_set.subDelayMs / 1000.0);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubDelayMenu(), delayLabel);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
+    return m;
+}
+static HMENU BuildPlaylistMenu() {
+    HMENU m = CreatePopupMenu();
+    bool open = g_playlistWnd && IsWindowVisible(g_playlistWnd);
+    AppendMenuW(m, MF_STRING | (open ? MF_CHECKED : 0),
+                ID_MENU_PLAYLIST, L"목록 창 열기/닫기");
+    std::wstring info = g_playlist.empty()
+        ? L"재생목록 비어 있음"
+        : L"재생목록 " + std::to_wstring(g_playlist.size()) + L"개";
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, info.c_str());
+    return m;
+}
+static HMENU BuildContextMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildOpenMenu(), L"열기");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlayMenu(), L"재생");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildVideoMenu(), L"영상");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundMenu(), L"소리");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildCaptionMenu(), L"자막");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlaylistMenu(), L"재생목록");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
+    AppendMenuW(m, MF_STRING, ID_MENU_INFO, L"정보");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_EXIT, L"종료");
     return m;
 }
 static void HandleMenuCommand(int id) {
-    if (id >= ID_SPEED_BASE && id < ID_SPEED_BASE + 7) {
+    if (id >= ID_SPEED_BASE && id < ID_SPEED_BASE + kRateCount) {
         SetRate(kRates[id - ID_SPEED_BASE]);
+        if (g_main) RefreshUi();
         return;
     }
     if (id >= ID_AUDIO_BASE && id < ID_AUDIO_BASE + 100) {
@@ -3204,19 +3537,68 @@ static void HandleMenuCommand(int id) {
     }
     if (id >= ID_RECENT_BASE && id < ID_RECENT_BASE + 10) {
         int idx = id - ID_RECENT_BASE;
-        if (idx < (int)g_set.recent.size())
+        if (idx < (int)g_set.recent.size() &&
+            FileExists(g_set.recent[idx]))
             LoadFiles({g_set.recent[idx]});
         return;
     }
+    if (id >= ID_REPEAT_BASE && id < ID_REPEAT_BASE + 3) {
+        g_set.repeatMode = id - ID_REPEAT_BASE;
+        SaveSettings();
+        return;
+    }
+    if (id >= ID_ASPECT_BASE && id < ID_ASPECT_BASE + 4) {
+        g_set.aspectMode = id - ID_ASPECT_BASE;
+        SaveSettings();
+        ApplyMpvSettings();
+        return;
+    }
+    if (id >= ID_ROTATE_BASE && id < ID_ROTATE_BASE + 4) {
+        g_set.rotation = (id - ID_ROTATE_BASE) * 90;
+        SaveSettings();
+        ApplyMpvSettings();
+        return;
+    }
+    if (id >= ID_SOUND_BASE && id < ID_SOUND_BASE + 2) {
+        g_set.soundOutput = id - ID_SOUND_BASE;
+        SaveSettings();
+        ApplyVolume();  // mpv mute + Chrome mute follow immediately
+        if (g_main) RefreshUi();
+        return;
+    }
+    if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 5) {
+        int step = kSubDelaySteps[id - ID_SUBDELAY_BASE];
+        g_set.subDelayMs = step == 0
+            ? 0
+            : std::clamp(g_set.subDelayMs + step, -5000, 5000);
+        SaveSettings();
+        ApplyMpvSettings();  // mpv sub-delay
+        wchar_t note[96];
+        swprintf(note, 96, L"자막 지연 %+.2f초", g_set.subDelayMs / 1000.0);
+        SetStatusNote(note);
+        return;
+    }
     switch (id) {
+    case ID_MENU_OPEN: OpenDialog(); break;
+    case ID_MENU_OPEN_FOLDER: OpenFolderDialog(); break;
     case ID_MENU_CC_TOGGLE: ToggleCc(); break;
+    case ID_MENU_SUB_OFF:
+        if (g_set.ccOn) ToggleCc();
+        break;
     case ID_MENU_SUB_FILE: OpenSubtitleDialog(); break;
     case ID_MENU_PLAY: TogglePlay(); break;
+    case ID_MENU_STOP: StopPlayback(); break;
     case ID_MENU_BACK: SeekRel(-g_set.skipSec); break;
     case ID_MENU_FWD: SeekRel(g_set.skipSec); break;
+    case ID_MENU_SCREENSHOT: CaptureScreenshot(); break;
+    case ID_MENU_MUTE: ToggleMute(); break;
     case ID_MENU_PLAYLIST: TogglePlaylistWindow(); break;
     case ID_MENU_FULL: SetFullscreen(!g_fullscreen); break;
     case ID_MENU_SETTINGS: OpenSettingsDialog(); break;
+    case ID_MENU_INFO: OpenSettingsDialog(9); break;  // 정보 tab
+    case ID_MENU_EXIT:
+        if (g_main) PostMessageW(g_main, WM_CLOSE, 0, 0);
+        break;
     case ID_MENU_CAPTION:
         OpenCaptionSettingsUi(nullptr);
         break;
@@ -3243,33 +3625,7 @@ static void ShowButtonMenu(HWND btn, HMENU menu) {
     ShowPopupMenu(menu, rc.left, rc.top);
 }
 static void ShowContextMenu(int x, int y) {
-    HMENU m = CreatePopupMenu();
-    bool paused = g_mpv.GetFlag("pause", false);
-    AppendMenuW(m, MF_STRING, ID_MENU_PLAY, paused ? L"재생\tSpace" : L"일시정지\tSpace");
-    wchar_t back[64], fwd[64];
-    swprintf(back, 64, L"-%d초\t←", g_set.skipSec);
-    swprintf(fwd, 64, L"+%d초\t→", g_set.skipSec);
-    AppendMenuW(m, MF_STRING, ID_MENU_BACK, back);
-    AppendMenuW(m, MF_STRING, ID_MENU_FWD, fwd);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSpeedMenu(), L"재생 속도");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubMenu(), L"내장 자막");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    if (g_set.recentOn && !g_set.recent.empty()) {
-        HMENU recent = CreatePopupMenu();
-        for (size_t i = 0; i < g_set.recent.size() && i < 10; i++)
-            AppendMenuW(recent, MF_STRING, ID_RECENT_BASE + (int)i,
-                        BaseName(g_set.recent[i]).c_str());
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)recent, L"최근 파일");
-    }
-    AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST, L"재생목록");
-    AppendMenuW(m, MF_STRING, ID_MENU_FULL, L"전체화면\tEnter");
-    AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
-                ID_MENU_CAPTION_TOGGLE, L"크롬 자막");
-    AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
-    AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
-    ShowPopupMenu(m, x, y);
+    ShowPopupMenu(BuildContextMenu(), x, y);
 }
 
 // ---------- playlist window (separate, docked, magnetic) ----------
@@ -3567,7 +3923,7 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     int skipSel = CtlSel(g_ctl.skip, 1);
     d.skipSec = skipSel == 0 ? 5 : (skipSel == 2 ? 30 : 10);
     int rateSel = CtlSel(g_ctl.rate, 2);
-    if (rateSel >= 0 && rateSel < 7) d.defaultRate = kRates[rateSel];
+    if (rateSel >= 0 && rateSel < kRateCount) d.defaultRate = kRates[rateSel];
     d.resumePos = CtlChecked(g_ctl.resume);
     d.repeatMode = CtlSel(g_ctl.repeat, d.repeatMode);
     d.aspectMode = CtlSel(g_ctl.aspect, d.aspectMode);
@@ -3775,8 +4131,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             y += 40;
             std::vector<const wchar_t*> rates;
             int rateSel = 2;
-            static wchar_t rateLabels[7][16];
-            for (int i = 0; i < 7; i++) {
+            static wchar_t rateLabels[8][16];
+            for (int i = 0; i < kRateCount; i++) {
                 swprintf(rateLabels[i], 16, L"%.2gx", kRates[i]);
                 rates.push_back(rateLabels[i]);
                 if (std::fabs(g_set.defaultRate - kRates[i]) < 0.001)
@@ -4575,11 +4931,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_AUDIO: ShowButtonMenu(GetDlgItem(hwnd, ID_AUDIO), BuildAudioMenu()); return 0;
         case ID_CC: ShowButtonMenu(g_btnCc, BuildSubMenu()); return 0;
         case ID_PLAYLIST: TogglePlaylistWindow(); break;
-        case ID_MUTE:
-            g_set.muted = !g_set.muted;
-            SaveSettings();
-            ApplyVolume();
-            break;
+        case ID_MUTE: ToggleMute(); break;
         case ID_UPDATE: OpenSettingsDialog(9); return 0;
         case ID_CAPTION_TOGGLE:
             ToggleChromeCaption();
@@ -4595,20 +4947,23 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         if (g_settingsOpen) return DefWindowProcW(hwnd, msg, wp, lp);
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         switch (wp) {
         case VK_SPACE: TogglePlay(); return 0;
         case VK_LEFT: SeekRel(-g_set.skipSec); return 0;
         case VK_RIGHT: SeekRel(g_set.skipSec); return 0;
         case VK_RETURN:
-        case 'F':
         case VK_F11: SetFullscreen(!g_fullscreen); return 0;
+        case 'F':
+            if (!ctrl && !alt) SetFullscreen(!g_fullscreen);
+            return 0;
         case VK_ESCAPE: if (g_fullscreen) SetFullscreen(false); return 0;
-        case 'O': OpenDialog(); return 0;
+        case 'O':  // Ctrl+O (menu) and plain O (existing) both open
+            if (!alt) OpenDialog();
+            return 0;
         case 'M':
-            g_set.muted = !g_set.muted;
-            SaveSettings();
-            ApplyVolume();
-            RefreshUi();
+            if (!ctrl && !alt) ToggleMute();
             return 0;
         }
         return 0;
@@ -4685,7 +5040,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.5", std::wstring(kAppVersion) == L"2.0.5",
+    all &= check("version is 2.0.6", std::wstring(kAppVersion) == L"2.0.6",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -4859,6 +5214,39 @@ static int RunSelfTest(const std::wstring& file) {
         RemoveDirectoryW(dir.c_str());
     }
 
+    // 폴더 열기: media files only, natural order, no recursion
+    {
+        std::wstring dir = L"D:\\tmp\\easyplayer_selftest_folder";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        SHCreateDirectoryExW(nullptr, (dir + L"\\sub").c_str(), nullptr);
+        auto touch = [&](const std::wstring& p) {
+            HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        };
+        touch(dir + L"\\ep10.mkv");
+        touch(dir + L"\\ep2.mp4");
+        touch(dir + L"\\song.mp3");
+        touch(dir + L"\\note.txt");
+        touch(dir + L"\\sub\\inner.mkv");
+        auto media = CollectFolderMedia(dir);
+        bool folderOk = media.size() == 3 &&
+                        BaseName(media[0]) == L"ep2.mp4" &&
+                        BaseName(media[1]) == L"ep10.mkv" &&
+                        BaseName(media[2]) == L"song.mp3" &&
+                        IsMediaFile(L"x.MKV") && IsMediaFile(L"x.flac") &&
+                        !IsMediaFile(L"x.srt") && !IsMediaFile(L"x.txt");
+        std::string detail;
+        for (auto& m : media) detail += WideToUtf8(BaseName(m)) + " ";
+        all &= check("folder open media collect (natural order)",
+                     folderOk, detail);
+        for (auto n : {L"ep10.mkv", L"ep2.mp4", L"song.mp3", L"note.txt"})
+            DeleteFileW((dir + L"\\" + n).c_str());
+        DeleteFileW((dir + L"\\sub\\inner.mkv").c_str());
+        RemoveDirectoryW((dir + L"\\sub").c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+
     std::wstring err;
     all &= check("libmpv load", g_mpv.LoadDll(err), WideToUtf8(err));
     if (g_mpv.dll) {
@@ -4944,6 +5332,237 @@ static int RunSelfTest(const std::wstring& file) {
         SetRate(1.5);
         all &= check("speed set", std::fabs(g_mpv.GetDouble("speed", 1) - 1.5) < 0.01);
         SetRate(1.0);
+        // ---- stage 2: context menu structure + check states ----
+        {
+            // External subtitle so the 자막 트랙 submenu has a real track.
+            std::wstring srt = L"D:\\tmp\\easyplayer_selftest.srt";
+            {
+                HANDLE f = CreateFileW(srt.c_str(), GENERIC_WRITE, 0,
+                                       nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                const char* body =
+                    "1\n00:00:00,000 --> 00:00:10,000\nselftest subtitle\n";
+                DWORD w = 0;
+                if (f != INVALID_HANDLE_VALUE) {
+                    WriteFile(f, body, (DWORD)strlen(body), &w, nullptr);
+                    CloseHandle(f);
+                }
+            }
+            g_set.ccOn = true;
+            g_mpv.Cmd({"sub-add", WideToUtf8(srt), "select"});
+            g_externalSubAdded = true;
+            Sleep(300);
+            RefreshTracks();
+            int subIdx = -1, subId = -1, audioId = -1;
+            bool hasVideo = false;
+            int si = 0;
+            for (auto& t : g_tracks) {
+                if (t.type == "video") hasVideo = true;
+                if (t.type == "audio" && audioId < 0) audioId = t.id;
+                if (t.type == "sub") {
+                    if (subIdx < 0) { subIdx = si; subId = t.id; }
+                    si++;
+                }
+            }
+            // Preset every checked state the menu must reflect.
+            g_set.repeatMode = 2; g_set.aspectMode = 1; g_set.rotation = 90;
+            g_set.soundOutput = 1; g_set.muted = true; g_set.ccOn = true;
+            g_set.captionOn = true; g_set.subDelayMs = 500;
+            g_set.recentOn = true; g_set.recent = {file};
+            g_set.skipSec = 10;
+            SaveSettings();
+            ApplyMpvSettings();
+            ApplyVolume();
+            struct MItem { int id; std::wstring text; UINT state; int depth; };
+            std::vector<MItem> items;
+            std::function<void(HMENU, int)> walk = [&](HMENU m, int depth) {
+                int n = GetMenuItemCount(m);
+                for (int i = 0; i < n; i++) {
+                    wchar_t buf[256] = {};
+                    GetMenuStringW(m, i, buf, 256, MF_BYPOSITION);
+                    items.push_back({(int)GetMenuItemID(m, i), buf,
+                                     GetMenuState(m, i, MF_BYPOSITION),
+                                     depth});
+                    HMENU sub = GetSubMenu(m, i);
+                    if (sub) walk(sub, depth + 1);
+                }
+            };
+            HMENU menu = BuildContextMenu();
+            walk(menu, 0);
+            DestroyMenu(menu);
+            auto findId = [&](int id) -> const MItem* {
+                for (auto& it : items) if (it.id == id) return &it;
+                return nullptr;
+            };
+            auto findText = [&](const wchar_t* part) -> const MItem* {
+                for (auto& it : items)
+                    if (it.text.find(part) != std::wstring::npos) return &it;
+                return nullptr;
+            };
+            std::wstring top;
+            for (auto& it : items)
+                if (it.depth == 0 && !it.text.empty()) top += it.text + L"|";
+            const MItem* open = findId(ID_MENU_OPEN);
+            const MItem* mute = findId(ID_MENU_MUTE);
+            const MItem* play = findId(ID_MENU_PLAY);
+            const MItem* back = findId(ID_MENU_BACK);
+            const MItem* shot = findId(ID_MENU_SCREENSHOT);
+            const MItem* recent = findId(ID_RECENT_BASE);
+            const MItem* delay = findText(L"자막 지연");
+            int speedChecked = 0, speedItems = 0;
+            for (int i = 0; i < kRateCount; i++) {
+                const MItem* it = findId(ID_SPEED_BASE + i);
+                if (it) {
+                    speedItems++;
+                    if (it->state & MF_CHECKED) speedChecked++;
+                }
+            }
+            auto checked = [&](int id) {
+                const MItem* it = findId(id);
+                return it && (it->state & MF_CHECKED);
+            };
+            bool structureOk =
+                top == L"열기|재생|영상|소리|자막|재생목록|설정…|정보|종료|" &&
+                open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
+                findId(ID_MENU_OPEN_FOLDER) && findId(ID_MENU_STOP) &&
+                findId(ID_MENU_INFO) && findId(ID_MENU_EXIT) &&
+                findId(ID_MENU_PLAYLIST) && findText(L"목록 창 열기/닫기") &&
+                mute && mute->text.find(L"\tM") != std::wstring::npos &&
+                checked(ID_MENU_MUTE) &&
+                play && play->text.find(L"Space") != std::wstring::npos &&
+                back && back->text.find(L"-10초") != std::wstring::npos &&
+                speedItems == 6 && speedChecked == 1 &&
+                checked(ID_SPEED_BASE + 2) &&  // 1.0x
+                checked(ID_REPEAT_BASE + 2) && checked(ID_ASPECT_BASE + 1) &&
+                checked(ID_ROTATE_BASE + 1) && checked(ID_SOUND_BASE + 1) &&
+                checked(ID_MENU_CC_TOGGLE) &&
+                checked(ID_MENU_CAPTION_TOGGLE) &&
+                !checked(ID_MENU_SUB_OFF) &&
+                checked(ID_AUDIO_BASE) &&
+                (subIdx < 0 || checked(ID_SUB_BASE + subIdx)) &&
+                recent && recent->text == BaseName(file) &&
+                delay && delay->text.find(L"+0.50초") != std::wstring::npos &&
+                shot && (!hasVideo || !(shot->state & MF_GRAYED));
+            char mb[512];
+            snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
+                     WideToUtf8(top).c_str(), items.size(), subIdx,
+                     hasVideo ? 1 : 0);
+            all &= check("context menu structure/checks (stage 2)",
+                         structureOk, mb);
+            // Recent off: submenu shows the disabled state, not stale files.
+            g_set.recentOn = false;
+            items.clear();
+            menu = BuildContextMenu();
+            walk(menu, 0);
+            DestroyMenu(menu);
+            const MItem* recentOff = findText(L"최근 파일 기록 꺼짐");
+            all &= check("recent menu disabled when recording off",
+                         recentOff && (recentOff->state & MF_GRAYED) &&
+                         !findId(ID_RECENT_BASE));
+            g_set.recentOn = true;
+
+            // ---- menu commands actually change state + settings ----
+            HandleMenuCommand(ID_SPEED_BASE + 4);  // 1.5x
+            bool speedOk = std::fabs(g_rate - 1.5) < 0.01 &&
+                           std::fabs(g_set.defaultRate - 1.5) < 0.01 &&
+                           std::fabs(g_mpv.GetDouble("speed", 1) - 1.5) < 0.01;
+            HandleMenuCommand(ID_SPEED_BASE + 2);  // back to 1.0x
+            HandleMenuCommand(ID_REPEAT_BASE + 1);
+            HandleMenuCommand(ID_ASPECT_BASE + 2);  // 4:3
+            std::string aspect43 = g_mpv.GetString("video-aspect-override");
+            HandleMenuCommand(ID_ROTATE_BASE + 2);  // 180
+            bool videoOk = g_set.repeatMode == 1 && g_set.aspectMode == 2 &&
+                           aspect43.find("1.333") != std::string::npos &&
+                           g_set.rotation == 180 &&
+                           std::fabs(g_mpv.GetDouble("video-rotate", -1) - 180) < 0.5;
+            HandleMenuCommand(ID_ASPECT_BASE + 0);
+            HandleMenuCommand(ID_ROTATE_BASE + 0);
+            HandleMenuCommand(ID_SOUND_BASE + 0);  // Chrome audible
+            bool soundOk = g_set.soundOutput == 0 && !ChromeMuted() &&
+                           g_mpv.GetFlag("mute", false);
+            HandleMenuCommand(ID_MENU_MUTE);  // was muted -> unmute
+            soundOk = soundOk && !g_set.muted;
+            HandleMenuCommand(ID_SUBDELAY_BASE + 4);  // 500 -> 1000
+            bool delayOk = g_set.subDelayMs == 1000 &&
+                           std::fabs(g_mpv.GetDouble("sub-delay", 0) - 1.0) < 0.01;
+            HandleMenuCommand(ID_SUBDELAY_BASE + 0);  // -> 500
+            HandleMenuCommand(ID_SUBDELAY_BASE + 2);  // 초기화
+            delayOk = delayOk && g_set.subDelayMs == 0 &&
+                      std::fabs(g_mpv.GetDouble("sub-delay", 9)) < 0.01 &&
+                      g_statusNote.find(L"자막 지연") != std::wstring::npos;
+            // Audio track select (Chrome follows via SendLoadCmd).
+            HandleMenuCommand(ID_AUDIO_BASE + 0);
+            bool audioOk = audioId < 0 ||
+                           g_mpv.GetString("aid") == std::to_string(audioId);
+            // Subtitle off / track select / CC toggle.
+            HandleMenuCommand(ID_MENU_SUB_OFF);
+            bool subOk = !g_set.ccOn && g_mpv.GetString("sid") == "no";
+            if (subIdx >= 0) {
+                HandleMenuCommand(ID_SUB_BASE + subIdx);
+                subOk = subOk && g_set.ccOn &&
+                        g_mpv.GetString("sid") == std::to_string(subId);
+            }
+            HandleMenuCommand(ID_MENU_CC_TOGGLE);
+            subOk = subOk && !g_set.ccOn;
+            HandleMenuCommand(ID_MENU_CC_TOGGLE);
+            subOk = subOk && g_set.ccOn;
+            // Screenshot PNG to D:\tmp (vo=null falls back to video frame).
+            std::wstring shotPath;
+            bool shotOk = CaptureScreenshotTo(L"D:\\tmp", shotPath);
+            if (shotOk) {
+                HANDLE f = CreateFileW(shotPath.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ, nullptr,
+                                       OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                unsigned char hdr[4] = {};
+                DWORD got = 0;
+                if (f != INVALID_HANDLE_VALUE) {
+                    ReadFile(f, hdr, 4, &got, nullptr);
+                    CloseHandle(f);
+                }
+                shotOk = got == 4 && hdr[0] == 0x89 && hdr[1] == 'P' &&
+                         hdr[2] == 'N' && hdr[3] == 'G';
+                DeleteFileW(shotPath.c_str());
+            }
+            // Stop -> paused at 0; play toggle resumes/pauses.
+            SeekTo(2.0);
+            if (g_mpv.GetFlag("pause", false)) TogglePlay();
+            Sleep(600);
+            double beforeStop = g_mpv.GetDouble("time-pos", 0);
+            HandleMenuCommand(ID_MENU_STOP);
+            Sleep(500);
+            double afterStop = g_mpv.GetDouble("time-pos", 99);
+            // First frame timestamp can be 0.5s in some files (mpg).
+            bool stopOk = beforeStop > 0.5 && g_mpv.GetFlag("pause", false) &&
+                          afterStop < 1.0 && afterStop < beforeStop - 2.0 &&
+                          g_statusNote == L"정지";
+            HandleMenuCommand(ID_MENU_PLAY);
+            bool playOk = !g_mpv.GetFlag("pause", true);
+            HandleMenuCommand(ID_MENU_PLAY);
+            playOk = playOk && g_mpv.GetFlag("pause", false);
+            // Menu changes persisted to the settings file.
+            LoadSettings();
+            bool persistOk = g_set.repeatMode == 1 && g_set.aspectMode == 0 &&
+                             g_set.rotation == 0 && g_set.soundOutput == 0 &&
+                             g_set.subDelayMs == 0 && !g_set.muted &&
+                             std::fabs(g_set.defaultRate - 1.0) < 0.01;
+            char cb[512];
+            snprintf(cb, sizeof cb,
+                     "speed=%d video=%d sound=%d delay=%d audio=%d sub=%d "
+                     "shot=%d stop=%d(%.2f->%.2f) play=%d persist=%d",
+                     speedOk, videoOk, soundOk, delayOk, audioOk, subOk,
+                     shotOk, stopOk, beforeStop, afterStop, playOk,
+                     persistOk);
+            all &= check("menu commands change state/settings (stage 2)",
+                         speedOk && videoOk && soundOk && delayOk && audioOk &&
+                         subOk && shotOk && stopOk && playOk && persistOk,
+                         cb);
+            DeleteFileW(srt.c_str());
+            g_set = Settings();
+            SaveSettings();
+            ApplyMpvSettings();
+            ApplyVolume();
+        }
     }
 
     {
@@ -4966,7 +5585,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.5\"") != std::string::npos &&
+                     st.find("\"version\":\"2.0.6\"") != std::string::npos &&
                      st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
                      st.find("\"captionOn\":true") != std::string::npos);
     }
@@ -5091,7 +5710,7 @@ static int RunSelfTest(const std::wstring& file) {
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.5", g_port);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.6", g_port);
         st = CheckUpdateSync(url, kAppVersion, info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
