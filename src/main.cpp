@@ -30,7 +30,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const wchar_t* kAppVersion = L"2.0.1";
+static const wchar_t* kAppVersion = L"2.0.2";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -290,7 +290,7 @@ struct Settings {
     double volume = 0.8;
     bool muted = false;
     int skipSec = 10;          // 5 / 10 / 30
-    int chromeWindowMode = 2;  // 0 show, 1 minimize, 2 hide (default hidden)
+    int chromeWindowMode = 2;  // 0 show, 1 minimize, 2 ghost-hide (default)
     int soundOutput = 0;       // 0 chrome audible, 1 native audible (chrome muted)
     bool ccOn = true;
     int fileAssoc = -1;        // -1 never chosen, 0 off, 1 on
@@ -363,6 +363,7 @@ struct State {
     bool chromePaused = true;
     long long chromeReportMs = 0;
     std::string chromeErr;
+    std::string chromeVis;  // document.visibilityState reported by audio page
     int corrections = 0;
     int audioFfIndex = -1;  // ffmpeg stream for chrome audio; -1 = default audio
 };
@@ -461,7 +462,7 @@ setInterval(() => {
     (au.error ? ' 오류코드=' + au.error.code : '') + (playErr ? '\n' + playErr : '');
   fetch('/report?token=' + encodeURIComponent(token), {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({pos: pos, paused: au.paused, loaded: loaded, err: playErr})
+    body: JSON.stringify({pos: pos, paused: au.paused, loaded: loaded, err: playErr, vis: document.visibilityState})
   }).catch(()=>{});
 }, 500);
 </script></body></html>)HTML";
@@ -643,6 +644,7 @@ static void HandleConn(SOCKET s) {
             g_st.chromePaused = JsonBool(body, "paused", g_st.chromePaused);
             g_st.chromeReportMs = NowMs();
             g_st.chromeErr = JsonStr(body, "err");
+            g_st.chromeVis = JsonStr(body, "vis");
             g_st.chromeConnected = true;
         }
         reply("{}");
@@ -662,16 +664,17 @@ static void HandleConn(SOCKET s) {
         std::string j;
         {
             std::lock_guard<std::mutex> lk(g_st.mu);
-            char b[640];
+            char b[768];
             snprintf(b, sizeof b,
                      "{\"hasFile\":%s,\"chromeConnected\":%s,\"chromePos\":%.3f,\"chromePaused\":%s,"
                      "\"chromeMuted\":%s,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
-                     "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\"}",
+                     "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\",\"chromeVis\":\"%s\"}",
                      g_st.hasFile ? "true" : "false", g_st.chromeConnected ? "true" : "false",
                      g_st.chromePos, g_st.chromePaused ? "true" : "false",
                      ChromeMuted() ? "true" : "false", g_set.volume, g_st.corrections,
                      g_mpv.GetDouble("time-pos", 0), g_mpv.GetFlag("pause", false) ? "true" : "false",
-                     g_playlist.size(), g_playIndex, WideToUtf8(kAppVersion).c_str());
+                     g_playlist.size(), g_playIndex, WideToUtf8(kAppVersion).c_str(),
+                     g_st.chromeVis.c_str());
             j = b;
         }
         reply(j);
@@ -834,18 +837,45 @@ static void SeedChromeProfile() {
         CloseHandle(f);
     }
 }
+// Chrome audio window handling.
+// Live Caption does not attach while the Chrome window has never been
+// visible (v2.0.0: SW_HIDE from launch -> audio plays, no bubble until
+// caption settings showed the window once). v2.0.1 showed the window
+// until first playback, which looked like an error flashing on screen
+// (user report). v2.0.2 keeps the window "visible" to Chrome but
+// invisible to the user: a layered window with alpha 0, tool-window
+// (no taskbar/Alt-Tab), click-through and topmost, at normal on-screen
+// coordinates. Measured 2026-12-20 with a temp profile:
+//  - on-screen window ghosted this way: visibilityState stays "visible"
+//  - window launched off-screen (-10000,-10000): visibilityState stays
+//    "hidden" even after moving it on-screen / activating it, so the
+//    window must be created on-screen and ghosted immediately
+//  - DwmSetWindowAttribute(DWMWA_CLOAK) on Chrome's window returns
+//    E_ACCESSDENIED (other process), so cloaking is not available
+//  - SetParent embedding was rejected: clipped child risks occlusion
+//    "hidden" and Chrome fights reparenting (focus/resize/DPI)
+static std::atomic<DWORD> g_chromePid{0};
+static std::atomic<HWND> g_chromeHwnd{nullptr};
+static std::atomic<bool> g_captionSettingsOpen{false};
+
 static bool LaunchChrome(std::wstring& err) {
     std::wstring chrome = FindChrome();
     if (chrome.empty()) { err = L"Google Chrome을 찾을 수 없음"; return false; }
     SeedChromeProfile();
     char url[256];
     snprintf(url, sizeof url, "http://127.0.0.1:%d/audio-page?token=%s", g_port, g_token.c_str());
+    // When the window will be ghost-hidden, create it tiny at the corner
+    // so nothing visible flashes before the ghost attributes land; it is
+    // resized to normal size (still alpha 0) right after. It must still
+    // be created on-screen or Chrome keeps the page "hidden" forever.
+    bool ghost = g_set.chromeWindowMode != 0 && !g_captionSettingsOpen;
     std::wstring cmd = L"\"" + chrome + L"\" --app=" + Utf8ToWide(url) +
         L" --user-data-dir=\"" + ChromeProfileDir() + L"\"" +
         L" --remote-debugging-port=0"
         L" --autoplay-policy=no-user-gesture-required"
-        L" --no-first-run --no-default-browser-check"
-        L" --window-size=560,420 --window-position=80,80";
+        L" --no-first-run --no-default-browser-check" +
+        (ghost ? L" --window-size=1,1 --window-position=0,0"
+               : L" --window-size=560,420 --window-position=80,80");
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -855,82 +885,164 @@ static bool LaunchChrome(std::wstring& err) {
         err = L"Chrome 실행 실패";
         return false;
     }
+    g_chromePid = pi.dwProcessId;
+    g_chromeHwnd = nullptr;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
 }
+static bool IsChromeWidget(HWND hwnd) {
+    // Exact match: Chrome_WidgetWin_0 is a hidden helper window of the
+    // same process; ghosting that one leaves the real window visible
+    // (measured 2026-12-20). The browser window is Chrome_WidgetWin_1.
+    wchar_t cls[128];
+    GetClassNameW(hwnd, cls, 128);
+    return wcscmp(cls, L"Chrome_WidgetWin_1") == 0;
+}
 static HWND FindChromeWindow() {
+    HWND cached = g_chromeHwnd.load();
+    if (cached && IsWindow(cached) && IsChromeWidget(cached)) return cached;
     struct Ctx { HWND found = nullptr; };
     Ctx ctx;
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = (Ctx*)lp;
         if (hwnd == g_main) return TRUE;
-        wchar_t title[256], cls[128];
+        wchar_t title[256];
         GetWindowTextW(hwnd, title, 256);
-        GetClassNameW(hwnd, cls, 128);
-        if (wcsstr(title, L"EasyPlayer 음성") && wcsstr(cls, L"Chrome_WidgetWin")) {
+        if (wcsstr(title, L"EasyPlayer 음성") && IsChromeWidget(hwnd)) {
             c->found = hwnd;
             return FALSE;
         }
         return TRUE;
     }, (LPARAM)&ctx);
+    if (ctx.found) g_chromeHwnd = ctx.found;
     return ctx.found;
+}
+// The window exists before the page title is set; find it by the Chrome
+// process id so the ghost attributes land before the first paint.
+static HWND FindChromeWindowEarly() {
+    HWND w = FindChromeWindow();
+    if (w) return w;
+    DWORD pid = g_chromePid.load();
+    if (!pid) return nullptr;
+    struct Ctx { DWORD pid; HWND found = nullptr; };
+    Ctx ctx{pid};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = (Ctx*)lp;
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(hwnd, &wpid);
+        if (wpid != c->pid || !IsChromeWidget(hwnd)) return TRUE;
+        if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE)) return TRUE;
+        RECT rc;
+        if (!GetWindowRect(hwnd, &rc)) return TRUE;
+        if (rc.right - rc.left < 1 || rc.bottom - rc.top < 1) return TRUE;
+        c->found = hwnd;
+        return FALSE;
+    }, (LPARAM)&ctx);
+    if (ctx.found) g_chromeHwnd = ctx.found;
+    return ctx.found;
+}
+static void MakeChromeGhost(HWND hwnd) {
+    auto applyAttrs = [&]() {
+        LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        ex &= ~WS_EX_APPWINDOW;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    };
+    applyAttrs();
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    // Tiny/off-screen creation rect: move to the normal spot (alpha is
+    // already 0, so this is not visible). Otherwise keep the user's spot.
+    bool tiny = w < 200 || h < 150;
+    bool offscreen = rc.right < 0 || rc.bottom < 0;
+    SetWindowPos(hwnd, HWND_TOPMOST,
+                 (tiny || offscreen) ? 80 : rc.left,
+                 (tiny || offscreen) ? 80 : rc.top,
+                 tiny ? 560 : w, tiny ? 420 : h,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // Chrome may reset the extended style when the window is shown;
+    // re-apply so tool-window/transparent/alpha stick.
+    applyAttrs();
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+static void MakeChromeNormal(HWND hwnd, bool foreground) {
+    // Restore opacity before dropping the layered style, otherwise the
+    // window would stay invisible in its normal state.
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    ex &= ~(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    if (rc.right - rc.left < 200 || rc.bottom - rc.top < 150)
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 80, 80, 560, 420,
+                     SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    else
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    ShowWindow(hwnd, SW_RESTORE);
+    if (foreground) SetForegroundWindow(hwnd);
 }
 static void ApplyChromeWindowMode() {
     HWND hwnd = FindChromeWindow();
+    if (!hwnd) hwnd = FindChromeWindowEarly();
     if (!hwnd) return;
-    if (g_set.chromeWindowMode == 0) {
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
+    if (g_captionSettingsOpen) {
+        MakeChromeNormal(hwnd, true);
+    } else if (g_set.chromeWindowMode == 0) {
+        MakeChromeNormal(hwnd, true);
     } else if (g_set.chromeWindowMode == 1) {
+        MakeChromeNormal(hwnd, false);
         ShowWindow(hwnd, SW_MINIMIZE);
     } else {
-        ShowWindow(hwnd, SW_HIDE);
+        MakeChromeGhost(hwnd);
     }
 }
-// The Chrome window appears a moment after launch; keep applying the
-// saved mode (default: hidden) until it shows up, so it does not sit
-// visible on the desktop.
-// Live Caption does not start while the Chrome window has never been
-// visible: with the window hidden from launch, audio plays but no
-// caption bubble appears until the user opens caption settings (which
-// shows the window) once (user report 2026-12-20, v2.0.0). So keep the
-// window visible until the first audio is actually playing, then apply
-// the saved mode (default hidden). If no file is opened, hide after a
-// grace period so the window does not sit on the desktop.
-static std::atomic<bool> g_chromeFirstPlaySeen{false};
+// While ghost-hidden, re-apply if Chrome reset the attributes (tab
+// switch, its own show/hide). Called from the main timer; no focus steal.
+static void EnsureChromeGhost() {
+    if (g_set.chromeWindowMode != 2 || g_captionSettingsOpen) return;
+    HWND hwnd = FindChromeWindow();
+    if (!hwnd) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+    bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
+                   (flags & LWA_ALPHA) && alpha == 0;
+    bool ok = layered &&
+              (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_TRANSPARENT) &&
+              !(ex & WS_EX_APPWINDOW) && (ex & WS_EX_TOPMOST);
+    if (!ok) MakeChromeGhost(hwnd);
+}
+// Menu / main-bar toggle: show <-> ghost-hide, persisted in settings.
+static void ToggleChromeWindow() {
+    g_set.chromeWindowMode = g_set.chromeWindowMode == 0 ? 2 : 0;
+    SaveSettings();
+    if (!g_captionSettingsOpen) ApplyChromeWindowMode();
+}
 static std::atomic<bool> g_chromeShowThread{false};
 static void ApplyChromeWindowModeSoon() {
     if (g_chromeShowThread.exchange(true)) return;
     std::thread([]() {
         struct Guard { ~Guard() { g_chromeShowThread = false; } } guard;
         HWND hwnd = nullptr;
-        for (int i = 0; i < 40 && g_running && !hwnd; i++) {
+        // Fast poll first: ghost attributes must land before first paint.
+        for (int i = 0; i < 600 && g_running && !hwnd; i++) {
+            hwnd = FindChromeWindowEarly();
+            if (!hwnd) Sleep(5);
+        }
+        for (int i = 0; i < 100 && g_running && !hwnd; i++) {
             hwnd = FindChromeWindow();
-            if (!hwnd) Sleep(250);
+            if (!hwnd) Sleep(100);
         }
         if (!hwnd) return;
-        if (g_set.chromeWindowMode == 0) { ApplyChromeWindowMode(); return; }
-        ShowWindow(hwnd, SW_RESTORE);
-        long long start = NowMs();
-        while (g_running && NowMs() - start < 30000) {
-            bool hasFile, paused; double pos; long long reportMs;
-            {
-                std::lock_guard<std::mutex> lk(g_st.mu);
-                hasFile = g_st.hasFile; paused = g_st.chromePaused;
-                pos = g_st.chromePos; reportMs = g_st.chromeReportMs;
-            }
-            if (hasFile && !paused && pos > 0.2 && NowMs() - reportMs < 2000) {
-                g_chromeFirstPlaySeen = true;
-                Sleep(1500);  // let the caption engine attach while visible
-                break;
-            }
-            if (!hasFile && NowMs() - start > 8000) break;
-            Sleep(250);
-        }
         ApplyChromeWindowMode();
-        Sleep(800);
-        ApplyChromeWindowMode();
+        Sleep(300);
+        ApplyChromeWindowMode();  // Chrome may reset styles during startup
     }).detach();
 }
 
@@ -1448,11 +1560,10 @@ static void LoadFileAt(int index) {
     snprintf(rb, sizeof rb, "%.3f", g_rate);
     g_mpv.SetProp("speed", rb);
     SendLoadCmd(0, true);
-    // First playback of the session: keep the Chrome window visible
-    // until audio is actually playing so Live Caption attaches, then
-    // ApplyChromeWindowModeSoon hides it again.
-    if (!g_chromeFirstPlaySeen && g_set.chromeWindowMode != 0)
-        ApplyChromeWindowModeSoon();
+    // Ghost-hidden window is "visible" to Chrome from the start, so
+    // Live Caption attaches without ever showing the window. Just make
+    // sure the ghost attributes are still in place.
+    EnsureChromeGhost();
     g_pendingStart = true;
     g_pendingStartMs = NowMs();
     g_lastCorrectionMs = NowMs();
@@ -1653,16 +1764,16 @@ static void SyncTick() {
 // ---------- UI ----------
 enum {
     ID_OPEN = 1001, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
-    ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS,
+    ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS, ID_CHROME_WIN,
     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME,
     ID_MENU_PLAY = 2001, ID_MENU_BACK, ID_MENU_FWD, ID_MENU_PLAYLIST,
-    ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION,
+    ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CHROME_WIN,
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
-static HWND g_btnMute = nullptr, g_btnUpdate = nullptr;
+static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnChromeWin = nullptr;
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
 static HWND g_tooltip = nullptr;
 static bool g_fullscreen = false;
@@ -1679,6 +1790,7 @@ static HFONT g_font = nullptr;
 static HFONT g_iconFont = nullptr;
 
 static void OpenSettingsDialog();       // fwd
+static void OpenCaptionSettingsUi(HWND owner);  // fwd
 static void TogglePlaylistWindow();     // fwd
 static void DockPlaylistToMain();       // fwd
 static HWND g_playlistWnd = nullptr;
@@ -1720,10 +1832,11 @@ static void Layout() {
     btn(GetDlgItem(g_main, ID_BACK), 36);
     btn(GetDlgItem(g_main, ID_FWD), 36);
     // right group, anchored to the right edge:
-    // speed, audio, CC, playlist, mute, volume(84px), update?, fullscreen, settings
+    // speed, audio, CC, playlist, mute, volume(84px), update?,
+    // chrome window toggle, fullscreen, settings
     bool upd = UpdateButtonVisible();
     int rightW = 52 + 4 + 36 + 4 + 44 + 4 + 36 + 4 + 32 + 4 + 84 + 4 +
-                 (upd ? 36 + 4 : 0) + 36 + 4 + 36;
+                 (upd ? 36 + 4 : 0) + 36 + 4 + 36 + 4 + 36;
     int rx = std::max(x + 8, w - 8 - rightW);
     auto rbtn = [&](HWND c, int cw) { mv(c, rx, by, cw, bh); rx += cw + 4; };
     rbtn(g_btnSpeed, 52);
@@ -1738,12 +1851,13 @@ static void Layout() {
         ShowWindow(g_btnUpdate, (g_barVisible && upd) ? SW_SHOW : SW_HIDE);
         if (upd) rx += 36 + 4;
     }
+    rbtn(g_btnChromeWin, 36);
     rbtn(GetDlgItem(g_main, ID_FULL), 36);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 36);
     if (g_status) mv(g_status, 8, 66, std::max(50, w - 16), 20);
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
-                 ID_PLAYLIST, ID_MUTE, ID_FULL, ID_SETTINGS, ID_SEEK, ID_VOL,
-                 ID_STATUS, ID_TIME};
+                 ID_PLAYLIST, ID_MUTE, ID_CHROME_WIN, ID_FULL, ID_SETTINGS,
+                 ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
         if (c) ShowWindow(c, g_barVisible ? SW_SHOW : SW_HIDE);
@@ -1908,16 +2022,12 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_PLAYLIST: TogglePlaylistWindow(); break;
     case ID_MENU_FULL: SetFullscreen(!g_fullscreen); break;
     case ID_MENU_SETTINGS: OpenSettingsDialog(); break;
-    case ID_MENU_CAPTION: {
-        // Caption settings live in the settings dialog flow; open it
-        // directly here too (same DevTools path).
-        std::thread([]() {
-            HWND chrome = FindChromeWindow();
-            if (chrome) { ShowWindow(chrome, SW_RESTORE); SetForegroundWindow(chrome); }
-            OpenCaptionSettings();
-        }).detach();
+    case ID_MENU_CAPTION:
+        OpenCaptionSettingsUi(nullptr);
         break;
-    }
+    case ID_MENU_CHROME_WIN:
+        ToggleChromeWindow();
+        break;
     }
 }
 static void ShowPopupMenu(HMENU menu, int x, int y) {
@@ -1930,7 +2040,9 @@ static void ShowPopupMenu(HMENU menu, int x, int y) {
     g_menuOpen = false;
     g_lastMouseMs = NowMs();
     if (cmd) HandleMenuCommand(cmd);
-    SetFocus(g_main);
+    // Showing the Chrome window keeps it in front; otherwise focus main.
+    if (!(cmd == ID_MENU_CHROME_WIN && g_set.chromeWindowMode == 0))
+        SetFocus(g_main);
 }
 static void ShowButtonMenu(HWND btn, HMENU menu) {
     RECT rc;
@@ -1954,6 +2066,8 @@ static void ShowContextMenu(int x, int y) {
     AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST, L"재생목록");
     AppendMenuW(m, MF_STRING, ID_MENU_FULL, L"전체화면\tEnter");
     AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"자막 설정 열기");
+    AppendMenuW(m, MF_STRING | (g_set.chromeWindowMode == 0 ? MF_CHECKED : 0),
+                ID_MENU_CHROME_WIN, L"크롬 창 보이기");
     AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
     ShowPopupMenu(m, x, y);
 }
@@ -2137,13 +2251,11 @@ static void RefreshSettingsUpdate() {
 }
 static void OpenCaptionSettingsUi(HWND owner) {
     if (g_captionOpening.exchange(true)) return;
-    // Show the Chrome window so the user sees the page; the saved
-    // window mode is restored once the settings tab is closed.
-    HWND chrome = FindChromeWindow();
-    if (chrome) {
-        ShowWindow(chrome, SW_RESTORE);
-        SetForegroundWindow(chrome);
-    }
+    // Show the Chrome window as a normal window so the user sees the
+    // page; when the settings tab closes it returns to the toggle
+    // state (shown / minimized / ghost-hidden).
+    g_captionSettingsOpen = true;
+    ApplyChromeWindowMode();
     if (g_setCaption) {
         SetWindowTextW(g_setCaption, L"자막 설정 여는 중…");
         EnableWindow(g_setCaption, FALSE);
@@ -2152,14 +2264,14 @@ static void OpenCaptionSettingsUi(HWND owner) {
         bool ok = OpenCaptionSettings();
         if (owner) PostMessageW(owner, WM_APP_CAPTION_DONE, ok ? 1 : 0, 0);
         if (ok) {
-            // When the settings tab closes, put the Chrome window back
-            // to the saved mode (default hidden).
+            ApplyChromeWindowMode();  // in case Chrome was relaunched
             for (int i = 0; i < 300 && g_running; i++) {
                 Sleep(2000);
                 if (!CaptionSettingsTabOpen()) break;
             }
-            if (g_main) PostMessageW(g_main, WM_APP_REAPPLY_CHROME, 0, 0);
         }
+        g_captionSettingsOpen = false;
+        if (g_main) PostMessageW(g_main, WM_APP_REAPPLY_CHROME, 0, 0);
     }).detach();
 }
 
@@ -2193,7 +2305,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_setChromeWin = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 130, 98, 160, 120, SID_CHROME_WIN);
         SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"표시");
         SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"최소화");
-        SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"숨김");
+        SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"숨김 (투명)");
         SendMessageW(g_setChromeWin, CB_SETCURSEL, g_set.chromeWindowMode, 0);
         // 자막 group
         mk(L"BUTTON", L"실시간 자막", BS_GROUPBOX, 12, 138, 436, 76, 0);
@@ -2329,6 +2441,9 @@ static void RefreshUi() {
         SetWindowTextW(g_btnCc, g_set.ccOn ? L"[CC]" : L"CC");
     }
     if (g_btnMute) SetWindowTextW(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
+    if (g_btnChromeWin)
+        SetWindowTextW(g_btnChromeWin,
+                       g_set.chromeWindowMode == 0 ? L"[👁]" : L"👁");
     if (g_time) {
         std::string t = FmtTime(pos) + " / " + FmtTime(dur);
         SetWindowTextW(g_time, Utf8ToWide(t).c_str());
@@ -2340,12 +2455,13 @@ static void RefreshUi() {
     if (g_status) {
         bool hasFile, connected, chromePaused;
         double chromePos; int corrections;
-        std::string cerr;
+        std::string cerr, cvis;
         {
             std::lock_guard<std::mutex> lk(g_st.mu);
             hasFile = g_st.hasFile; connected = g_st.chromeConnected;
             chromePos = g_st.chromePos; chromePaused = g_st.chromePaused;
             corrections = g_st.corrections; cerr = g_st.chromeErr;
+            cvis = g_st.chromeVis;
         }
         std::wstring s;
         if (!hasFile) {
@@ -2358,6 +2474,8 @@ static void RefreshUi() {
             s += connected ? (chromePaused ? L" / 크롬 일시정지" : L" / 크롬 재생 중")
                            : L" / 크롬 연결 안 됨";
             s += ChromeMuted() ? L" / 플레이어 소리" : L" / 크롬 소리";
+            if (!cvis.empty() && cvis != "visible")
+                s += L" / 크롬 창 " + Utf8ToWide(cvis);
             if (!cerr.empty()) s += L" / " + Utf8ToWide(cerr);
         }
         SetWindowTextW(g_status, s.c_str());
@@ -2494,6 +2612,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnMute = mkBtn(ID_MUTE, L"🔊", L"음소거");
         g_btnUpdate = mkBtn(ID_UPDATE, L"⬆", L"새 버전 있음 — 업데이트");
         ShowWindow(g_btnUpdate, SW_HIDE);
+        g_btnChromeWin = mkBtn(ID_CHROME_WIN, L"👁", L"크롬 창 보이기/숨기기");
         mkBtn(ID_FULL, L"⛶", L"전체화면 (Enter/F)");
         mkBtn(ID_SETTINGS, L"⚙", L"설정");
         g_seek = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
@@ -2535,6 +2654,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER: {
         SyncTick();
         SubclassVideoChildren();
+        EnsureChromeGhost();
         RefreshUi();
         if (g_fullscreen && g_barVisible && !g_menuOpen && !g_settingsOpen &&
             !g_mpv.GetFlag("pause", false) && NowMs() - g_lastMouseMs > 2500) {
@@ -2623,6 +2743,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ApplyVolume();
             break;
         case ID_UPDATE: OpenSettingsDialog(); return 0;
+        case ID_CHROME_WIN:
+            ToggleChromeWindow();
+            RefreshUi();
+            if (g_set.chromeWindowMode != 0) SetFocus(hwnd);
+            return 0;
         case ID_FULL: SetFullscreen(!g_fullscreen); break;
         case ID_SETTINGS: OpenSettingsDialog(); return 0;
         default: HandleMenuCommand(id); break;
@@ -2719,7 +2844,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.1", std::wstring(kAppVersion) == L"2.0.1",
+    all &= check("version is 2.0.2", std::wstring(kAppVersion) == L"2.0.2",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -2823,7 +2948,7 @@ static int RunSelfTest(const std::wstring& file) {
         all &= check("bad token rejected", r403.find("403") != std::string::npos);
     }
     {
-        std::string body = "{\"pos\":3.25,\"paused\":false,\"loaded\":true}";
+        std::string body = "{\"pos\":3.25,\"paused\":false,\"loaded\":true,\"vis\":\"visible\"}";
         std::string req = "POST /report?token=" + g_token +
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
@@ -2832,7 +2957,8 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.1\"") != std::string::npos);
+                     st.find("\"version\":\"2.0.2\"") != std::string::npos &&
+                     st.find("\"chromeVis\":\"visible\"") != std::string::npos);
     }
     // single-instance /open forwarding (selftest records the playlist)
     {
@@ -2872,18 +2998,18 @@ static int RunSelfTest(const std::wstring& file) {
         wchar_t url[256];
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
         AiOpenUpdater::ProgramUpdateInfo info;
-        auto st = CheckUpdateSync(url, L"2.0.1", info);
+        auto st = CheckUpdateSync(url, L"2.0.2", info);
         all &= check("update check detects newer (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.1", g_port);
-        st = CheckUpdateSync(url, L"2.0.1", info);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.2", g_port);
+        st = CheckUpdateSync(url, L"2.0.2", info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
         // hash mismatch must refuse (fake setup bytes, zero hash)
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
-        CheckUpdateSync(url, L"2.0.1", info);
+        CheckUpdateSync(url, L"2.0.2", info);
         std::wstring tempFile;
         int r = DownloadAndVerifyUpdate(info, tempFile);
         all &= check("update hash mismatch refused + file deleted",
