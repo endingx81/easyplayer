@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.14 selftest verification (no GUI)
+# EasyPlayer v1.1.15 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -165,6 +165,15 @@ check("ui enter fullscreen toggle with native guards",
       "Enter/F 전체화면".encode() in body and
       'title="전체화면 (Enter/F)"'.encode() in body and
       '<span class="ctxKey">Enter</span>'.encode() in body)
+# v1.1.15: fullscreen is borderless window resizing via the
+# launcher (no Chrome "press Esc" bubble; F11/API fullscreen both
+# show it). Page must call toggle-fullscreen and track fsActive;
+# Esc exits it only when no menu/settings is open; F11 toggles it.
+check("ui borderless fullscreen via launcher",
+      b"toggle-fullscreen" in body and b"fsActive" in body and
+      b"if (!anyOpen && fsActive) toggleFs();" in body and
+      b"k === 'f11'" in body and
+      b"$('stage').requestFullscreen()" in body)  # API fallback only
 check("ui video click never pauses",
       b"v.addEventListener('click'" not in body)
 check("ui wheel volume anywhere + persistence",
@@ -328,6 +337,12 @@ check("move-window delta endpoint",
       "moved" in _mv, _mv)
 st, _, body = req("/move-window")
 check("move-window GET 405", st == 405)
+st, _, body = req("/toggle-fullscreen", method="POST",
+                  data=b'{"iw":884,"ih":611,"ow":900,"oh":650,"dpr":1}')
+check("toggle-fullscreen endpoint (selftest no window)",
+      st == 200 and b'"selftest":true' in body)
+st, _, body = req("/toggle-fullscreen")
+check("toggle-fullscreen GET 405", st == 405)
 
 # direct range + security regressions
 st, hdr, body = req("/media/0", headers={"Range": "bytes=100-199"})

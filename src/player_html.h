@@ -1124,10 +1124,44 @@ function onWheelVolume(e) {
 window.addEventListener('wheel', onWheelVolume,
                         { passive: false, capture: true });
 $('fsBtn').onclick = toggleFs;
-function toggleFs() {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else $('stage').requestFullscreen().catch(() => {});
+// Fullscreen is borderless window resizing by the launcher, NOT
+// the Fullscreen API: Chrome always shows its "press Esc to exit"
+// bubble for API fullscreen and for F11/browser fullscreen alike,
+// with no way to hide it. In borderless mode Chrome is in a normal
+// window state (viewport exactly fills the monitor, title bar
+// off-screen), so no bubble appears. The API remains only as a
+// fallback if the launcher cannot find the player window.
+let fsActive = false, fsBusy = false;
+async function toggleFs() {
+  if (document.fullscreenElement) {  // API fallback was used
+    fsActive = false;
+    document.exitFullscreen().catch(() => {});
+    return;
+  }
+  if (fsBusy) return;
+  fsBusy = true;
+  try {
+    const r = await fetch('toggle-fullscreen', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ iw: innerWidth, ih: innerHeight,
+        ow: outerWidth, oh: outerHeight, dpr: devicePixelRatio || 1 })
+    });
+    const j = await r.json();
+    if (!j || !j.ok) throw new Error('toggle failed');
+    fsActive = !!j.fullscreen;
+  } catch (e) {
+    if (!fsActive) $('stage').requestFullscreen().catch(() => {});
+  } finally { fsBusy = false; }
 }
+// After a page reload the launcher may still be in borderless
+// fullscreen; resync so Esc/drag behave correctly.
+fetch('fullscreen-state').then(r => r.json())
+  .then(j => { if (j && j.ok) fsActive = !!j.fullscreen; })
+  .catch(() => {});
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement) fsActive = true;
+  else if (!fsBusy) fsActive = false;
+});
 // Clicking the video never pauses. Spacebar is the only toggle.
 v.addEventListener('dblclick', toggleFs);
 
@@ -1150,7 +1184,7 @@ v.addEventListener('dblclick', toggleFs);
     }).catch(() => {}).finally(() => { sending = false; flushMove(); });
   };
   stageEl.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || document.fullscreenElement) return;
+    if (e.button !== 0 || fsActive) return;
     const t = e.target;
     if (t.closest && t.closest(
         '#guide, #settingsMenu, #ctxMenu, #ccMenu, button, select, input, a'))
@@ -1206,7 +1240,15 @@ document.addEventListener('keydown', e => {
   const k = e.key.toLowerCase();
   const menuOpen = $('settingsMenu').classList.contains('open') ||
                    $('guide').classList.contains('open');
-  if (k === 'escape') { closeCtxMenu(); closeCcMenu(); closeSettings(); $('guide').classList.remove('open'); return; }
+  if (k === 'f11') { e.preventDefault(); if (!e.repeat) toggleFs(); return; }
+  if (k === 'escape') {
+    const anyOpen = menuOpen || $('ctxMenu').classList.contains('open') ||
+                    $('ccMenu').classList.contains('open');
+    closeCtxMenu(); closeCcMenu(); closeSettings();
+    $('guide').classList.remove('open');
+    if (!anyOpen && fsActive) toggleFs();
+    return;
+  }
   // Inside the settings menu, let focused controls behave natively
   // (arrows change the select/slider, space presses the button).
   if (menuOpen && t && (t.tagName === 'SELECT' || t.tagName === 'INPUT' ||

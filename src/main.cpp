@@ -1,4 +1,15 @@
-// EasyPlayer v1.1.14
+// EasyPlayer v1.1.15
+// v1.1.15: fullscreen no longer shows Chrome's "press Esc to exit"
+// bubble. The Fullscreen API (and F11/browser fullscreen too) always
+// shows that exit instruction; there is no flag/policy to hide it.
+// Instead the launcher resizes the Chrome --app window so the page
+// viewport exactly fills the monitor with the title bar pushed
+// off-screen (borderless). Chrome is not in a fullscreen state, so
+// no bubble appears. SWP_NOSENDCHANGING is required: Chrome clamps
+// the window height to screen+20px in WM_WINDOWPOSCHANGING, which
+// left a strip uncovered (measured 2026-12-20 on the user's PC:
+// viewport exactly 1024x768 on a 1024x768 screen, fs=false, exact
+// restore). Enter/F/button/double-click/Esc/F11 all toggle this.
 // v1.1.14: Enter toggles fullscreen on the player surface (native
 // Enter still wins in settings/menus and on focused buttons/selects;
 // key repeat does not strobe). F/button/double-click/Esc unchanged.
@@ -142,7 +153,7 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.14";
+static const wchar_t* kAppVersion = L"1.1.15";
 static bool g_magnetTest = false;  // --magnet-test: run magnet loop in selftest
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
@@ -1007,6 +1018,17 @@ static std::string MagnetStateJson() {
     return std::string("{\"ok\":true,\"dock\":\"") + dock +
            "\",\"playlistWidth\":" + std::to_string(kPlaylistWidth) + "}";
 }
+// Borderless fullscreen state (v1.1.15), guarded by g_magnet.m.
+// The saved placement restores the exact pre-fullscreen window
+// (including maximized), and the saved dock side re-attaches the
+// playlist window on exit.
+struct BorderlessFsState {
+    bool active = false;
+    HWND hwnd = nullptr;
+    WINDOWPLACEMENT saved{};
+    DockSide savedDock = DockSide::None;
+};
+static BorderlessFsState g_fs;
 // Dragging the video moves the window like a title bar. The page
 // sends pointer deltas; only the launcher can move the Chrome
 // --app window (window.moveTo is a no-op there). A docked
@@ -1017,6 +1039,7 @@ static bool MovePlayerWindow(int dx, int dy) {
     RefreshMagnetWindowsLocked();
     HWND hwnd = g_magnet.main;
     if (!hwnd || IsZoomed(hwnd) || IsIconic(hwnd)) return false;
+    if (g_fs.active) return false;  // borderless fullscreen: no drag
     RECT rc{};
     if (!GetWindowRect(hwnd, &rc)) return false;
     if (!SetWindowPos(hwnd, nullptr, rc.left + dx, rc.top + dy, 0, 0,
@@ -1033,6 +1056,111 @@ static bool MovePlayerWindow(int dx, int dy) {
         g_magnet.hasLast = true;
     }
     return true;
+}
+
+// Borderless fullscreen toggle (v1.1.15). Chrome shows the
+// "press Esc to exit full screen" bubble for both tab fullscreen
+// (Fullscreen API) and browser fullscreen (F11) -- the user
+// confirmed F11 shows it too, and Chromium only suppresses it in
+// kiosk/app mode. So instead the launcher grows the Chrome --app
+// window until the page viewport exactly fills the monitor: the
+// title bar and resize borders land off-screen. Chrome stays in a
+// normal window state, so no exit bubble is ever shown, and the
+// Live Caption bubble floats as usual. The page reports its
+// inner/outer sizes; the difference is the Chrome frame (title bar
+// on top, uniform resize borders on the sides/bottom -- measured:
+// outer-inner 16x39 at dpr 1, client inset 8px sides, title 31px).
+// SWP_NOSENDCHANGING is essential: without it Chrome clamps the
+// height in WM_WINDOWPOSCHANGING (screen+20px) and a strip at the
+// bottom stays uncovered. Returns false when no player window is
+// found (page then falls back to the Fullscreen API).
+static bool ToggleBorderlessFullscreen(double iw, double ih, double ow,
+                                       double oh, double dpr,
+                                       bool& nowFullscreen) {
+    std::lock_guard<std::mutex> lk(g_magnet.m);
+    RefreshMagnetWindowsLocked();
+    if (g_fs.active) {
+        HWND hwnd = (g_fs.hwnd && IsWindow(g_fs.hwnd)) ? g_fs.hwnd
+                                                        : g_magnet.main;
+        DockSide dock = g_fs.savedDock;
+        WINDOWPLACEMENT saved = g_fs.saved;
+        g_fs.active = false;
+        g_fs.hwnd = nullptr;
+        g_fs.savedDock = DockSide::None;
+        nowFullscreen = false;
+        if (!hwnd) return true;
+        SetWindowPlacement(hwnd, &saved);
+        BringWindowToFront(hwnd);
+        // Re-attach the playlist window if it was docked before.
+        RefreshMagnetWindowsLocked();
+        if (dock != DockSide::None && g_magnet.pl)
+            DockPlaylistLocked(dock, false);
+        return true;
+    }
+    HWND hwnd = g_magnet.main;
+    nowFullscreen = false;
+    if (!hwnd || IsIconic(hwnd)) return false;
+    if (dpr <= 0 || dpr > 4) dpr = 1;
+    int side = (int)std::lround((ow - iw) * dpr / 2.0);
+    int chromeH = (int)std::lround((oh - ih) * dpr);
+    side = std::max(0, std::min(32, side));
+    int title = std::max(0, std::min(80, chromeH - side));
+    RECT work{}, monitor{};
+    WorkAreaFor(hwnd, work, monitor);
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(hwnd, &wp)) return false;
+    g_fs.saved = wp;
+    g_fs.savedDock = g_magnet.dock;
+    g_fs.hwnd = hwnd;
+    // HWND_TOP (not TOPMOST): covering the whole monitor makes the
+    // taskbar drop behind, while the Live Caption bubble and the
+    // playlist window can still float above.
+    if (!SetWindowPos(hwnd, HWND_TOP, (int)monitor.left - side,
+                      (int)monitor.top - title,
+                      RectW(monitor) + 2 * side,
+                      RectH(monitor) + title + side,
+                      SWP_FRAMECHANGED | SWP_NOSENDCHANGING |
+                          SWP_SHOWWINDOW))
+        return false;
+    g_fs.active = true;
+    nowFullscreen = true;
+    return true;
+}
+// On shutdown, never leave the Chrome window in the borderless
+// geometry: Chrome would remember the oversized/negative bounds
+// and restore them on the next launch.
+static void RestoreBorderlessForExit() {
+    std::lock_guard<std::mutex> lk(g_magnet.m);
+    if (!g_fs.active) return;
+    HWND hwnd = (g_fs.hwnd && IsWindow(g_fs.hwnd)) ? g_fs.hwnd : nullptr;
+    WINDOWPLACEMENT saved = g_fs.saved;
+    g_fs.active = false;
+    g_fs.hwnd = nullptr;
+    g_fs.savedDock = DockSide::None;
+    if (hwnd) SetWindowPlacement(hwnd, &saved);
+}
+// If the player was closed while in borderless fullscreen, Chrome
+// remembers the oversized bounds (title bar off-screen) and would
+// restore them on the next launch. Pull the window back into the
+// work area once at startup when its title bar is off-screen.
+static void FixOffscreenTitleBar() {
+    for (int i = 0; i < 40; i++) {
+        Sleep(250);
+        HWND hwnd = FindPlayerWindow();
+        if (!hwnd) continue;
+        RECT rc{}, work{}, monitor{};
+        if (!GetWindowRect(hwnd, &rc)) continue;
+        WorkAreaFor(hwnd, work, monitor);
+        if (rc.top >= monitor.top) return;  // title bar visible: fine
+        int w = std::min(RectW(rc), RectW(work));
+        int h = std::min(RectH(rc), RectH(work));
+        int x = std::max((int)work.left,
+                         std::min((int)rc.left, (int)work.right - w));
+        SetWindowPos(hwnd, nullptr, x, (int)work.top, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        return;
+    }
 }
 // Playlist lives in its own narrow window: a second Chrome --app
 // window on the same profile/server, opened attached to the right
@@ -2793,6 +2921,47 @@ static void HandleClient(SOCKET s) {
                      ",\"dy\":" + std::to_string(dy) + "}",
                      "application/json; charset=utf-8");
         }
+    } else if (sub == "/fullscreen-state") {
+        if (method != "GET") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else {
+            bool active;
+            {
+                std::lock_guard<std::mutex> lk(g_magnet.m);
+                active = g_fs.active;
+            }
+            SendText(s, 200, "OK",
+                     "{\"ok\":true,\"fullscreen\":" +
+                     std::string(active ? "true" : "false") + "}",
+                     "application/json; charset=utf-8");
+        }
+    } else if (sub == "/toggle-fullscreen") {
+        if (method != "POST") {
+            SendText(s, 405, "Method Not Allowed", "method not allowed", "text/plain");
+        } else if (g_selfTest || g_instanceTest) {
+            SendText(s, 200, "OK",
+                     "{\"ok\":true,\"fullscreen\":false,\"selftest\":true}",
+                     "application/json; charset=utf-8");
+        } else {
+            Json root;
+            double iw = 0, ih = 0, ow = 0, oh = 0, dpr = 1;
+            if (JsonParser(bodySoFar).Parse(root)) {
+                iw = root.N("iw", 0); ih = root.N("ih", 0);
+                ow = root.N("ow", 0); oh = root.N("oh", 0);
+                dpr = root.N("dpr", 1);
+            }
+            bool nowFs = false;
+            if (ToggleBorderlessFullscreen(iw, ih, ow, oh, dpr, nowFs)) {
+                SendText(s, 200, "OK",
+                         "{\"ok\":true,\"fullscreen\":" +
+                         std::string(nowFs ? "true" : "false") + "}",
+                         "application/json; charset=utf-8");
+            } else {
+                SendText(s, 500, "Internal Server Error",
+                         "{\"ok\":false}",
+                         "application/json; charset=utf-8");
+            }
+        }
     } else if (sub.rfind("/ext-subtitle/", 0) == 0) {
         size_t idx = (size_t)strtoull(sub.c_str() + 14, nullptr, 10);
         ServeExtSubtitle(s, idx);
@@ -3262,6 +3431,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!g_selfTest && !g_instanceTest && isPrimary) StartUpdateLoop();
     if ((isPrimary && !g_selfTest && !g_instanceTest) || g_magnetTest)
         EnsureMagnetThread();
+    if (isPrimary && !g_selfTest && !g_instanceTest)
+        std::thread(FixOffscreenTitleBar).detach();
 
     // Lifetime: page heartbeat every 5s. Exit when the page is gone.
     for (;;) {
@@ -3273,6 +3444,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (now - startTick > 60000 && now - g_lastBeat.load() > 45000) break;
         if ((g_selfTest || g_instanceTest) && now - startTick > 600000) break;
     }
+    RestoreBorderlessForExit();
     KillAllStreams();
     CleanupTempFiles();
     if (isPrimary && !g_selfTest) DeleteInstanceInfoIfMine();
