@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.11";
+static const wchar_t* kAppVersion = L"2.0.12";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -840,7 +840,6 @@ es.onmessage = (e) => {
   else if (c.cmd === 'seek') { loadAt(c.pos || 0, wantPlay); }
   else if (c.cmd === 'play') { wantPlay = true; if (!loaded) loadAt(c.pos || 0, true); else tryPlay(); }
   else if (c.cmd === 'pause') { wantPlay = false; au.pause(); }
-  else if (c.cmd === 'stop') { wantPlay = false; loaded = false; au.pause(); au.removeAttribute('src'); au.load(); }
   else if (c.cmd === 'reload') { location.reload(); }
   else if (c.cmd === 'rate') { rate = c.rate || 1; au.playbackRate = rate; }
   else if (c.cmd === 'volume') { vol = c.volume; applyVol(); }
@@ -946,6 +945,9 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_SUBTRANSLATE (WM_APP + 8)  // subtitle translation progress/done
 #define WM_APP_WHISPER (WM_APP + 9)       // whisper generation progress/done
 
+// Bubble window state for /state diagnostics (defined with the
+// bubble hide/show code below).
+static void BubbleStateForReport(int& count, int& alpha, long long& ex);
 static void HandleConn(SOCKET s) {
     std::string req;
     char buf[8192];
@@ -1032,12 +1034,7 @@ static void HandleConn(SOCKET s) {
         }
         std::wstring file;
         { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
-        if (!g_set.captionOn) {
-            // Captions off: the audio page must stay silent (the pref
-            // stays on; only the feed is stopped). A page reload while
-            // off lands here and gets told to stop again.
-            BroadcastCmd("{\"cmd\":\"stop\"}");
-        } else if (!file.empty()) {
+        if (!file.empty()) {
             double pos = std::max(0.0, g_mpv.GetDouble("time-pos", 0) -
                                            g_set.audioDelayMs / 1000.0);
             bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
@@ -1076,13 +1073,17 @@ static void HandleConn(SOCKET s) {
         reply("{\"ok\":true}");
     } else if (route == "/state") {
         std::string j;
+        int bubbleCount = 0, bubbleAlpha = -1;
+        long long bubbleEx = 0;
+        BubbleStateForReport(bubbleCount, bubbleAlpha, bubbleEx);
         {
             std::lock_guard<std::mutex> lk(g_st.mu);
-            char b[768];
+            char b[1024];
             snprintf(b, sizeof b,
                      "{\"hasFile\":%s,\"chromeConnected\":%s,\"chromePos\":%.3f,\"chromePaused\":%s,"
                      "\"chromeMuted\":%s,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
                      "\"captionOn\":%s,\"mpvMuted\":%s,"
+                     "\"bubbleCount\":%d,\"bubbleAlpha\":%d,\"bubbleEx\":%lld,"
                      "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\",\"chromeVis\":\"%s\"}",
                      g_st.hasFile ? "true" : "false", g_st.chromeConnected ? "true" : "false",
                      g_st.chromePos, g_st.chromePaused ? "true" : "false",
@@ -1090,6 +1091,7 @@ static void HandleConn(SOCKET s) {
                      g_mpv.GetDouble("time-pos", 0), g_mpv.GetFlag("pause", false) ? "true" : "false",
                      g_set.captionOn ? "true" : "false",
                      g_mpv.GetFlag("mute", false) ? "true" : "false",
+                     bubbleCount, bubbleAlpha, bubbleEx,
                      g_playlist.size(), g_playIndex, WideToUtf8(kAppVersion).c_str(),
                      g_st.chromeVis.c_str());
             j = b;
@@ -1254,8 +1256,8 @@ static void SeedChromeProfile() {
     SHCreateDirectoryExW(nullptr, def.c_str(), nullptr);
     std::string json =
         "{\"accessibility\":{\"captions\":{"
-        // Pref always seeded on: the toggle stops the audio feed,
-        // never the caption engine itself (see toggle section).
+        // Pref always seeded on: the toggle only hides/shows the
+        // caption bubble window, never the engine (see toggle section).
         "\"live_caption_enabled\":true"
         ",\"live_caption_language\":\"" + g_set.captionLang + "\""
         ",\"live_translate_enabled\":" + std::string(g_set.translateOn ? "true" : "false") +
@@ -1478,6 +1480,193 @@ static void ApplyChromeWindowModeSoon() {
     }).detach();
 }
 
+// ---------- caption bubble window hide/show (the caption toggle) ----------
+// The toggle hides/shows Chrome's floating Live Caption bubble window
+// itself. The caption engine, the audio feed and the prefs are never
+// touched, so turning captions back on cannot lose the bubble the way
+// the pref flip (v2.0.3), stream restart (v2.0.4) and feed stop + page
+// reload (v2.0.10) all did on the user's machine.
+//
+// Measured 2026-12-21 (session 1, Korean speech playing through the
+// dedicated profile, window enumeration + screenshots):
+//  - Bubble: class Chrome_WidgetWin_1, title "실시간 자막" (Korean UI;
+//    "Live Caption" in English UI), owned by the SAME browser process
+//    as the ghost audio window, rect 108,350 562x122,
+//    style 0x16080080 (visible, no caption/thickframe),
+//    exstyle 0x200109 (NOREDIRECTIONBITMAP|WINDOWEDGE|TOPMOST|
+//    DLGMODALFRAME), not layered. The ghost window is the other
+//    Chrome_WidgetWin_1 of that process (title "EasyPlayer 음성",
+//    560x420, exstyle 0x2801A8, layered alpha 0). The caption settings
+//    page is a tab inside the ghost window, not a separate window.
+//  - SW_HIDE does NOT work: Chrome re-shows the bubble on almost every
+//    caption update (37 re-shows in 12s of speech), so it would stay
+//    visible/flicker no matter how fast a guard re-hides it.
+//  - Layered alpha 0 DOES work: Chrome never reset the exstyle/alpha
+//    in 12s of speech (0 resets), the bubble is completely invisible
+//    in screenshots, audio/sync keep running, and restoring
+//    alpha 255 + removing the layered style brings the bubble back
+//    with the current caption text. WS_EX_TRANSPARENT is added while
+//    hidden so the invisible bubble cannot swallow clicks meant for
+//    the player underneath, and removed on show. Verified on the
+//    real bubble: exstyle 0x200109 -> 0x280129 while hidden and
+//    WindowFromPoint at the bubble center returns the player window
+//    underneath; toggle on restores exstyle exactly. (WS_EX_NOACTIVATE
+//    cannot be added after creation - SetWindowLongPtr silently
+//    drops it - and is not needed with click-through. A same-process
+//    fake window in session 0 also drops WS_EX_TRANSPARENT, so the
+//    already-hidden check below keys on alpha 0 alone: the guard
+//    must not re-apply every 150ms if a style bit is dropped.)
+//  - The bubble window can be created after the toggle is already off
+//    (first caption, new file, Chrome restart), so a guard thread
+//    re-applies the desired state every 150ms. It only ever acts when
+//    the bubble is in the wrong state, and logs each action.
+static void CaptionToggleLog(const std::string& line);  // defined below
+static bool IsCaptionBubbleTitle(const wchar_t* title) {
+    return wcsstr(title, L"실시간 자막") != nullptr ||
+           wcsstr(title, L"Live Caption") != nullptr;
+}
+static bool IsCaptionBubbleWindow(HWND hwnd, HWND ghost, DWORD browserPid) {
+    if (!hwnd || hwnd == ghost || hwnd == g_main) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!browserPid || pid != browserPid) return false;
+    if (!IsChromeWidget(hwnd)) return false;
+    wchar_t title[256];
+    GetWindowTextW(hwnd, title, 256);
+    if (IsCaptionBubbleTitle(title)) return true;
+    // Other Chrome UI languages: same-process topmost widget window
+    // with no caption frame and no app-window presence. The ghost /
+    // settings window has WS_CAPTION and is excluded above anyway;
+    // the user's own Chrome is a different process.
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    return (ex & WS_EX_TOPMOST) && !(style & WS_CAPTION) &&
+           !(style & WS_THICKFRAME) && !(ex & WS_EX_APPWINDOW) &&
+           (style & WS_VISIBLE);
+}
+static std::vector<HWND> FindCaptionBubbles() {
+    HWND ghost = FindChromeWindow();
+    if (!ghost) ghost = FindChromeWindowEarly();
+    if (ghost) {
+        // Never mistake the bubble itself for the ghost window (the
+        // early finder matches by pid + visible widget only).
+        wchar_t title[256];
+        GetWindowTextW(ghost, title, 256);
+        if (IsCaptionBubbleTitle(title)) ghost = nullptr;
+    }
+    DWORD browserPid = g_chromePid.load();
+    if (ghost) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(ghost, &pid);
+        if (pid) browserPid = pid;
+    }
+    std::vector<HWND> out;
+    if (!browserPid) return out;
+    struct Ctx {
+        HWND ghost;
+        DWORD pid;
+        std::vector<HWND>* out;
+    };
+    Ctx ctx{ghost, browserPid, &out};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = (Ctx*)lp;
+        if (IsCaptionBubbleWindow(hwnd, c->ghost, c->pid))
+            c->out->push_back(hwnd);
+        return TRUE;
+    }, (LPARAM)&ctx);
+    return out;
+}
+// Returns true when the window state actually changed.
+static bool HideCaptionBubble(HWND hwnd) {
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+    bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
+                   (flags & LWA_ALPHA);
+    if (layered && alpha == 0) return false;  // already hidden by us
+    ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    return true;
+}
+static bool ShowCaptionBubble(HWND hwnd) {
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+    bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
+                   (flags & LWA_ALPHA);
+    if (!layered || alpha != 0) return false;  // not hidden by us
+    // Restore opacity before dropping the layered style, otherwise
+    // the window would stay invisible in its normal state.
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    ex &= ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                     SWP_FRAMECHANGED);
+    return true;
+}
+// Apply g_set.captionOn to every bubble window. Returns how many
+// windows changed state. Safe to call from any thread.
+static int ApplyCaptionBubbleVisibility(bool forceLog) {
+    int acted = 0;
+    for (HWND hwnd : FindCaptionBubbles()) {
+        bool changed = g_set.captionOn ? ShowCaptionBubble(hwnd)
+                                       : HideCaptionBubble(hwnd);
+        if (!changed) continue;
+        acted++;
+        static std::atomic<long long> lastLogMs{0};
+        long long now = NowMs();
+        if (forceLog || now - lastLogMs.load() > 2000) {
+            lastLogMs = now;
+            LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+            bool layered =
+                GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
+                (flags & LWA_ALPHA);
+            RECT rc;
+            GetWindowRect(hwnd, &rc);
+            char b[256];
+            snprintf(b, sizeof b,
+                     "bubble %s: hwnd=0x%llx vis=%d alpha=%d layered=%d "
+                     "exstyle=0x%llx rect=%ld,%ld %ldx%ld",
+                     g_set.captionOn ? "shown" : "hidden",
+                     (unsigned long long)(uintptr_t)hwnd,
+                     IsWindowVisible(hwnd) ? 1 : 0,
+                     layered ? (int)alpha : -1, layered ? 1 : 0,
+                     (unsigned long long)ex, rc.left, rc.top,
+                     rc.right - rc.left, rc.bottom - rc.top);
+            CaptionToggleLog(b);
+        }
+    }
+    return acted;
+}
+static void BubbleStateForReport(int& count, int& alpha, long long& ex) {
+    auto bubbles = FindCaptionBubbles();
+    count = (int)bubbles.size();
+    alpha = -1;
+    ex = 0;
+    if (!bubbles.empty()) {
+        HWND hwnd = bubbles[0];
+        ex = (long long)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        COLORREF key = 0; BYTE a = 255; DWORD flags = 0;
+        if (GetLayeredWindowAttributes(hwnd, &key, &a, &flags) &&
+            (flags & LWA_ALPHA))
+            alpha = a;
+    }
+}
+static std::atomic<bool> g_bubbleGuardStarted{false};
+static void StartCaptionBubbleGuard() {
+    if (g_bubbleGuardStarted.exchange(true)) return;
+    std::thread([]() {
+        while (g_running) {
+            ApplyCaptionBubbleVisibility(false);
+            Sleep(150);
+        }
+    }).detach();
+}
+
 // ---------- caption settings (DevTools endpoint) ----------
 // Chrome silently drops chrome:// URLs passed on the command line
 // (verified in EasyPlayer, 2026-12-20), so the accessibility page is
@@ -1599,25 +1788,25 @@ static bool OpenCaptionSettings() {
 
 
 // ---------- Chrome live caption on/off ----------
-// The main-bar/menu toggle turns Chrome's live caption itself on/off,
-// not the (always ghost-hidden) Chrome window. It flips the real
-// accessibility.captions.live_caption_enabled preference by clicking
-// the actual toggle in chrome://settings/accessibility through CDP,
-// matched by pref key (not label text, so UI language does not matter).
-// Measured 2026-12-20 in a temp profile: click flips checked state in
-// <1s and the value persists in Preferences (true->false and back).
-// The settings tab is created in the ghost window, so nothing shows on
-// screen; it is closed afterwards unless the user already had it open.
-// On failure the caller reverts the toggle state.
-// Turning captions back ON needs more than the pref flip: measured
-// 2026-12-21, after off->on the pref and live_translate were both true
-// again yet no bubble returned, and restarting the audio stream
-// (v2.0.4) still did not bring it back on the user's machine. So the
-// pref is never flipped off anymore: off stops the audio feed (and
-// sound goes native), on reloads the whole audio page for a fresh
-// document/audio element with the engine armed. The reload is
-// scheduled in WM_APP_CAPTION_TOGGLE_DONE and executed by SyncTick;
-// video (mpv) never pauses for it, native sound covers the gap.
+// The main-bar/menu toggle hides/shows Chrome's floating Live Caption
+// bubble window itself (see the bubble section above for the measured
+// window identity and why alpha 0, not SW_HIDE). It is NOT the ghost
+// audio window, and it never touches the caption engine, the audio
+// feed or the prefs. Three earlier mechanisms all failed on the
+// user's machine at turning captions back on:
+//  - v2.0.3 flipped live_caption_enabled off/on via CDP: pref restored
+//    but the bubble never returned for the playing media session.
+//  - v2.0.4 additionally restarted the audio stream on re-enable:
+//    still no bubble.
+//  - v2.0.10 kept the pref on, stopped the audio feed when off and
+//    reloaded the whole audio page when on: user report 2026-12-21
+//    "번역 아직도 한번끄면 다시 안나와" - still no bubble.
+// The CDP pref machinery below is now only for the 음성인식·번역
+// settings (language/translate) and for re-arming a pref an older
+// version left off at startup. Language/translate changes still
+// reload the audio page after the pref apply so recognition restarts
+// in the new language; the bubble guard keeps the bubble hidden
+// across that reload when the toggle is off.
 // The four Chrome caption preferences EasyPlayer manages (음성인식·번역 tab).
 struct CaptionPrefs {
     bool captionOn = true;
@@ -1633,11 +1822,9 @@ struct CaptionPrefs {
 static CaptionPrefs CaptionPrefsFromSettings() {
     // The live_caption_enabled pref itself is ALWAYS kept on. Turning
     // captions off by flipping the pref killed the caption engine for
-    // the rest of the session: flipping it back on plus restarting the
-    // audio stream did not bring the bubble back on the user's machine
-    // (v2.0.4-v2.0.9, reported again 2026-12-21). The toggle now only
-    // stops/resumes the audio feed to Chrome (see SetChromeCaption),
-    // so the engine is never torn down.
+    // the rest of the session (v2.0.3-v2.0.10, see section header).
+    // The toggle only hides/shows the bubble window (see
+    // SetChromeCaption), so the engine is never torn down.
     return CaptionPrefs{true, g_set.translateOn,
                         g_set.captionLang, g_set.translateLang};
 }
@@ -2281,14 +2468,15 @@ static bool SetChromeCaptionPrefs(const CaptionPrefs& desired) {
 struct CaptionApplyRequest {
     CaptionPrefs prefs;
     CaptionPrefs prev;        // restored in settings if applying fails
-    bool restartOnDone = false;  // restart Chrome audio stream after apply
+    bool restartOnDone = false;  // reload audio page after apply (language change)
 };
 static std::mutex g_captionApplyMu;
 static bool g_captionApplyHasPending = false;
 static CaptionApplyRequest g_captionApplyPending;
 static std::atomic<bool> g_captionApplyBusy{false};
-// Read by WM_APP_CAPTION_TOGGLE_DONE: whether to schedule the stream
-// restart, and what to revert to on failure.
+// Read by WM_APP_CAPTION_TOGGLE_DONE: whether to schedule the audio
+// page reload (language/translate change), and what to revert to on
+// failure.
 static std::atomic<bool> g_captionRestartOnDone{false};
 static CaptionPrefs g_captionPrevPrefs;
 static void RequestCaptionPrefApply(const CaptionPrefs& prefs,
@@ -2350,13 +2538,10 @@ static void RequestCaptionPrefApply(const CaptionPrefs& prefs,
         if (again) RequestCaptionPrefApply(req.prefs, req.prev, req.restartOnDone);
     }).detach();
 }
-// Apply the caption toggle state. The Chrome pref stays on always;
-// off = stop feeding audio to Chrome (bubble has nothing to caption
-// and closes) and play sound natively; on = make sure the pref is on
-// (the user may have turned it off in Chrome settings, or an older
-// version left it off), then reload the audio page so a fresh
-// document/audio element starts playback with the engine armed -
-// the same condition as first launch, which is known to attach.
+// Apply the caption toggle state: hide/show the bubble window now;
+// the guard thread keeps applying it to bubbles created later. The
+// engine, audio feed, sound routing and prefs are not touched, so
+// toggling is instant and cannot lose the bubble.
 static void ApplyCaptionToggleState(bool prevCaptionOn);
 static void SetChromeCaption(bool on) {
     bool prev = g_set.captionOn;
@@ -2382,7 +2567,8 @@ static void SyncCaptionPrefOnStartup() {
     CaptionPrefs want = CaptionPrefsFromSettings();
     if (pref != want) {
         // Includes pref left off by an older version's toggle: arm it
-        // again. The bubble itself is governed by the audio feed.
+        // again. The bubble itself is governed by the toggle's
+        // hide/show of the bubble window.
         CaptionPrefs prev = want;
         prev.captionOn = g_set.captionOn;
         RequestCaptionPrefApply(want, prev, false);
@@ -2737,20 +2923,19 @@ std::atomic<bool> g_pendingStart{false};
 static long long g_pendingStartMs = 0;
 static long long g_lastCorrectionMs = 0;
 static long long g_lastSeekMs = 0;
-// When captions are turned back on, the Chrome audio stream must be
-// restarted at the current position for Live Caption to re-attach
-// (see caption toggle section). Due time (ms), 0 = none scheduled.
+// After a caption language/translate pref change, the audio page is
+// reloaded so recognition restarts in the new language (the caption
+// toggle itself never reloads anything). Due time (ms), 0 = none.
 static long long g_captionRestartDueMs = 0;
-// While the audio page reloads for a caption re-enable, native (mpv)
+// While the audio page reloads for a language change, native (mpv)
 // sound covers the gap so the user hears no dropout; SyncTick hands
 // sound back to Chrome once its audio is playing in sync again.
 static bool g_captionCoverActive = false;
 static long long g_captionCoverUntilMs = 0;
-// mpv is muted only while Chrome is the audible output AND captions
-// are on (captions off = Chrome feed stopped, native sound plays).
+// mpv is muted only while Chrome is the audible output. The caption
+// toggle does not affect sound routing: off only hides the bubble.
 static bool MpvMuted() {
-    return g_set.captionOn && g_set.soundOutput == 0 &&
-           !g_captionCoverActive;
+    return g_set.soundOutput == 0 && !g_captionCoverActive;
 }
 static void RefreshPlaylistUi();  // fwd
 static void RefreshUi();          // fwd
@@ -2763,11 +2948,8 @@ static double ChromePosFor(double videoPos) {
     return std::max(0.0, videoPos - g_set.audioDelayMs / 1000.0);
 }
 static void SendLoadCmd(double pos, bool playing) {
-    if (!g_set.captionOn) {
-        // Captions off: never feed audio to Chrome (see toggle note).
-        BroadcastCmd("{\"cmd\":\"stop\"}");
-        return;
-    }
+    // Audio is always fed to Chrome, toggle on or off: off only
+    // hides the bubble window, the engine keeps listening.
     char j[256];
     snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
              ChromePosFor(pos), playing ? "true" : "false",
@@ -2978,15 +3160,9 @@ static void LoadFileAt(int index) {
     // Live Caption attaches without ever showing the window. Just make
     // sure the ghost attributes are still in place.
     EnsureChromeGhost();
-    if (g_set.captionOn) {
-        g_pendingStart = true;
-        g_pendingStartMs = NowMs();
-    } else {
-        // No Chrome audio to handshake with: start right away.
-        g_pendingStart = false;
-        g_mpv.SetProp("pause", "no");
-    }
-    g_captionRestartDueMs = 0;  // this load already restarts the stream
+    g_pendingStart = true;
+    g_pendingStartMs = NowMs();
+    g_captionRestartDueMs = 0;  // this load supersedes a pending reload
     g_lastCorrectionMs = NowMs();
     g_pendingSubApply = true;
     g_pendingSubMs = NowMs();
@@ -3008,19 +3184,17 @@ static void TogglePlay() {
     if (g_mpv.GetFlag("eof-reached", false)) {
         SeekTo(0);
         g_mpv.SetProp("pause", "no");
-        if (g_set.captionOn) BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
+        BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
         return;
     }
     bool paused = g_mpv.GetFlag("pause", false);
     if (paused) g_eofHandled = false;  // playing again after 정지
     g_mpv.SetProp("pause", paused ? "no" : "yes");
     if (paused) {
-        if (g_set.captionOn) {
-            char j[128];
-            snprintf(j, sizeof j, "{\"cmd\":\"play\",\"pos\":%.3f}",
-                     ChromePosFor(g_mpv.GetDouble("time-pos", 0)));
-            BroadcastCmd(j);
-        }
+        char j[128];
+        snprintf(j, sizeof j, "{\"cmd\":\"play\",\"pos\":%.3f}",
+                 ChromePosFor(g_mpv.GetDouble("time-pos", 0)));
+        BroadcastCmd(j);
         g_lastCorrectionMs = NowMs();
     } else {
         BroadcastCmd("{\"cmd\":\"pause\"}");
@@ -3033,7 +3207,7 @@ static void SeekTo(double pos) {
     char b[64];
     snprintf(b, sizeof b, "%.3f", pos);
     g_mpv.Cmd({"seek", b, "absolute"});
-    if (g_set.captionOn) {
+    {
         char j[128];
         snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}",
                  ChromePosFor(pos));
@@ -3073,23 +3247,16 @@ static void ApplyVolume() {
              ChromeMuted() ? "true" : "false");
     BroadcastCmd(j);
 }
-// Caption toggle apply (see SetChromeCaption). Off: stop the Chrome
-// audio feed and switch sound to native; the live_caption pref is
-// left ON so the engine is never torn down. On: re-assert the prefs
-// (in case the pref was turned off outside the toggle) and schedule
-// an audio-page reload (SyncTick) for a fresh media session.
+// Caption toggle apply (see SetChromeCaption): hide/show the bubble
+// window itself. Engine, audio feed, sound routing and prefs are
+// untouched; the guard thread applies the same state to bubble
+// windows created later (first caption, new file, Chrome restart).
 static void ApplyCaptionToggleState(bool prevCaptionOn) {
-    if (!g_set.captionOn) {
-        g_captionRestartDueMs = 0;
-        g_captionCoverActive = false;
-        BroadcastCmd("{\"cmd\":\"stop\"}");
-        ApplyVolume();  // mpv unmuted: native sound while captions off
-        CaptionToggleLog("caption off: audio feed stopped, pref stays on");
-        return;
-    }
-    CaptionPrefs prev = CaptionPrefsFromSettings();
-    prev.captionOn = prevCaptionOn;  // revert target if CDP apply fails
-    RequestCaptionPrefApply(CaptionPrefsFromSettings(), prev, true);
+    (void)prevCaptionOn;
+    int acted = ApplyCaptionBubbleVisibility(true);
+    CaptionToggleLog(std::string("caption toggle ") +
+                     (g_set.captionOn ? "on: bubble shown" : "off: bubble hidden") +
+                     " acted=" + std::to_string(acted));
 }
 static void SelectAudioTrack(const Track& t) {
     g_mpv.SetProp("aid", std::to_string(t.id));
@@ -3158,18 +3325,16 @@ static void SyncTick() {
         return;
     }
 
-    // Caption re-enable: reload the whole audio page so a fresh
-    // document/audio element starts playback with the caption engine
-    // armed - the first-launch condition. Restarting only the stream
-    // (new src on the same element) after a pref off->on did NOT bring
-    // the bubble back on the user's machine (v2.0.4-v2.0.9). The page
-    // reconnects over /events and the server sends load at the
-    // current position. Video keeps playing; native sound covers the
-    // reload gap when Chrome is the audible output. If the user
-    // toggled off again meanwhile, skip it.
+    // Language/translate change: reload the whole audio page so
+    // recognition restarts in the new language. The page reconnects
+    // over /events and the server sends load at the current position.
+    // Video keeps playing; native sound covers the reload gap when
+    // Chrome is the audible output. The bubble guard keeps the bubble
+    // hidden across the reload when the toggle is off. (The caption
+    // toggle itself never schedules this.)
     if (g_captionRestartDueMs && now >= g_captionRestartDueMs) {
         g_captionRestartDueMs = 0;
-        if (g_set.captionOn && !g_mpv.GetFlag("eof-reached", false)) {
+        if (!g_mpv.GetFlag("eof-reached", false)) {
             BroadcastCmd("{\"cmd\":\"reload\"}");
             if (!mpvPaused && g_set.soundOutput == 0) {
                 g_captionCoverActive = true;
@@ -3177,7 +3342,7 @@ static void SyncTick() {
                 g_mpv.SetProp("mute", "no");
             }
             g_lastCorrectionMs = now;
-            CaptionToggleLog("audio page reload for caption re-attach");
+            CaptionToggleLog("audio page reload for language change");
         }
     }
     // Hand sound back to Chrome once its reloaded audio is playing
@@ -3187,12 +3352,12 @@ static void SyncTick() {
         bool chromeBack = connected && !chromePaused &&
                           now - reportMs < 1500 && chromePos > 0 &&
                           std::fabs(diff) < 2.5;
-        if (!g_set.captionOn || chromeBack || now >= g_captionCoverUntilMs) {
+        if (chromeBack || now >= g_captionCoverUntilMs) {
             g_captionCoverActive = false;
             g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
             CaptionToggleLog(chromeBack
                 ? "native cover ended: chrome audio back in sync"
-                : "native cover ended: timeout/off");
+                : "native cover ended: timeout");
         }
     }
 
@@ -3211,8 +3376,7 @@ static void SyncTick() {
         } else if (next == g_playIndex) {
             SeekTo(0);
             g_mpv.SetProp("pause", "no");
-            if (g_set.captionOn)
-                BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
+            BroadcastCmd("{\"cmd\":\"play\",\"pos\":0}");
         } else {
             BroadcastCmd("{\"cmd\":\"pause\"}");
         }
@@ -3226,7 +3390,6 @@ static void SyncTick() {
         SaveCurrentPosition();
         SaveSettings();
     }
-    if (!g_set.captionOn) return;  // feed stopped; nothing to sync
     if (!connected || now - reportMs > 3000) return;
     if (mpvPaused && !chromePaused) {
         BroadcastCmd("{\"cmd\":\"pause\"}");
@@ -5852,7 +6015,7 @@ static void StopPlayback() {
     g_mpv.SetProp("pause", "yes");
     g_mpv.Cmd({"seek", "0", "absolute+exact"});
     BroadcastCmd("{\"cmd\":\"pause\"}");
-    if (g_set.captionOn) BroadcastCmd("{\"cmd\":\"seek\",\"pos\":0}");
+    BroadcastCmd("{\"cmd\":\"seek\",\"pos\":0}");
     ClearResumePos(file);
     g_set.lastPos = 0;
     SaveSettings();
@@ -6776,14 +6939,17 @@ static void ApplySettingsDraft(const Settings& draft,
     CaptionPrefs oldPrefs{true, old.translateOn, old.captionLang,
                           old.translateLang};
     if (d.captionOn != old.captionOn) {
-        // Same path as the main-bar toggle: feed stop / page reload.
+        // Same path as the main-bar toggle: hide/show the bubble.
         ApplyCaptionToggleState(old.captionOn);
-    } else if (newPrefs != oldPrefs) {
-        // Language/translate change: re-assert prefs; reload the audio
-        // page so captions re-attach with the new language.
+    }
+    if (newPrefs != oldPrefs) {
+        // Language/translate change (independent of the toggle):
+        // re-assert prefs; reload the audio page so recognition
+        // restarts with the new language. Runs even when the toggle
+        // is off; the bubble guard keeps the bubble hidden.
         CaptionPrefs prev = oldPrefs;
-        prev.captionOn = old.captionOn;  // revert target
-        RequestCaptionPrefApply(newPrefs, prev, d.captionOn);
+        prev.captionOn = d.captionOn;  // revert must not undo the toggle
+        RequestCaptionPrefApply(newPrefs, prev, true);
     }
     if (g_main) RefreshUi();
 }
@@ -7852,14 +8018,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_APP_CAPTION_TOGGLE_DONE: {
-        bool want = lp != 0;
-        if (wp && want && g_set.captionOn && g_captionRestartOnDone) {
-            // Prefs are armed; reload the audio page shortly
-            // (SyncTick) so a fresh document/audio element starts
-            // playback - the first-launch condition. Stream restart
-            // alone did not bring the bubble back (v2.0.4-v2.0.9).
-            // Rapid off/on toggling just reschedules; a final off
-            // state skips the reload in SyncTick.
+        (void)lp;
+        if (wp && g_captionRestartOnDone) {
+            // Language/translate prefs applied; reload the audio page
+            // shortly (SyncTick) so recognition restarts in the new
+            // language. The caption toggle never schedules this.
             g_captionRestartDueMs = NowMs() + 700;
         }
         if (!wp) {
@@ -8100,7 +8263,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.11", std::wstring(kAppVersion) == L"2.0.11",
+    all &= check("version is 2.0.12", std::wstring(kAppVersion) == L"2.0.12",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -9068,28 +9231,95 @@ static int RunSelfTest(const std::wstring& file) {
         all &= check("audio stream mp3 (ffmpeg loudnorm)", ok, detail);
     }
     {
-        // Caption re-enable restart: due time is consumed by SyncTick
-        // and skipped when captions were toggled back off meanwhile.
+        // Caption toggle = bubble window hide/show only. The engine,
+        // audio feed, sound routing and prefs are untouched.
         g_pendingStart = false;  // handshake already covered above
+        // Language-change reload is consumed by SyncTick even while
+        // the toggle is off (bubble hidden across the reload).
         g_set.captionOn = false;
         g_captionRestartDueMs = 1;
         SyncTick();
-        bool skipped = g_captionRestartDueMs == 0;
+        bool reloadConsumedOff = g_captionRestartDueMs == 0;
+        g_captionCoverActive = false;
         g_set.captionOn = true;
         g_captionRestartDueMs = 1;
         SyncTick();
-        all &= check("caption re-enable page reload scheduling",
-                     skipped && g_captionRestartDueMs == 0);
+        g_captionCoverActive = false;
+        all &= check("language-change page reload scheduling",
+                     reloadConsumedOff && g_captionRestartDueMs == 0);
         std::string page = AudioPageHtml();
-        all &= check("audio page stop/reload commands",
-                     page.find("c.cmd === 'stop'") != std::string::npos &&
+        all &= check("audio page has reload but no feed-stop command",
                      page.find("c.cmd === 'reload'") != std::string::npos &&
-                     page.find("removeAttribute('src')") != std::string::npos);
+                     page.find("c.cmd === 'stop'") == std::string::npos);
         // Pref stays armed regardless of the toggle state.
         g_set.captionOn = false;
         bool prefArmed = CaptionPrefsFromSettings().captionOn;
+        // Sound routing does not depend on the toggle.
+        int oldSound = g_set.soundOutput;
+        g_set.soundOutput = 0;
+        bool mutedOff = MpvMuted();
         g_set.captionOn = true;
+        bool mutedOn = MpvMuted();
+        g_set.soundOutput = oldSound;
         all &= check("caption pref stays on when toggle off", prefArmed);
+        all &= check("sound routing independent of caption toggle",
+                     mutedOff && mutedOn);
+        // Bubble identification + hide/show on a fake bubble window
+        // (measured identity: Chrome_WidgetWin_1, title 실시간 자막,
+        // same process as the ghost window, topmost, no caption).
+        WNDCLASSW bc{};
+        bc.lpfnWndProc = DefWindowProcW;
+        bc.hInstance = GetModuleHandleW(nullptr);
+        bc.lpszClassName = L"Chrome_WidgetWin_1";
+        RegisterClassW(&bc);  // may already exist; creation decides
+        // Exact measured bubble styles (2026-12-21): style 0x16080080,
+        // exstyle 0x200109. (A WS_POPUP fake silently drops
+        // WS_EX_TRANSPARENT in SetWindowLongPtr; the real bubble
+        // style accepts it - verified on the real bubble window.)
+        HWND fake = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE |
+                WS_EX_NOREDIRECTIONBITMAP,
+            L"Chrome_WidgetWin_1", L"실시간 자막",
+            0x16080080,
+            108, 350, 562, 122, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        bool bubbleOk = false;
+        std::string bubbleDetail;
+        if (fake) {
+            DWORD myPid = GetCurrentProcessId();
+            bool identified =
+                IsCaptionBubbleWindow(fake, nullptr, myPid) &&
+                !IsCaptionBubbleWindow(fake, fake, myPid) &&
+                !IsCaptionBubbleWindow(fake, nullptr, myPid + 99999);
+            LONG_PTR exBefore = GetWindowLongPtrW(fake, GWL_EXSTYLE);
+            bool hid = HideCaptionBubble(fake);
+            COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
+            bool layered = GetLayeredWindowAttributes(fake, &key, &alpha,
+                                                      &flags) &&
+                           (flags & LWA_ALPHA);
+            LONG_PTR exHidden = GetWindowLongPtrW(fake, GWL_EXSTYLE);
+            bool hidAgain = HideCaptionBubble(fake);  // no-op
+            bool shown = ShowCaptionBubble(fake);
+            LONG_PTR exAfter = GetWindowLongPtrW(fake, GWL_EXSTYLE);
+            bool shownAgain = ShowCaptionBubble(fake);  // no-op
+            // WS_EX_TRANSPARENT is not required here: a same-process
+            // fake in session 0 drops it (the real bubble keeps it,
+            // verified 2026-12-21: exstyle 0x280129 + click-through).
+            bubbleOk = identified && hid && layered && alpha == 0 &&
+                       (exHidden & WS_EX_LAYERED) && !hidAgain &&
+                       shown && exAfter == exBefore && !shownAgain;
+            char b[160];
+            snprintf(b, sizeof b,
+                     "identified=%d hid=%d alpha=%d exHidden=0x%llx "
+                     "shown=%d exRestored=%d",
+                     identified ? 1 : 0, hid ? 1 : 0, (int)alpha,
+                     (unsigned long long)exHidden, shown ? 1 : 0,
+                     exAfter == exBefore ? 1 : 0);
+            bubbleDetail = b;
+            DestroyWindow(fake);
+        }
+        all &= check("caption bubble identify/hide(alpha0)/show",
+                     bubbleOk, bubbleDetail);
     }
     // settings dialog: tab switch keeps values, cancel discards,
     // confirm applies + persists. Dialog is created hidden.
@@ -9577,6 +9807,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         ApplyChromeWindowModeSoon();  // always ghost-hidden
         SyncCaptionPrefOnStartup();
     }
+    // Keeps the caption bubble hidden/shown per the toggle, including
+    // bubble windows Chrome creates later. Started even if Chrome
+    // failed to launch now (it may be launched later from settings).
+    StartCaptionBubbleGuard();
     ApplyVolume();
     ApplyMpvSettings();
     if (g_set.alwaysOnTop)
