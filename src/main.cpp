@@ -30,7 +30,7 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 
-static const wchar_t* kAppVersion = L"2.0.0";
+static const wchar_t* kAppVersion = L"2.0.1";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -384,6 +384,7 @@ static int g_fileGen = 0;
 static bool g_eofHandled = false;
 
 static bool ChromeMuted() { return g_set.soundOutput == 1; }
+extern std::atomic<bool> g_pendingStart;  // defined in playback/sync section
 
 // ---------- HTTP server (127.0.0.1, token) ----------
 static std::mutex g_sseMu;
@@ -428,7 +429,9 @@ const token = new URLSearchParams(location.search).get('token') || '';
 const au = document.getElementById('au');
 const statusEl = document.getElementById('status');
 let offset = 0, wantPlay = false, rate = 1, vol = 0.8, muted = false, loaded = false, playErr = '';
-function tryPlay(){ const pr = au.play(); if (pr) pr.then(()=>{ playErr=''; }).catch(e=>{ playErr = '재생 시작 실패: ' + e.name; }); }
+function tryPlay(){ const pr = au.play(); if (pr) pr.then(()=>{ playErr=''; }).catch(e=>{ if (e.name !== 'AbortError') playErr = '재생 시작 실패: ' + e.name; }); }
+au.addEventListener('playing', () => { playErr=''; });
+au.addEventListener('canplay', () => { if (wantPlay && au.paused) tryPlay(); });
 function applyVol(){ au.volume = vol; au.muted = muted; }
 function loadAt(pos, play){
   offset = pos; loaded = true; wantPlay = play;
@@ -448,6 +451,7 @@ es.onmessage = (e) => {
   else if (c.cmd === 'mute') { muted = !!c.muted; applyVol(); }
 };
 setInterval(() => {
+  if (wantPlay && loaded && au.paused && au.readyState >= 2) tryPlay();
   const pos = loaded ? offset + (au.currentTime || 0) : 0;
   statusEl.textContent =
     '상태: ' + (!loaded ? '파일 대기 중' : (au.paused ? '일시정지' : '재생 중')) + '\n' +
@@ -621,7 +625,7 @@ static void HandleConn(SOCKET s) {
         { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
         if (!file.empty()) {
             double pos = g_mpv.GetDouble("time-pos", 0);
-            bool paused = g_mpv.GetFlag("pause", false);
+            bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
             char j[256];
             snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
                      pos, paused ? "false" : "true", g_set.muted ? 0.0 : g_set.volume,
@@ -887,18 +891,46 @@ static void ApplyChromeWindowMode() {
 // The Chrome window appears a moment after launch; keep applying the
 // saved mode (default: hidden) until it shows up, so it does not sit
 // visible on the desktop.
+// Live Caption does not start while the Chrome window has never been
+// visible: with the window hidden from launch, audio plays but no
+// caption bubble appears until the user opens caption settings (which
+// shows the window) once (user report 2026-12-20, v2.0.0). So keep the
+// window visible until the first audio is actually playing, then apply
+// the saved mode (default hidden). If no file is opened, hide after a
+// grace period so the window does not sit on the desktop.
+static std::atomic<bool> g_chromeFirstPlaySeen{false};
+static std::atomic<bool> g_chromeShowThread{false};
 static void ApplyChromeWindowModeSoon() {
+    if (g_chromeShowThread.exchange(true)) return;
     std::thread([]() {
-        for (int i = 0; i < 40 && g_running; i++) {
-            if (FindChromeWindow()) {
-                ApplyChromeWindowMode();
-                // Chrome may restore itself once more while loading.
-                Sleep(800);
-                ApplyChromeWindowMode();
-                return;
+        struct Guard { ~Guard() { g_chromeShowThread = false; } } guard;
+        HWND hwnd = nullptr;
+        for (int i = 0; i < 40 && g_running && !hwnd; i++) {
+            hwnd = FindChromeWindow();
+            if (!hwnd) Sleep(250);
+        }
+        if (!hwnd) return;
+        if (g_set.chromeWindowMode == 0) { ApplyChromeWindowMode(); return; }
+        ShowWindow(hwnd, SW_RESTORE);
+        long long start = NowMs();
+        while (g_running && NowMs() - start < 30000) {
+            bool hasFile, paused; double pos; long long reportMs;
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                hasFile = g_st.hasFile; paused = g_st.chromePaused;
+                pos = g_st.chromePos; reportMs = g_st.chromeReportMs;
             }
+            if (hasFile && !paused && pos > 0.2 && NowMs() - reportMs < 2000) {
+                g_chromeFirstPlaySeen = true;
+                Sleep(1500);  // let the caption engine attach while visible
+                break;
+            }
+            if (!hasFile && NowMs() - start > 8000) break;
             Sleep(250);
         }
+        ApplyChromeWindowMode();
+        Sleep(800);
+        ApplyChromeWindowMode();
     }).detach();
 }
 
@@ -1268,7 +1300,7 @@ static void StartUpdateLoop() {
 }
 
 // ---------- playback / sync ----------
-static std::atomic<bool> g_pendingStart{false};
+std::atomic<bool> g_pendingStart{false};
 static long long g_pendingStartMs = 0;
 static long long g_lastCorrectionMs = 0;
 static long long g_lastSeekMs = 0;
@@ -1416,6 +1448,11 @@ static void LoadFileAt(int index) {
     snprintf(rb, sizeof rb, "%.3f", g_rate);
     g_mpv.SetProp("speed", rb);
     SendLoadCmd(0, true);
+    // First playback of the session: keep the Chrome window visible
+    // until audio is actually playing so Live Caption attaches, then
+    // ApplyChromeWindowModeSoon hides it again.
+    if (!g_chromeFirstPlaySeen && g_set.chromeWindowMode != 0)
+        ApplyChromeWindowModeSoon();
     g_pendingStart = true;
     g_pendingStartMs = NowMs();
     g_lastCorrectionMs = NowMs();
@@ -1544,7 +1581,8 @@ static void SyncTick() {
     }
 
     if (g_pendingStart) {
-        bool chromePlaying = connected && !chromePaused && reportMs > g_pendingStartMs;
+        bool chromePlaying = connected && !chromePaused && reportMs > g_pendingStartMs &&
+                             chromePos > 0.15;
         if (chromePlaying) {
             char b[64];
             snprintf(b, sizeof b, "%.3f", chromePos);
@@ -1552,7 +1590,7 @@ static void SyncTick() {
             g_mpv.SetProp("pause", "no");
             g_pendingStart = false;
             g_lastCorrectionMs = now;
-        } else if (now - g_pendingStartMs > 5000) {
+        } else if (now - g_pendingStartMs > 12000) {
             g_mpv.SetProp("pause", "no");
             g_pendingStart = false;
             g_lastCorrectionMs = now;
@@ -1584,13 +1622,30 @@ static void SyncTick() {
     }
     if (!mpvPaused && !chromePaused) {
         double diff = chromePos - mpvPos;
-        if (std::fabs(diff) > 0.8 && now - g_lastCorrectionMs > 2500 && now - g_lastSeekMs > 1500) {
+        // Reload-seeking the Chrome stream stalls ~2.5s in loudnorm
+        // buffering and interrupts the pending play() (AbortError shown
+        // as "재생 시작 실패"), so a 0.8s threshold looped forever
+        // (measured 2026-12-20). Nudge the audio rate instead and only
+        // reload-seek on a large drift.
+        static int nudge = 0;  // -1 slow, 0 normal, +1 fast
+        if (std::fabs(diff) > 4.0 && now - g_lastCorrectionMs > 8000 &&
+            now - g_lastSeekMs > 3000) {
             char j[128];
             snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}", mpvPos);
             BroadcastCmd(j);
             g_lastCorrectionMs = now;
+            nudge = 0;
             std::lock_guard<std::mutex> lk(g_st.mu);
             g_st.corrections++;
+        } else {
+            int want = diff < -0.8 ? 1 : (diff > 0.8 ? -1 : (std::fabs(diff) < 0.35 ? 0 : nudge));
+            if (want != nudge) {
+                nudge = want;
+                double r = g_rate * (nudge > 0 ? 1.15 : (nudge < 0 ? 0.85 : 1.0));
+                char j[128];
+                snprintf(j, sizeof j, "{\"cmd\":\"rate\",\"rate\":%.3f}", r);
+                BroadcastCmd(j);
+            }
         }
     }
 }
@@ -2664,7 +2719,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.0", std::wstring(kAppVersion) == L"2.0.0",
+    all &= check("version is 2.0.1", std::wstring(kAppVersion) == L"2.0.1",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -2777,7 +2832,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.0\"") != std::string::npos);
+                     st.find("\"version\":\"2.0.1\"") != std::string::npos);
     }
     // single-instance /open forwarding (selftest records the playlist)
     {
@@ -2817,18 +2872,18 @@ static int RunSelfTest(const std::wstring& file) {
         wchar_t url[256];
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
         AiOpenUpdater::ProgramUpdateInfo info;
-        auto st = CheckUpdateSync(url, L"2.0.0", info);
+        auto st = CheckUpdateSync(url, L"2.0.1", info);
         all &= check("update check detects newer (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.0", g_port);
-        st = CheckUpdateSync(url, L"2.0.0", info);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.1", g_port);
+        st = CheckUpdateSync(url, L"2.0.1", info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
         // hash mismatch must refuse (fake setup bytes, zero hash)
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
-        CheckUpdateSync(url, L"2.0.0", info);
+        CheckUpdateSync(url, L"2.0.1", info);
         std::wstring tempFile;
         int r = DownloadAndVerifyUpdate(info, tempFile);
         all &= check("update hash mismatch refused + file deleted",
