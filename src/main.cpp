@@ -13,6 +13,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
+#include <winhttp.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -29,8 +30,9 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "winhttp.lib")
 
-static const wchar_t* kAppVersion = L"2.0.2";
+static const wchar_t* kAppVersion = L"2.0.3";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -290,7 +292,7 @@ struct Settings {
     double volume = 0.8;
     bool muted = false;
     int skipSec = 10;          // 5 / 10 / 30
-    int chromeWindowMode = 2;  // 0 show, 1 minimize, 2 ghost-hide (default)
+    bool captionOn = true;     // Chrome live caption on/off (main-bar toggle)
     int soundOutput = 0;       // 0 chrome audible, 1 native audible (chrome muted)
     bool ccOn = true;
     int fileAssoc = -1;        // -1 never chosen, 0 off, 1 on
@@ -320,7 +322,7 @@ static void LoadSettings() {
     g_set.muted = getI("muted", 0) != 0;
     g_set.skipSec = getI("skipSec", 10);
     if (g_set.skipSec != 5 && g_set.skipSec != 10 && g_set.skipSec != 30) g_set.skipSec = 10;
-    g_set.chromeWindowMode = std::clamp(getI("chromeWindowMode", 2), 0, 2);
+    g_set.captionOn = getI("captionOn", 1) != 0;
     g_set.soundOutput = std::clamp(getI("soundOutput", 0), 0, 1);
     g_set.ccOn = getI("ccOn", 1) != 0;
     g_set.fileAssoc = getI("fileAssoc", -1);
@@ -329,10 +331,10 @@ static void SaveSettings() {
     SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
     char buf[512];
     snprintf(buf, sizeof buf,
-             "volume=%.3f\nmuted=%d\nskipSec=%d\nchromeWindowMode=%d\n"
+             "volume=%.3f\nmuted=%d\nskipSec=%d\ncaptionOn=%d\n"
              "soundOutput=%d\nccOn=%d\nfileAssoc=%d\n",
              g_set.volume, g_set.muted ? 1 : 0, g_set.skipSec,
-             g_set.chromeWindowMode, g_set.soundOutput, g_set.ccOn ? 1 : 0,
+             g_set.captionOn ? 1 : 0, g_set.soundOutput, g_set.ccOn ? 1 : 0,
              g_set.fileAssoc);
     HANDLE f = CreateFileW(SettingsPath().c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -545,6 +547,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_CONTEXT (WM_APP + 4)
 #define WM_APP_UPDATE (WM_APP + 5)
 #define WM_APP_REAPPLY_CHROME (WM_APP + 6)
+#define WM_APP_CAPTION_TOGGLE_DONE (WM_APP + 7)
 
 static void HandleConn(SOCKET s) {
     std::string req;
@@ -668,11 +671,14 @@ static void HandleConn(SOCKET s) {
             snprintf(b, sizeof b,
                      "{\"hasFile\":%s,\"chromeConnected\":%s,\"chromePos\":%.3f,\"chromePaused\":%s,"
                      "\"chromeMuted\":%s,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
+                     "\"captionOn\":%s,\"mpvMuted\":%s,"
                      "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\",\"chromeVis\":\"%s\"}",
                      g_st.hasFile ? "true" : "false", g_st.chromeConnected ? "true" : "false",
                      g_st.chromePos, g_st.chromePaused ? "true" : "false",
                      ChromeMuted() ? "true" : "false", g_set.volume, g_st.corrections,
                      g_mpv.GetDouble("time-pos", 0), g_mpv.GetFlag("pause", false) ? "true" : "false",
+                     g_set.captionOn ? "true" : "false",
+                     g_mpv.GetFlag("mute", false) ? "true" : "false",
                      g_playlist.size(), g_playIndex, WideToUtf8(kAppVersion).c_str(),
                      g_st.chromeVis.c_str());
             j = b;
@@ -868,7 +874,7 @@ static bool LaunchChrome(std::wstring& err) {
     // so nothing visible flashes before the ghost attributes land; it is
     // resized to normal size (still alpha 0) right after. It must still
     // be created on-screen or Chrome keeps the page "hidden" forever.
-    bool ghost = g_set.chromeWindowMode != 0 && !g_captionSettingsOpen;
+    bool ghost = !g_captionSettingsOpen;  // always ghost; no show/hide toggle
     std::wstring cmd = L"\"" + chrome + L"\" --app=" + Utf8ToWide(url) +
         L" --user-data-dir=\"" + ChromeProfileDir() + L"\"" +
         L" --remote-debugging-port=0"
@@ -988,25 +994,22 @@ static void MakeChromeNormal(HWND hwnd, bool foreground) {
     ShowWindow(hwnd, SW_RESTORE);
     if (foreground) SetForegroundWindow(hwnd);
 }
+// The Chrome window is always ghost-hidden; the only exception is the
+// caption settings page the user opens themselves, shown as a normal
+// window until its tab closes. There is deliberately no show/hide
+// toggle for the window (user correction 2026-12-20: the toggle they
+// asked for is live caption on/off, not the window).
 static void ApplyChromeWindowMode() {
     HWND hwnd = FindChromeWindow();
     if (!hwnd) hwnd = FindChromeWindowEarly();
     if (!hwnd) return;
-    if (g_captionSettingsOpen) {
-        MakeChromeNormal(hwnd, true);
-    } else if (g_set.chromeWindowMode == 0) {
-        MakeChromeNormal(hwnd, true);
-    } else if (g_set.chromeWindowMode == 1) {
-        MakeChromeNormal(hwnd, false);
-        ShowWindow(hwnd, SW_MINIMIZE);
-    } else {
-        MakeChromeGhost(hwnd);
-    }
+    if (g_captionSettingsOpen) MakeChromeNormal(hwnd, true);
+    else MakeChromeGhost(hwnd);
 }
 // While ghost-hidden, re-apply if Chrome reset the attributes (tab
 // switch, its own show/hide). Called from the main timer; no focus steal.
 static void EnsureChromeGhost() {
-    if (g_set.chromeWindowMode != 2 || g_captionSettingsOpen) return;
+    if (g_captionSettingsOpen) return;
     HWND hwnd = FindChromeWindow();
     if (!hwnd) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1017,12 +1020,6 @@ static void EnsureChromeGhost() {
               (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_TRANSPARENT) &&
               !(ex & WS_EX_APPWINDOW) && (ex & WS_EX_TOPMOST);
     if (!ok) MakeChromeGhost(hwnd);
-}
-// Menu / main-bar toggle: show <-> ghost-hide, persisted in settings.
-static void ToggleChromeWindow() {
-    g_set.chromeWindowMode = g_set.chromeWindowMode == 0 ? 2 : 0;
-    SaveSettings();
-    if (!g_captionSettingsOpen) ApplyChromeWindowMode();
 }
 static std::atomic<bool> g_chromeShowThread{false};
 static void ApplyChromeWindowModeSoon() {
@@ -1070,10 +1067,10 @@ static bool CdpResponseComplete(const std::string& r) {
     return false;
 }
 static bool CdpHttp(int port, const char* method, const std::string& path,
-                    std::string& response) {
+                    std::string& response, DWORD timeoutMs = 3000) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return false;
-    DWORD timeout = 3000;
+    DWORD timeout = timeoutMs;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
     sockaddr_in addr{};
@@ -1163,6 +1160,432 @@ static bool OpenCaptionSettings() {
         if (OpenCaptionSettingsViaCdp(profile)) return true;
     }
     return false;
+}
+
+
+// ---------- Chrome live caption on/off ----------
+// The main-bar/menu toggle turns Chrome's live caption itself on/off,
+// not the (always ghost-hidden) Chrome window. It flips the real
+// accessibility.captions.live_caption_enabled preference by clicking
+// the actual toggle in chrome://settings/accessibility through CDP,
+// matched by pref key (not label text, so UI language does not matter).
+// Measured 2026-12-20 in a temp profile: click flips checked state in
+// <1s and the value persists in Preferences (true->false and back).
+// The settings tab is created in the ghost window, so nothing shows on
+// screen; it is closed afterwards unless the user already had it open.
+// Audio/video playback is untouched, so toggling never interrupts or
+// desyncs playback. On failure the caller reverts the toggle state.
+static int ParseCaptionPref(const std::string& json) {
+    size_t p = json.find("\"live_caption_enabled\"");
+    if (p == std::string::npos) return -1;
+    p = json.find(':', p);
+    if (p == std::string::npos) return -1;
+    while (p + 1 < json.size() && (json[p + 1] == ' ' || json[p + 1] == '\t')) p++;
+    if (json.compare(p + 1, 4, "true") == 0) return 1;
+    if (json.compare(p + 1, 5, "false") == 0) return 0;
+    return -1;
+}
+static int ReadCaptionPrefFromProfile() {
+    std::wstring path = ChromeProfileDir() + L"\\Default\\Preferences";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    std::string s;
+    char buf[65536];
+    DWORD got = 0;
+    while (s.size() < 8 * 1024 * 1024 &&
+           ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0)
+        s.append(buf, got);
+    CloseHandle(f);
+    return ParseCaptionPref(s);
+}
+
+static void CaptionToggleLog(const std::string& line);
+// Minimal CDP websocket client (WinHTTP) for Runtime.evaluate.
+struct CdpWs {
+    HINTERNET session = nullptr, connect = nullptr, request = nullptr, ws = nullptr;
+    ~CdpWs() { Close(); }
+    void Close() {
+        if (ws) {
+            WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
+                                  nullptr, 0);
+            WinHttpCloseHandle(ws);
+            ws = nullptr;
+        }
+        if (request) { WinHttpCloseHandle(request); request = nullptr; }
+        if (connect) { WinHttpCloseHandle(connect); connect = nullptr; }
+        if (session) { WinHttpCloseHandle(session); session = nullptr; }
+    }
+    bool Open(int port, const std::string& path) {
+        session = WinHttpOpen(L"EasyPlayer", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session) return false;
+        connect = WinHttpConnect(session, L"127.0.0.1", (INTERNET_PORT)port, 0);
+        if (!connect) return false;
+        request = WinHttpOpenRequest(connect, L"GET", Utf8ToWide(path).c_str(),
+                                     nullptr, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+        if (!request) return false;
+        DWORD timeout = 5000;
+        WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT,
+                         &timeout, sizeof timeout);
+        WinHttpSetOption(request, WINHTTP_OPTION_SEND_TIMEOUT,
+                         &timeout, sizeof timeout);
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+                              nullptr, 0))
+            return false;
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+            return false;
+        if (!WinHttpReceiveResponse(request, nullptr)) return false;
+        ws = WinHttpWebSocketCompleteUpgrade(request, 0);
+        return ws != nullptr;
+    }
+    bool Send(const std::string& text) {
+        return ws && WinHttpWebSocketSend(
+                   ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                   (PVOID)text.data(), (DWORD)text.size()) == ERROR_SUCCESS;
+    }
+    bool Recv(std::string& out) {
+        out.clear();
+        char buf[16384];
+        for (;;) {
+            DWORD got = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+            DWORD r = WinHttpWebSocketReceive(ws, buf, sizeof buf, &got, &type);
+            if (r != ERROR_SUCCESS) {
+                CaptionToggleLog("ws recv error=" + std::to_string(r));
+                return false;
+            }
+            if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) return false;
+            out.append(buf, got);
+            if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
+                type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE)
+                return true;
+            if (out.size() > 4 * 1024 * 1024) return false;
+        }
+    }
+};
+// Evaluate JS, return its string value (our expressions return simple
+// ASCII status strings). Skips CDP event messages until the reply id.
+static int CdpEval(CdpWs& ws, int& nextId, const std::string& expr,
+                   std::string& value) {
+    int id = nextId++;
+    std::string req = "{\"id\":" + std::to_string(id) +
+        ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"" +
+        JsonEscape(expr) + "\",\"returnByValue\":true,\"awaitPromise\":true}}";
+    if (!ws.Send(req)) {
+        CaptionToggleLog("ws send FAILED err=" + std::to_string(GetLastError()));
+        return -1;
+    }
+    std::string prefix = "{\"id\":" + std::to_string(id) + ",";
+    for (int i = 0; i < 100; i++) {
+        std::string msg;
+        if (!ws.Recv(msg)) return -1;
+        if (msg.rfind(prefix, 0) != 0) continue;
+        size_t p = msg.find("\"value\":\"");
+        if (p == std::string::npos) { value.clear(); return 0; }
+        p += 9;
+        value.clear();
+        for (size_t k = p; k < msg.size(); k++) {
+            if (msg[k] == '\\' && k + 1 < msg.size()) { value += msg[++k]; continue; }
+            if (msg[k] == '"') break;
+            value += msg[k];
+        }
+        return 1;
+    }
+    return 0;
+}
+static const char* kCaptionFindJs =
+    "(() => { let t=null;"
+    "(function walk(root,d){ if(!root||d>30||t) return;"
+    "for(const el of root.querySelectorAll('*')){"
+    "if(el.tagName && el.tagName.toLowerCase()==='settings-toggle-button' &&"
+    "el.pref && el.pref.key==='accessibility.captions.live_caption_enabled')"
+    "{ t=el; return; }"
+    "if(el.shadowRoot) walk(el.shadowRoot,d+1); if(t) return; } })(document,0);"
+    "return t ? ('checked='+t.checked) : 'not-found'; })()";
+static const char* kCaptionClickJs =
+    "(() => { let t=null;"
+    "(function walk(root,d){ if(!root||d>30||t) return;"
+    "for(const el of root.querySelectorAll('*')){"
+    "if(el.tagName && el.tagName.toLowerCase()==='settings-toggle-button' &&"
+    "el.pref && el.pref.key==='accessibility.captions.live_caption_enabled')"
+    "{ t=el; return; }"
+    "if(el.shadowRoot) walk(el.shadowRoot,d+1); if(t) return; } })(document,0);"
+    "if(!t) return 'not-found';"
+    "const inner=t.shadowRoot && t.shadowRoot.querySelector('cr-toggle');"
+    "if(inner) inner.click(); else t.click();"
+    "return 'clicked'; })()";
+
+// The settings page exposes chrome.settingsPrivate; setting the pref
+// directly avoids depending on the settings UI being built (a restored
+// background tab in the ghost window may never build its DOM, measured
+// 2026-12-20: toggle not-found even after activate+reload). DOM click
+// remains as fallback.
+static const char* kCaptionGetPrefJs =
+    "new Promise(r=>{try{chrome.settingsPrivate.getPref("
+    "'accessibility.captions.live_caption_enabled',"
+    "p=>r('checked='+(p&&p.value)));}catch(e){r('err:'+e.message)}})";
+static std::string CaptionSetPrefJs(bool desired) {
+    return std::string(
+        "new Promise(r=>{try{chrome.settingsPrivate.setPref("
+        "'accessibility.captions.live_caption_enabled',") +
+        (desired ? "true" : "false") +
+        ",()=>r('set:'+(chrome.runtime.lastError?"
+        "chrome.runtime.lastError.message:'ok')));"
+        "}catch(e){r('err:'+e.message)}})";
+}
+
+// Extract a target id from a /json/list or /json/new response. When
+// urlNeedle is given, the id of the object containing that URL.
+static std::string CdpTargetId(const std::string& json,
+                               const std::string& urlNeedle) {
+    size_t upos = urlNeedle.empty() ? std::string::npos : json.find(urlNeedle);
+    size_t obj = (upos == std::string::npos) ? 0 : json.rfind('{', upos);
+    if (obj == std::string::npos) obj = 0;
+    size_t ipos = json.find("\"id\": \"", obj);
+    if (ipos == std::string::npos) return "";
+    if (upos != std::string::npos && ipos > upos) return "";
+    size_t begin = ipos + 7;
+    size_t end = json.find('"', begin);
+    return end == std::string::npos ? "" : json.substr(begin, end - begin);
+}
+
+static void CaptionToggleLog(const std::string& line) {
+    std::wstring path = AppDataDir() + L"\\caption-toggle.log";
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 256 * 1024) {
+        CloseHandle(f);
+        f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    std::string out = line + "\n";
+    DWORD w = 0;
+    WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr);
+    CloseHandle(f);
+}
+static bool SetChromeCaptionPref(bool desired) {
+    CaptionToggleLog(std::string("apply desired=") + (desired ? "on" : "off"));
+    std::wstring profile = ChromeProfileDir();
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int port = 0;
+        for (int i = 0; i < 50; i++) {
+            port = ReadDevToolsPort(profile);
+            std::string ver;
+            bool verOk = port != 0 &&
+                CdpHttp(port, "GET", "/json/version", ver, 700) &&
+                ver.find("webSocketDebuggerUrl") != std::string::npos;
+            if (i % 10 == 0)
+                CaptionToggleLog("port candidate=" + std::to_string(port) +
+                                 (verOk ? " ok" : " invalid resp=" +
+                                  ver.substr(0, 120)));
+            if (verOk) break;
+            port = 0;
+            bool chromeAlive;
+            { std::lock_guard<std::mutex> lk(g_st.mu); chromeAlive = g_st.chromeConnected; }
+            if (i == 10 && !chromeAlive && !FindChromeWindowEarly()) {
+                // No Chrome at all: launch it (ghost). If the audio page
+                // is connected or a window exists, the port file is just
+                // stale; keep waiting instead of relaunching.
+                std::wstring err;
+                if (!LaunchChrome(err)) return false;
+                ApplyChromeWindowModeSoon();
+            }
+            Sleep(200);
+        }
+        if (port == 0) { CaptionToggleLog("no devtools port"); continue; }
+        CaptionToggleLog("port=" + std::to_string(port) +
+                         " attempt=" + std::to_string(attempt));
+        std::string list;
+        std::string targetId;
+        bool created = false;
+        bool listOk = CdpHttp(port, "GET", "/json/list", list);
+        CaptionToggleLog(std::string("list ") + (listOk ? "ok" : "FAILED") +
+                         " bytes=" + std::to_string(list.size()));
+        if (listOk)
+            targetId = CdpTargetId(list, "\"url\": \"chrome://settings/accessibility");
+        // A restored settings tab is lazy/broken (no UI, no
+        // settingsPrivate; measured 2026-12-20). Prefer a fresh tab
+        // unless the user is looking at the page themselves. Create the
+        // fresh tab before closing the old one: closing the window's
+        // only tab exits the Chrome instance.
+        std::string oldTargetId;
+        if (!targetId.empty() && !g_captionSettingsOpen) {
+            oldTargetId = targetId;
+            targetId.clear();
+        }
+        if (targetId.empty()) {
+            std::string createdResp;
+            bool createOk = false;
+            for (int k = 0; k < 6 && !createOk; k++) {
+                createOk = CdpHttp(port, "PUT",
+                         "/json/new?chrome://settings/accessibility", createdResp);
+                if (!createOk) Sleep(600);
+            }
+            CaptionToggleLog(std::string("create tab ") +
+                             (createOk ? "ok" : "FAILED") + " resp=" +
+                             createdResp.substr(0, 160));
+            if (!createOk) continue;
+            targetId = CdpTargetId(createdResp, "");
+            created = true;
+            if (targetId.empty()) {
+                CaptionToggleLog("create tab failed");
+                targetId = oldTargetId;  // fall back to the existing tab
+                created = false;
+                if (targetId.empty()) continue;
+            } else if (!oldTargetId.empty()) {
+                std::string resp;
+                CdpHttp(port, "GET", "/json/close/" + oldTargetId, resp);
+            }
+        }
+        bool ok = false;
+        CaptionToggleLog("target=" + targetId + (created ? " created" : " existing"));
+        {
+            // A session-restored/background settings tab has no UI built
+            // yet (toggle not found, measured 2026-12-20). Activating it
+            // in the ghost window builds the page invisibly.
+            std::string act;
+            CdpHttp(port, "GET", "/json/activate/" + targetId, act);
+        }
+        {
+            CdpWs ws;
+            bool wsOk = ws.Open(port, "/devtools/page/" + targetId);
+            CaptionToggleLog(wsOk ? "ws open ok" : "ws open FAILED");
+            if (wsOk) {
+                int nextId = 1;
+                std::string v;
+                // Primary: settingsPrivate get/set pref.
+                for (int i = 0; i < 10 && !ok; i++) {
+                    int r = CdpEval(ws, nextId, kCaptionGetPrefJs, v);
+                    if (r < 0) break;
+                    if (r > 0 && v.rfind("checked=", 0) == 0) {
+                        bool cur = v == "checked=true";
+                        CaptionToggleLog("getPref: " + v);
+                        if (cur == desired) { ok = true; break; }
+                        std::string sv;
+                        if (CdpEval(ws, nextId, CaptionSetPrefJs(desired), sv) > 0)
+                            CaptionToggleLog("setPref: " + sv);
+                        for (int k = 0; k < 40; k++) {
+                            Sleep(300);
+                            if (CdpEval(ws, nextId, kCaptionGetPrefJs, v) > 0 &&
+                                v == (desired ? "checked=true" : "checked=false")) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if (r > 0 && !v.empty()) {
+                        CaptionToggleLog("getPref: " + v);
+                        if (v.rfind("err:", 0) == 0) break;
+                    }
+                    v.clear();
+                    Sleep(400);
+                }
+                if (!ok) {
+                // Wait for the settings UI to build the toggle.
+                for (int i = 0; i < 10; i++) {
+                    int r = CdpEval(ws, nextId, kCaptionFindJs, v);
+                    if (r < 0) { v.clear(); break; }
+                    if (r > 0 && v.rfind("checked=", 0) == 0) break;
+                    v.clear();
+                    Sleep(400);
+                }
+                if (v.rfind("checked=", 0) != 0) {
+                    std::string rv;
+                    CdpEval(ws, nextId, "location.reload(); 'reloading'", rv);
+                    CaptionToggleLog("toggle not found, reloading settings page");
+                    for (int i = 0; i < 20; i++) {
+                        Sleep(400);
+                        int r = CdpEval(ws, nextId, kCaptionFindJs, v);
+                        if (r < 0) { v.clear(); break; }
+                        if (r > 0 && v.rfind("checked=", 0) == 0) break;
+                        v.clear();
+                    }
+                }
+                CaptionToggleLog("find: " + (v.empty() ? std::string("(none)") : v));
+                if (v.rfind("checked=", 0) == 0) {
+                    bool cur = v == "checked=true";
+                    if (cur == desired) {
+                        ok = true;
+                    } else if (CdpEval(ws, nextId, kCaptionClickJs, v) > 0 &&
+                               v == "clicked") {
+                        CaptionToggleLog("clicked");
+                        for (int i = 0; i < 40; i++) {
+                            Sleep(300);
+                            if (CdpEval(ws, nextId, kCaptionFindJs, v) > 0 &&
+                                v == (desired ? "checked=true" : "checked=false")) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                }  // if (!ok) DOM fallback
+            }
+        }
+        // Close the tab unless the user is looking at it themselves
+        // (caption settings opened from the UI). A leftover background
+        // settings tab would keep the audio page hidden.
+        if (created || !g_captionSettingsOpen) {
+            std::string list2;
+            int pages = 0;
+            if (CdpHttp(port, "GET", "/json/list", list2)) {
+                size_t pos = 0;
+                while ((pos = list2.find("\"type\": \"page\"", pos)) != std::string::npos) {
+                    pages++;
+                    pos += 8;
+                }
+            }
+            if (pages >= 2) {
+                std::string closeResp;
+                CdpHttp(port, "GET", "/json/close/" + targetId, closeResp);
+            }
+        }
+        CaptionToggleLog(ok ? "result ok" : "result FAILED");
+        if (ok) return true;
+    }
+    return false;
+}
+
+static std::atomic<int> g_captionApplyPending{-1};
+static std::atomic<bool> g_captionApplyBusy{false};
+static void RequestCaptionPrefApply(bool desired) {
+    g_captionApplyPending = desired ? 1 : 0;
+    if (g_captionApplyBusy.exchange(true)) return;
+    std::thread([]() {
+        for (;;) {
+            int want = g_captionApplyPending.exchange(-1);
+            if (want < 0) break;
+            bool ok = SetChromeCaptionPref(want != 0);
+            if (g_main)
+                PostMessageW(g_main, WM_APP_CAPTION_TOGGLE_DONE,
+                             ok ? 1 : 0, (LPARAM)want);
+            if (g_captionApplyPending.load() < 0) break;
+        }
+        g_captionApplyBusy = false;
+        int want = g_captionApplyPending.load();
+        if (want >= 0) RequestCaptionPrefApply(want != 0);
+    }).detach();
+}
+static void SetChromeCaption(bool on) {
+    g_set.captionOn = on;
+    SaveSettings();
+    RequestCaptionPrefApply(on);
+    if (g_main) PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
+}
+static void ToggleChromeCaption() { SetChromeCaption(!g_set.captionOn); }
+// If the saved toggle disagrees with the profile preference (user
+// changed it in Chrome settings), re-apply the saved state at startup.
+static void SyncCaptionPrefOnStartup() {
+    int pref = ReadCaptionPrefFromProfile();
+    if (pref >= 0 && (pref != 0) != g_set.captionOn)
+        RequestCaptionPrefApply(g_set.captionOn);
 }
 
 // ---------- file association (user opt-in only) ----------
@@ -1764,16 +2187,16 @@ static void SyncTick() {
 // ---------- UI ----------
 enum {
     ID_OPEN = 1001, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
-    ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS, ID_CHROME_WIN,
+    ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS, ID_CAPTION_TOGGLE,
     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME,
     ID_MENU_PLAY = 2001, ID_MENU_BACK, ID_MENU_FWD, ID_MENU_PLAYLIST,
-    ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CHROME_WIN,
+    ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CAPTION_TOGGLE,
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
-static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnChromeWin = nullptr;
+static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
 static HWND g_tooltip = nullptr;
 static bool g_fullscreen = false;
@@ -1785,6 +2208,8 @@ static bool g_seekDragging = false;
 static bool g_menuOpen = false;
 static bool g_settingsOpen = false;
 static bool g_cursorHidden = false;
+static std::wstring g_statusNote;
+static long long g_statusNoteMs = 0;
 static const int BAR_H = 88;
 static HFONT g_font = nullptr;
 static HFONT g_iconFont = nullptr;
@@ -1832,11 +2257,11 @@ static void Layout() {
     btn(GetDlgItem(g_main, ID_BACK), 36);
     btn(GetDlgItem(g_main, ID_FWD), 36);
     // right group, anchored to the right edge:
-    // speed, audio, CC, playlist, mute, volume(84px), update?,
-    // chrome window toggle, fullscreen, settings
+    // speed, audio, CC (embedded subs), playlist, mute, volume(84px),
+    // update?, chrome caption toggle, fullscreen, settings
     bool upd = UpdateButtonVisible();
     int rightW = 52 + 4 + 36 + 4 + 44 + 4 + 36 + 4 + 32 + 4 + 84 + 4 +
-                 (upd ? 36 + 4 : 0) + 36 + 4 + 36 + 4 + 36;
+                 (upd ? 36 + 4 : 0) + 44 + 4 + 36 + 4 + 36;
     int rx = std::max(x + 8, w - 8 - rightW);
     auto rbtn = [&](HWND c, int cw) { mv(c, rx, by, cw, bh); rx += cw + 4; };
     rbtn(g_btnSpeed, 52);
@@ -1851,12 +2276,12 @@ static void Layout() {
         ShowWindow(g_btnUpdate, (g_barVisible && upd) ? SW_SHOW : SW_HIDE);
         if (upd) rx += 36 + 4;
     }
-    rbtn(g_btnChromeWin, 36);
+    rbtn(g_btnCaption, 44);
     rbtn(GetDlgItem(g_main, ID_FULL), 36);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 36);
     if (g_status) mv(g_status, 8, 66, std::max(50, w - 16), 20);
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
-                 ID_PLAYLIST, ID_MUTE, ID_CHROME_WIN, ID_FULL, ID_SETTINGS,
+                 ID_PLAYLIST, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
                  ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
@@ -1978,7 +2403,7 @@ static HMENU BuildSubMenu() {
     RefreshTracks();
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_set.ccOn ? MF_CHECKED : 0),
-                ID_MENU_CC_TOGGLE, L"자막 켜기");
+                ID_MENU_CC_TOGGLE, L"내장 자막 켜기");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     int idx = 0;
     for (auto& t : g_tracks) {
@@ -1987,7 +2412,7 @@ static HMENU BuildSubMenu() {
                     ID_SUB_BASE + idx, TrackLabel(t).c_str());
         idx++;
     }
-    if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"자막 트랙 없음");
+    if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_SUB_FILE, L"자막 파일 불러오기…");
     return m;
@@ -2025,8 +2450,8 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_CAPTION:
         OpenCaptionSettingsUi(nullptr);
         break;
-    case ID_MENU_CHROME_WIN:
-        ToggleChromeWindow();
+    case ID_MENU_CAPTION_TOGGLE:
+        ToggleChromeCaption();
         break;
     }
 }
@@ -2040,9 +2465,7 @@ static void ShowPopupMenu(HMENU menu, int x, int y) {
     g_menuOpen = false;
     g_lastMouseMs = NowMs();
     if (cmd) HandleMenuCommand(cmd);
-    // Showing the Chrome window keeps it in front; otherwise focus main.
-    if (!(cmd == ID_MENU_CHROME_WIN && g_set.chromeWindowMode == 0))
-        SetFocus(g_main);
+    SetFocus(g_main);
 }
 static void ShowButtonMenu(HWND btn, HMENU menu) {
     RECT rc;
@@ -2061,13 +2484,13 @@ static void ShowContextMenu(int x, int y) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSpeedMenu(), L"재생 속도");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubMenu(), L"자막");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubMenu(), L"내장 자막");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST, L"재생목록");
     AppendMenuW(m, MF_STRING, ID_MENU_FULL, L"전체화면\tEnter");
-    AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"자막 설정 열기");
-    AppendMenuW(m, MF_STRING | (g_set.chromeWindowMode == 0 ? MF_CHECKED : 0),
-                ID_MENU_CHROME_WIN, L"크롬 창 보이기");
+    AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
+                ID_MENU_CAPTION_TOGGLE, L"크롬 자막");
+    AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
     AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
     ShowPopupMenu(m, x, y);
 }
@@ -2211,12 +2634,12 @@ static void TogglePlaylistWindow() {
 
 // ---------- settings dialog (Windows dialog style, confirm applies) ----------
 enum {
-    SID_ASSOC = 4001, SID_SKIP, SID_SOUND, SID_CHROME_WIN, SID_CAPTION,
+    SID_ASSOC = 4001, SID_SKIP, SID_SOUND, SID_CAPTION_TOGGLE, SID_CAPTION,
     SID_UPDATE_CHECK, SID_UPDATE_INSTALL, SID_UPDATE_STATUS, SID_OK, SID_CANCEL
 };
 static HWND g_settingsWnd = nullptr;
 static HWND g_setAssoc = nullptr, g_setSkip = nullptr, g_setSound = nullptr;
-static HWND g_setChromeWin = nullptr, g_setCaption = nullptr;
+static HWND g_setCaptionToggle = nullptr, g_setCaption = nullptr;
 static HWND g_setUpdateStatus = nullptr, g_setUpdateInstall = nullptr;
 static std::atomic<bool> g_captionOpening{false};
 static bool g_settingsDone = false;
@@ -2252,12 +2675,11 @@ static void RefreshSettingsUpdate() {
 static void OpenCaptionSettingsUi(HWND owner) {
     if (g_captionOpening.exchange(true)) return;
     // Show the Chrome window as a normal window so the user sees the
-    // page; when the settings tab closes it returns to the toggle
-    // state (shown / minimized / ghost-hidden).
+    // page; when the settings tab closes it returns to ghost-hidden.
     g_captionSettingsOpen = true;
     ApplyChromeWindowMode();
     if (g_setCaption) {
-        SetWindowTextW(g_setCaption, L"자막 설정 여는 중…");
+        SetWindowTextW(g_setCaption, L"크롬 자막 설정 여는 중…");
         EnableWindow(g_setCaption, FALSE);
     }
     std::thread([owner]() {
@@ -2288,7 +2710,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return c;
         };
         // 재생 group
-        mk(L"BUTTON", L"재생", BS_GROUPBOX, 12, 10, 436, 118, 0);
+        mk(L"BUTTON", L"재생", BS_GROUPBOX, 12, 10, 436, 86, 0);
         mk(L"STATIC", L"스킵 간격:", 0, 28, 38, 90, 20, 0);
         g_setSkip = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 130, 34, 120, 120, SID_SKIP);
         SendMessageW(g_setSkip, CB_ADDSTRING, 0, (LPARAM)L"5초");
@@ -2301,35 +2723,33 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         SendMessageW(g_setSound, CB_ADDSTRING, 0, (LPARAM)L"크롬에서 소리 (자막이 확실히 들음)");
         SendMessageW(g_setSound, CB_ADDSTRING, 0, (LPARAM)L"플레이어에서 소리 (크롬 음소거)");
         SendMessageW(g_setSound, CB_SETCURSEL, g_set.soundOutput, 0);
-        mk(L"STATIC", L"크롬 창:", 0, 28, 102, 90, 20, 0);
-        g_setChromeWin = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 130, 98, 160, 120, SID_CHROME_WIN);
-        SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"표시");
-        SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"최소화");
-        SendMessageW(g_setChromeWin, CB_ADDSTRING, 0, (LPARAM)L"숨김 (투명)");
-        SendMessageW(g_setChromeWin, CB_SETCURSEL, g_set.chromeWindowMode, 0);
         // 자막 group
-        mk(L"BUTTON", L"실시간 자막", BS_GROUPBOX, 12, 138, 436, 76, 0);
-        mk(L"STATIC", L"실시간 자막/번역 토글과 언어는 크롬 접근성 설정에서 바꿉니다.",
-           0, 28, 162, 404, 20, 0);
-        g_setCaption = mk(L"BUTTON", L"자막 설정 열기", BS_PUSHBUTTON | WS_TABSTOP,
-                          28, 184, 150, 28, SID_CAPTION);
+        mk(L"BUTTON", L"크롬 실시간 자막", BS_GROUPBOX, 12, 106, 436, 92, 0);
+        mk(L"STATIC", L"메인 바 '번역' 버튼이나 아래 체크로 켜고 끕니다. 언어는 크롬 설정에서 바꿉니다.",
+           0, 28, 130, 404, 20, 0);
+        g_setCaptionToggle = mk(L"BUTTON", L"크롬 실시간 자막 켜기",
+            BS_AUTOCHECKBOX | WS_TABSTOP, 28, 158, 200, 22, SID_CAPTION_TOGGLE);
+        SendMessageW(g_setCaptionToggle, BM_SETCHECK,
+                     g_set.captionOn ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_setCaption = mk(L"BUTTON", L"크롬 자막 설정 열기", BS_PUSHBUTTON | WS_TABSTOP,
+                          236, 154, 184, 28, SID_CAPTION);
         // 시스템 group
-        mk(L"BUTTON", L"시스템", BS_GROUPBOX, 12, 224, 436, 58, 0);
+        mk(L"BUTTON", L"시스템", BS_GROUPBOX, 12, 208, 436, 58, 0);
         g_setAssoc = mk(L"BUTTON",
             L"영상 파일 연결 프로그램 목록에 EasyPlayer 등록 (기본 꺼짐)",
-            BS_AUTOCHECKBOX | WS_TABSTOP, 28, 248, 404, 22, SID_ASSOC);
+            BS_AUTOCHECKBOX | WS_TABSTOP, 28, 232, 404, 22, SID_ASSOC);
         SendMessageW(g_setAssoc, BM_SETCHECK,
                      g_set.fileAssoc == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         // 업데이트 group
-        mk(L"BUTTON", L"업데이트", BS_GROUPBOX, 12, 292, 436, 84, 0);
-        g_setUpdateStatus = mk(L"STATIC", L"", 0, 28, 316, 404, 20, 0);
+        mk(L"BUTTON", L"업데이트", BS_GROUPBOX, 12, 276, 436, 84, 0);
+        g_setUpdateStatus = mk(L"STATIC", L"", 0, 28, 300, 404, 20, 0);
         mk(L"BUTTON", L"업데이트 확인", BS_PUSHBUTTON | WS_TABSTOP,
-           28, 340, 130, 28, SID_UPDATE_CHECK);
+           28, 324, 130, 28, SID_UPDATE_CHECK);
         g_setUpdateInstall = mk(L"BUTTON", L"업데이트", BS_PUSHBUTTON | WS_TABSTOP,
-                                166, 340, 170, 28, SID_UPDATE_INSTALL);
+                                166, 324, 170, 28, SID_UPDATE_INSTALL);
         // 확인/취소
-        mk(L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP, 276, 388, 84, 30, SID_OK);
-        mk(L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP, 364, 388, 84, 30, SID_CANCEL);
+        mk(L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP, 276, 372, 84, 30, SID_OK);
+        mk(L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP, 364, 372, 84, 30, SID_CANCEL);
         SetTimer(hwnd, 1, 500, nullptr);
         RefreshSettingsUpdate();
         return 0;
@@ -2340,7 +2760,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_APP_CAPTION_DONE: {
         g_captionOpening = false;
         if (g_setCaption) {
-            SetWindowTextW(g_setCaption, L"자막 설정 열기");
+            SetWindowTextW(g_setCaption, L"크롬 자막 설정 열기");
             EnableWindow(g_setCaption, TRUE);
         }
         if (!wp) {
@@ -2363,14 +2783,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             int skipSel = (int)SendMessageW(g_setSkip, CB_GETCURSEL, 0, 0);
             g_set.skipSec = skipSel == 0 ? 5 : (skipSel == 2 ? 30 : 10);
             g_set.soundOutput = (int)SendMessageW(g_setSound, CB_GETCURSEL, 0, 0);
-            g_set.chromeWindowMode = (int)SendMessageW(g_setChromeWin, CB_GETCURSEL, 0, 0);
             bool assoc = SendMessageW(g_setAssoc, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            bool cap = SendMessageW(g_setCaptionToggle, BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_set.fileAssoc = assoc ? 1 : 0;
             SaveSettings();
             if (assoc) RegisterFileAssoc();
             else UnregisterFileAssoc();
             ApplyVolume();
-            ApplyChromeWindowMode();
+            if (cap != g_set.captionOn) SetChromeCaption(cap);
             g_settingsDone = true;
             DestroyWindow(hwnd);
         } else if (id == SID_CANCEL) {
@@ -2385,7 +2805,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     case WM_DESTROY:
         g_settingsWnd = nullptr;
-        g_setAssoc = g_setSkip = g_setSound = g_setChromeWin = nullptr;
+        g_setAssoc = g_setSkip = g_setSound = g_setCaptionToggle = nullptr;
         g_setCaption = g_setUpdateStatus = g_setUpdateInstall = nullptr;
         return 0;
     }
@@ -2399,7 +2819,7 @@ static void OpenSettingsDialog() {
     HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(g_main, GWLP_HINSTANCE);
     RECT mr;
     GetWindowRect(g_main, &mr);
-    int w = 476, h = 462;
+    int w = 476, h = 446;
     int x = mr.left + ((mr.right - mr.left) - w) / 2;
     int y = mr.top + ((mr.bottom - mr.top) - h) / 2;
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"EasyPlayerSettings",
@@ -2441,9 +2861,7 @@ static void RefreshUi() {
         SetWindowTextW(g_btnCc, g_set.ccOn ? L"[CC]" : L"CC");
     }
     if (g_btnMute) SetWindowTextW(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
-    if (g_btnChromeWin)
-        SetWindowTextW(g_btnChromeWin,
-                       g_set.chromeWindowMode == 0 ? L"[👁]" : L"👁");
+    if (g_btnCaption) InvalidateRect(g_btnCaption, nullptr, TRUE);
     if (g_time) {
         std::string t = FmtTime(pos) + " / " + FmtTime(dur);
         SetWindowTextW(g_time, Utf8ToWide(t).c_str());
@@ -2473,11 +2891,14 @@ static void RefreshUi() {
             s = Utf8ToWide(b);
             s += connected ? (chromePaused ? L" / 크롬 일시정지" : L" / 크롬 재생 중")
                            : L" / 크롬 연결 안 됨";
+            s += g_set.captionOn ? L" / 크롬 자막 켜짐" : L" / 크롬 자막 꺼짐";
             s += ChromeMuted() ? L" / 플레이어 소리" : L" / 크롬 소리";
             if (!cvis.empty() && cvis != "visible")
                 s += L" / 크롬 창 " + Utf8ToWide(cvis);
             if (!cerr.empty()) s += L" / " + Utf8ToWide(cerr);
         }
+        if (!g_statusNote.empty() && NowMs() - g_statusNoteMs < 8000)
+            s += L" / " + g_statusNote;
         SetWindowTextW(g_status, s.c_str());
     }
     Layout();  // update button visibility may have changed
@@ -2593,9 +3014,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                     WS_POPUP | TTS_ALWAYSTIP, 0, 0, 0, 0,
                                     hwnd, nullptr, inst, nullptr);
-        auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip, bool icon = true) {
+        auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip,
+                         bool icon = true, DWORD extraStyle = 0) {
             HWND b = CreateWindowExW(0, L"BUTTON", text,
-                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | extraStyle,
                                      0, 0, 10, 10, hwnd, (HMENU)(intptr_t)id, inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_font), TRUE);
             AddTooltip(b, tip);
@@ -2607,12 +3029,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mkBtn(ID_FWD, L"↻", L"앞으로 스킵 (→)");
         g_btnSpeed = mkBtn(ID_SPEED, L"1.0x", L"재생 속도", false);
         mkBtn(ID_AUDIO, L"🎵", L"오디오 트랙");
-        g_btnCc = mkBtn(ID_CC, L"CC", L"자막", false);
+        g_btnCc = mkBtn(ID_CC, L"CC", L"내장 자막 (CC)", false);
         mkBtn(ID_PLAYLIST, L"☰", L"재생목록");
         g_btnMute = mkBtn(ID_MUTE, L"🔊", L"음소거");
         g_btnUpdate = mkBtn(ID_UPDATE, L"⬆", L"새 버전 있음 — 업데이트");
         ShowWindow(g_btnUpdate, SW_HIDE);
-        g_btnChromeWin = mkBtn(ID_CHROME_WIN, L"👁", L"크롬 창 보이기/숨기기");
+        // Chrome live caption on/off. Owner-drawn: blue = on, gray = off.
+        // (CC next to it is the embedded subtitle track, a different thing.)
+        g_btnCaption = mkBtn(ID_CAPTION_TOGGLE, L"번역", L"크롬 자막 켜기/끄기",
+                             false, BS_OWNERDRAW);
         mkBtn(ID_FULL, L"⛶", L"전체화면 (Enter/F)");
         mkBtn(ID_SETTINGS, L"⚙", L"설정");
         g_seek = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
@@ -2685,8 +3110,38 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshUi();
         return 0;
     }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlID == ID_CAPTION_TOGGLE) {
+            bool on = g_set.captionOn;
+            HBRUSH bg = CreateSolidBrush(on ? RGB(0, 119, 182) : RGB(70, 76, 84));
+            FillRect(dis->hDC, &dis->rcItem, bg);
+            DeleteObject(bg);
+            SetBkMode(dis->hDC, TRANSPARENT);
+            SetTextColor(dis->hDC, on ? RGB(255, 255, 255) : RGB(200, 205, 212));
+            SelectObject(dis->hDC, g_font);
+            DrawTextW(dis->hDC, L"번역", -1, &dis->rcItem,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (dis->itemState & ODS_FOCUS) DrawFocusRect(dis->hDC, &dis->rcItem);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_APP_CAPTION_TOGGLE_DONE: {
+        bool want = lp != 0;
+        if (!wp && g_set.captionOn == want) {
+            // CDP toggle failed: revert so the button tells the truth.
+            g_set.captionOn = !want;
+            SaveSettings();
+            g_statusNote = want ? L"크롬 자막을 켜지 못했습니다 (크롬 자막 설정에서 직접 바꿔주세요)"
+                                : L"크롬 자막을 끄지 못했습니다 (크롬 자막 설정에서 직접 바꿔주세요)";
+            g_statusNoteMs = NowMs();
+        }
+        RefreshUi();
+        return 0;
+    }
     case WM_APP_UPDATE:
-        Layout();
+        RefreshUi();
         RefreshSettingsUpdate();
         return 0;
     case WM_APP_REAPPLY_CHROME:
@@ -2743,11 +3198,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ApplyVolume();
             break;
         case ID_UPDATE: OpenSettingsDialog(); return 0;
-        case ID_CHROME_WIN:
-            ToggleChromeWindow();
-            RefreshUi();
-            if (g_set.chromeWindowMode != 0) SetFocus(hwnd);
-            return 0;
+        case ID_CAPTION_TOGGLE:
+            ToggleChromeCaption();
+            break;
         case ID_FULL: SetFullscreen(!g_fullscreen); break;
         case ID_SETTINGS: OpenSettingsDialog(); return 0;
         default: HandleMenuCommand(id); break;
@@ -2844,21 +3297,25 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.2", std::wstring(kAppVersion) == L"2.0.2",
+    all &= check("version is 2.0.3", std::wstring(kAppVersion) == L"2.0.3",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
         g_settingsPathOverride = L"D:\\tmp\\easyplayer_selftest_settings.ini";
         DeleteFileW(g_settingsPathOverride.c_str());
-        g_set.volume = 0.42; g_set.skipSec = 30; g_set.chromeWindowMode = 2;
+        g_set.volume = 0.42; g_set.skipSec = 30; g_set.captionOn = false;
         g_set.soundOutput = 1; g_set.ccOn = false; g_set.fileAssoc = 0;
         SaveSettings();
         g_set = Settings();
         LoadSettings();
         all &= check("settings save/load roundtrip",
                      std::fabs(g_set.volume - 0.42) < 0.01 && g_set.skipSec == 30 &&
-                     g_set.chromeWindowMode == 2 && g_set.soundOutput == 1 &&
+                     !g_set.captionOn && g_set.soundOutput == 1 &&
                      !g_set.ccOn && g_set.fileAssoc == 0);
+        all &= check("caption pref parse",
+                     ParseCaptionPref("{\"live_caption_enabled\":true}") == 1 &&
+                     ParseCaptionPref("{\"live_caption_enabled\": false}") == 0 &&
+                     ParseCaptionPref("{}") == -1);
         // restore production defaults for the rest of the test
         g_set = Settings();
         g_settingsPathOverride.clear();
@@ -2957,8 +3414,9 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.2\"") != std::string::npos &&
-                     st.find("\"chromeVis\":\"visible\"") != std::string::npos);
+                     st.find("\"version\":\"2.0.3\"") != std::string::npos &&
+                     st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
+                     st.find("\"captionOn\":true") != std::string::npos);
     }
     // single-instance /open forwarding (selftest records the playlist)
     {
@@ -2998,18 +3456,18 @@ static int RunSelfTest(const std::wstring& file) {
         wchar_t url[256];
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
         AiOpenUpdater::ProgramUpdateInfo info;
-        auto st = CheckUpdateSync(url, L"2.0.2", info);
+        auto st = CheckUpdateSync(url, L"2.0.3", info);
         all &= check("update check detects newer (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.2", g_port);
-        st = CheckUpdateSync(url, L"2.0.2", info);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.3", g_port);
+        st = CheckUpdateSync(url, L"2.0.3", info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
         // hash mismatch must refuse (fake setup bytes, zero hash)
         swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=9.9.9", g_port);
-        CheckUpdateSync(url, L"2.0.2", info);
+        CheckUpdateSync(url, L"2.0.3", info);
         std::wstring tempFile;
         int r = DownloadAndVerifyUpdate(info, tempFile);
         all &= check("update hash mismatch refused + file deleted",
@@ -3134,7 +3592,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
                     (chromeErr + L"\n영상은 재생되지만 실시간 자막은 받을 수 없습니다.").c_str(),
                     L"EasyPlayer", MB_OK | MB_ICONWARNING);
     } else {
-        ApplyChromeWindowModeSoon();  // default: hidden
+        ApplyChromeWindowModeSoon();  // always ghost-hidden
+        SyncCaptionPrefOnStartup();
     }
     ApplyVolume();
     if (!files.empty()) LoadFiles(files);
