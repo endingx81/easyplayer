@@ -1,0 +1,8 @@
+bin/
+obj/
+dist/
+*.dll
+ffmpeg.exe
+ffprobe.exe
+*.user
+.vs/
