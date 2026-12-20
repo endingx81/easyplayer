@@ -69,6 +69,17 @@ static bool JsonBool(const std::string& s, const char* key, bool def) {
     if (s.compare(p + 1, 5, "false") == 0) return false;
     return def;
 }
+static std::string JsonStr(const std::string& s, const char* key) {
+    std::string k = std::string("\"") + key + "\"";
+    size_t p = s.find(k);
+    if (p == std::string::npos) return "";
+    p = s.find(':', p + k.size());
+    if (p == std::string::npos) return "";
+    p = s.find('"', p);
+    if (p == std::string::npos) return "";
+    size_t e = s.find('"', p + 1);
+    return e == std::string::npos ? "" : s.substr(p + 1, e - p - 1);
+}
 static std::string FmtTime(double sec) {
     if (sec < 0 || !std::isfinite(sec)) sec = 0;
     int t = (int)sec;
@@ -193,6 +204,7 @@ struct State {
     double chromePos = 0;
     bool chromePaused = true;
     long long chromeReportMs = 0;
+    std::string chromeErr;      // audio page playback error, if any
     // user settings
     double volume = 0.8;        // 0..1
     bool chromeMuted = false;   // false: chrome audible + mpv muted (default)
@@ -251,20 +263,21 @@ p{color:#9fb0c3;font-size:13px;line-height:1.6}
 const token = new URLSearchParams(location.search).get('token') || '';
 const au = document.getElementById('au');
 const statusEl = document.getElementById('status');
-let offset = 0, wantPlay = false, rate = 1, vol = 0.8, muted = false, loaded = false;
+let offset = 0, wantPlay = false, rate = 1, vol = 0.8, muted = false, loaded = false, playErr = '';
+function tryPlay(){ const pr = au.play(); if (pr) pr.then(()=>{ playErr=''; }).catch(e=>{ playErr = '재생 시작 실패: ' + e.name; }); }
 function applyVol(){ au.volume = vol; au.muted = muted; }
 function loadAt(pos, play){
   offset = pos; loaded = true; wantPlay = play;
   au.src = '/audio?token=' + encodeURIComponent(token) + '&start=' + pos.toFixed(3) + '&t=' + Date.now();
   au.playbackRate = rate; applyVol();
-  if (play) au.play().catch(()=>{});
+  if (play) tryPlay();
 }
 const es = new EventSource('/events?token=' + encodeURIComponent(token));
 es.onmessage = (e) => {
   let c; try { c = JSON.parse(e.data); } catch(_) { return; }
   if (c.cmd === 'load') { if (typeof c.volume === 'number') vol = c.volume; if (typeof c.muted === 'boolean') muted = c.muted; if (typeof c.rate === 'number') rate = c.rate; loadAt(c.pos || 0, !!c.playing); }
   else if (c.cmd === 'seek') { loadAt(c.pos || 0, wantPlay); }
-  else if (c.cmd === 'play') { wantPlay = true; if (!loaded) loadAt(c.pos || 0, true); else au.play().catch(()=>{}); }
+  else if (c.cmd === 'play') { wantPlay = true; if (!loaded) loadAt(c.pos || 0, true); else tryPlay(); }
   else if (c.cmd === 'pause') { wantPlay = false; au.pause(); }
   else if (c.cmd === 'rate') { rate = c.rate || 1; au.playbackRate = rate; }
   else if (c.cmd === 'volume') { vol = c.volume; applyVol(); }
@@ -275,10 +288,12 @@ setInterval(() => {
   statusEl.textContent =
     '상태: ' + (!loaded ? '파일 대기 중' : (au.paused ? '일시정지' : '재생 중')) + '\n' +
     '음성 위치: ' + pos.toFixed(1) + '초\n' +
-    '음소거: ' + (muted ? '켜짐 (자막이 듣는지 시험 중)' : '꺼짐') + ' / 볼륨 ' + Math.round(vol * 100) + '%';
+    '음소거: ' + (muted ? '켜짐 (자막이 듣는지 시험 중)' : '꺼짐') + ' / 볼륨 ' + Math.round(vol * 100) + '%\n' +
+    '오디오 상태: readyState=' + au.readyState + ' networkState=' + au.networkState +
+    (au.error ? ' 오류코드=' + au.error.code : '') + (playErr ? '\n' + playErr : '');
   fetch('/report?token=' + encodeURIComponent(token), {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({pos: pos, paused: au.paused, loaded: loaded})
+    body: JSON.stringify({pos: pos, paused: au.paused, loaded: loaded, err: playErr})
   }).catch(()=>{});
 }, 500);
 </script></body></html>)HTML";
@@ -422,6 +437,7 @@ static void HandleConn(SOCKET s) {
         g_st.chromePos = JsonNum(body, "pos", g_st.chromePos);
         g_st.chromePaused = JsonBool(body, "paused", g_st.chromePaused);
         g_st.chromeReportMs = NowMs();
+        g_st.chromeErr = JsonStr(body, "err");
         g_st.chromeConnected = true;
         SendAll(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
         closesocket(s);
@@ -557,7 +573,7 @@ static bool LaunchChrome(std::wstring& err) {
         L" --user-data-dir=\"" + ChromeProfileDir() + L"\"" +
         L" --remote-debugging-port=0"
         L" --autoplay-policy=no-user-gesture-required"
-        L" --no-first-run --disable-features=Translate"
+        L" --no-first-run --no-default-browser-check"
         L" --window-size=560,420 --window-position=80,80";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -604,6 +620,121 @@ static void ApplyChromeWindowMode() {
     } else {
         ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+
+// ---------- caption settings (DevTools endpoint) ----------
+// Chrome silently drops chrome:// URLs passed on the command line
+// (verified in EasyPlayer, 2026-12-20), so the accessibility page is
+// opened through the running instance's DevTools HTTP endpoint.
+// The endpoint is keep-alive, so responses are framed by
+// Content-Length / chunked and returned as soon as the body is
+// complete (reading until close burned the full timeout per request).
+static bool CdpResponseComplete(const std::string& r) {
+    size_t headEnd = r.find("\r\n\r\n");
+    if (headEnd == std::string::npos) return false;
+    std::string head = r.substr(0, headEnd);
+    for (auto& c : head) c = (char)tolower((unsigned char)c);
+    size_t bodyLen = r.size() - (headEnd + 4);
+    size_t cl = head.find("content-length:");
+    if (cl != std::string::npos) {
+        long long want = atoll(head.c_str() + cl + 15);
+        return want >= 0 && (long long)bodyLen >= want;
+    }
+    if (head.find("transfer-encoding:") != std::string::npos &&
+        head.find("chunked") != std::string::npos)
+        return r.size() >= 5 && r.compare(r.size() - 5, 5, "0\r\n\r\n") == 0;
+    return false;
+}
+static bool CdpHttp(int port, const char* method, const std::string& path,
+                    std::string& response) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD timeout = 3000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((u_short)port);
+    bool ok = false;
+    if (connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
+        std::string req = std::string(method) + " " + path +
+            " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+            "Content-Length: 0\r\n\r\n";
+        if (SendAll(s, req)) {
+            response.clear();
+            char buf[8192];
+            for (;;) {
+                int n = recv(s, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                response.append(buf, (size_t)n);
+                if (response.size() > 1024 * 1024) break;
+                if (CdpResponseComplete(response)) break;
+            }
+            ok = response.find(" 200 ") != std::string::npos;
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+static int ReadDevToolsPort(const std::wstring& profile) {
+    std::wstring path = profile + L"\\DevToolsActivePort";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char buf[128] = {};
+    DWORD read = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr);
+    CloseHandle(h);
+    int port = atoi(buf);
+    return (port > 0 && port < 65536) ? port : 0;
+}
+static bool OpenCaptionSettingsViaCdp(const std::wstring& profile) {
+    int port = ReadDevToolsPort(profile);
+    if (port == 0) return false;
+    std::string list;
+    if (CdpHttp(port, "GET", "/json/list", list)) {
+        size_t upos = list.find("\"url\": \"chrome://settings/accessibility");
+        if (upos != std::string::npos) {
+            size_t obj = list.rfind('{', upos);
+            size_t ipos = (obj == std::string::npos)
+                              ? std::string::npos
+                              : list.find("\"id\": \"", obj);
+            if (ipos != std::string::npos && ipos < upos) {
+                size_t begin = ipos + 7;
+                size_t end = list.find('"', begin);
+                if (end != std::string::npos) {
+                    std::string act;
+                    if (CdpHttp(port, "GET",
+                                "/json/activate/" + list.substr(begin, end - begin),
+                                act) &&
+                        act.find("Target activated") != std::string::npos)
+                        return true;
+                }
+            }
+        }
+    }
+    std::string created;
+    return CdpHttp(port, "PUT",
+                   "/json/new?chrome://settings/accessibility", created) &&
+           created.find("chrome://settings/accessibility") != std::string::npos;
+}
+static bool OpenCaptionSettings() {
+    std::wstring profile = ChromeProfileDir();
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (OpenCaptionSettingsViaCdp(profile)) return true;
+        Sleep(400);
+    }
+    // Chrome may not be running (closed by the user) or the port file
+    // may be stale: relaunch the audio window, then retry once.
+    std::wstring err;
+    if (!LaunchChrome(err)) return false;
+    for (int attempt = 0; attempt < 10; attempt++) {
+        Sleep(500);
+        if (OpenCaptionSettingsViaCdp(profile)) return true;
+    }
+    return false;
 }
 
 // ---------- playback / sync ----------
@@ -755,9 +886,10 @@ static void SyncTick() {
 // ---------- UI ----------
 enum {
     ID_OPEN = 1001, ID_PLAY, ID_BACK, ID_FWD, ID_FULL,
-    ID_CHROME_MUTE, ID_CHROME_WIN, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME
+    ID_CHROME_MUTE, ID_CHROME_WIN, ID_CAPTION_SETTINGS, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME
 };
-static HWND g_btnPlay = nullptr, g_btnMute = nullptr, g_btnChromeWin = nullptr;
+static HWND g_btnPlay = nullptr, g_btnMute = nullptr, g_btnChromeWin = nullptr, g_btnCaption = nullptr;
+static std::atomic<bool> g_captionOpening{false};
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
 static bool g_fullscreen = false;
 static WINDOWPLACEMENT g_savedPlacement{sizeof(WINDOWPLACEMENT)};
@@ -789,10 +921,11 @@ static void Layout() {
     btn(GetDlgItem(g_main, ID_FULL), 76);
     btn(g_btnMute, 170);
     btn(g_btnChromeWin, 170);
+    btn(g_btnCaption, 150);
     if (g_vol) mv(g_vol, x, 38, 110, 26);
     if (g_status) mv(g_status, 8, 70, std::max(50, w - 16), 20);
     // show/hide bar controls
-    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_FULL, ID_CHROME_MUTE, ID_CHROME_WIN, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
+    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_FULL, ID_CHROME_MUTE, ID_CHROME_WIN, ID_CAPTION_SETTINGS, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
         if (c) ShowWindow(c, g_barVisible ? SW_SHOW : SW_HIDE);
@@ -865,6 +998,22 @@ static void ToggleChromeMute() {
     ApplyVolume();
 }
 
+static void OpenCaptionSettingsUi() {
+    if (g_captionOpening.exchange(true)) return;
+    // Make sure the Chrome window is visible so the user sees the page.
+    { std::lock_guard<std::mutex> lk(g_st.mu); g_st.chromeWindowMode = 0; }
+    ApplyChromeWindowMode();
+    UpdateChromeWinButton();
+    if (g_btnCaption) {
+        SetWindowTextW(g_btnCaption, L"자막 설정 여는 중…");
+        EnableWindow(g_btnCaption, FALSE);
+    }
+    std::thread([]() {
+        bool ok = OpenCaptionSettings();
+        if (g_main) PostMessageW(g_main, WM_APP + 2, ok ? 1 : 0, 0);
+    }).detach();
+}
+
 static void RefreshUi() {
     double pos = g_mpv.GetDouble("time-pos", 0);
     double dur = g_mpv.GetDouble("duration", 0);
@@ -896,6 +1045,9 @@ static void RefreshUi() {
             s = Utf8ToWide(b);
             s += connected ? (chromePaused ? L" / 크롬 일시정지" : L" / 크롬 재생 중") : L" / 크롬 연결 안 됨";
             s += chromeMuted ? L" / 크롬 음소거(시험) + 네이티브 소리" : L" / 크롬 소리 + 네이티브 음소거";
+            std::string cerr;
+            { std::lock_guard<std::mutex> lk(g_st.mu); cerr = g_st.chromeErr; }
+            if (!cerr.empty()) s += L" / " + Utf8ToWide(cerr);
         }
         SetWindowTextW(g_status, s.c_str());
     }
@@ -934,6 +1086,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mkBtn(ID_FULL, L"전체화면");
         g_btnMute = mkBtn(ID_CHROME_MUTE, L"크롬 음소거 테스트 (M)", BS_AUTOCHECKBOX);
         g_btnChromeWin = mkBtn(ID_CHROME_WIN, L"크롬 창: 표시 (H)");
+        g_btnCaption = mkBtn(ID_CAPTION_SETTINGS, L"자막 설정 열기 (C)");
         g_seek = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
                                  0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_SEEK, inst, nullptr);
         SendMessageW(g_seek, TBM_SETRANGE, TRUE, MAKELPARAM(0, 1000));
@@ -992,6 +1145,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP + 1:
         ApplyVolume();
         return 0;
+    case WM_APP + 2: {
+        g_captionOpening = false;
+        if (g_btnCaption) {
+            SetWindowTextW(g_btnCaption, L"자막 설정 열기 (C)");
+            EnableWindow(g_btnCaption, TRUE);
+        }
+        if (!wp) {
+            MessageBoxW(hwnd,
+                        L"자막 설정 페이지를 열지 못했습니다.\n"
+                        L"크롬 음성 창이 떠 있는지 확인하고 다시 눌러주세요.",
+                        L"testplayer", MB_OK | MB_ICONWARNING);
+        }
+        return 0;
+    }
     case WM_HSCROLL: {
         HWND ctl = (HWND)lp;
         if (ctl == g_seek) {
@@ -1022,6 +1189,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_FULL: SetFullscreen(!g_fullscreen); break;
         case ID_CHROME_MUTE: ToggleChromeMute(); break;
         case ID_CHROME_WIN: CycleChromeWindow(); break;
+        case ID_CAPTION_SETTINGS: OpenCaptionSettingsUi(); break;
         }
         SetFocus(hwnd);  // keep space/arrows for playback, not button re-trigger
         return 0;
@@ -1036,6 +1204,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case VK_ESCAPE: if (g_fullscreen) SetFullscreen(false); return 0;
         case 'M': ToggleChromeMute(); return 0;
         case 'H': CycleChromeWindow(); return 0;
+        case 'C': OpenCaptionSettingsUi(); return 0;
         case 'O': OpenDialog(); return 0;
         }
         return 0;
@@ -1132,6 +1301,7 @@ static int RunSelfTest(const std::wstring& file) {
     {
         std::string r = HttpRequest("GET /audio-page?token=" + g_token + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 65536, true);
         all &= check("audio page 200 + title", r.find("200") != std::string::npos && r.find("TestPlayer") != std::string::npos);
+        all &= check("audio page diagnostics", r.find("readyState") != std::string::npos && r.find("playErr") != std::string::npos);
         std::string r403 = HttpRequest("GET /audio-page?token=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 4096, true);
         all &= check("bad token rejected", r403.find("403") != std::string::npos);
     }

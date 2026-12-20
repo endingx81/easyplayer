@@ -130,3 +130,18 @@ EasyPlayer는 건드리지 않는다. 기능 완성이 아니라 구조 검증�
 - [ ] 동기화 체감: 탐색/스킵 후 자막이 얼마나 늦게 따라오는지, 장시간 재생 시 어긋남 누적 (사용자)
 - [ ] HEVC/HDR/이미지 자막 파일 재생 (사용자)
 - [ ] 구조 검증 후 정식 진행 여부 결정: 설치 파일/programs/GitHub는 그때 한다
+
+## 실수 기록 (2026-12-20 밤)
+- **자막 설정 버튼 없이 배포했다.** 사용자가 "자막 안뜨는데 설정안해서 그런거 아니야? 설정버튼이 있어야지"라고 지적.
+  프로토타입이라도 실시간 자막 토글을 사용자가 직접 확인할 수 있는 "자막 설정 열기" 버튼은 처음부터 있어야 한다.
+  버튼은 EasyPlayer 검증 방식(DevTools `PUT /json/new?chrome://settings/accessibility`, 이미 열려 있으면 activate,
+  Content-Length 프레이밍으로 즉시 반환, 로딩 표시)을 재사용한다. 명령행 chrome:// URL 금지.
+- 같은 날 확인: 전용 프로필 Preferences 시딩은 실제로 적용돼 있었다
+  (`live_caption_enabled=true`, `live_caption_language=ko-KR`, `live_translate_enabled=true`, 대상 `ko`,
+  EasyPlayer 프로필과 동일). SODA 엔진과 en-US/ko-KR 언어 팩도 다운로드돼 있었다.
+  즉 "설정을 안 해서"가 아니라, 토글 상태를 사용자가 눈으로 확인할 방법이 없었던 것이 문제였다.
+  자막이 안 뜨면 설정 페이지에서 실시간 자막/실시간 번역 토글과 언어(말하는 언어/번역 대상)를 먼저 확인하게 안내할 것.
+- 크롬 실행 옵션에 있던 `--disable-features=Translate`는 제거했다(EasyPlayer와 동일하게 맞추고,
+  실시간 번역에 간섭할 가능성을 없애기 위함).
+- 음성 페이지 재생 실패(autoplay 차단 등)가 조용히 묻히지 않도록 `play()` 오류와
+  readyState/networkState를 음성 창 상태와 메인 상태줄에 표시한다.
