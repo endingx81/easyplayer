@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.13";
+static const wchar_t* kAppVersion = L"2.0.14";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -436,6 +436,7 @@ struct Settings {
     double lastDur = 0;
     std::vector<std::wstring> recent;    // newest first, max 10
     std::vector<ResumeEntry> resume;     // newest first, max 20
+    std::vector<ResumeEntry> bookmarks;  // newest first, max 30 (dur unused)
 };
 static Settings g_set;
 static std::wstring g_settingsPathOverride;  // selftest only
@@ -544,6 +545,15 @@ static void LoadSettings() {
         e.dur = getD(("pos" + std::to_string(i) + "Dur").c_str(), 0);
         g_set.resume.push_back(e);
     }
+    g_set.bookmarks.clear();
+    for (int i = 1; i <= 30; i++) {
+        std::string p = getS(("bookmark" + std::to_string(i) + "Path").c_str(), "");
+        if (p.empty()) continue;
+        ResumeEntry e;
+        e.path = Utf8ToWide(p);
+        e.pos = getD(("bookmark" + std::to_string(i) + "Time").c_str(), 0);
+        g_set.bookmarks.push_back(e);
+    }
 }
 static void SaveSettings() {
     SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
@@ -605,6 +615,11 @@ static void SaveSettings() {
         s += p + "Path=" + WideToUtf8(g_set.resume[i].path) + "\n";
         num((p + "Time").c_str(), g_set.resume[i].pos);
         num((p + "Dur").c_str(), g_set.resume[i].dur);
+    }
+    for (size_t i = 0; i < g_set.bookmarks.size() && i < 30; i++) {
+        std::string p = "bookmark" + std::to_string(i + 1);
+        s += p + "Path=" + WideToUtf8(g_set.bookmarks[i].path) + "\n";
+        num((p + "Time").c_str(), g_set.bookmarks[i].pos);
     }
     HANDLE f = CreateFileW(SettingsPath().c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -701,6 +716,22 @@ static int NextIndexOnEof(int index, int count, int repeatMode) {
     if (repeatMode == 2) return 0;                     // all: wrap
     return -1;
 }
+// Fine rate adjustment ([ / ] keys): 0.25..4.0 in 0.1 steps.
+static double ClampRate(double r) {
+    r = std::clamp(r, 0.25, 4.0);
+    return std::round(r * 100.0) / 100.0;
+}
+struct Chapter {
+    double time = 0;
+    std::wstring title;
+};
+// Index of the chapter containing pos (-1 = before the first / none).
+static int ChapterIndexAt(const std::vector<Chapter>& chs, double pos) {
+    int idx = -1;
+    for (size_t i = 0; i < chs.size(); i++)
+        if (pos + 0.001 >= chs[i].time) idx = (int)i;
+    return idx;
+}
 static void AddRecentFile(const std::wstring& path) {
     if (!g_set.recentOn || path.empty()) return;
     auto& r = g_set.recent;
@@ -776,6 +807,12 @@ static long long g_pendingSubMs = 0;
 static bool g_externalSubAdded = false;
 static int g_fileGen = 0;
 static bool g_eofHandled = false;
+// A-B 구간 반복 (v2.0.14): -1 = unset. Enforced in SyncTick by seeking
+// both mpv and the Chrome audio back to A, so captions stay in sync
+// (mpv's own ab-loop would loop only the video side).
+static double g_abA = -1, g_abB = -1;
+static double g_pendingStartPos = -1;  // bookmark jump into another file
+static long long g_pendingChromeSyncMs = 0;  // sub-seek chrome resync due
 
 static bool ChromeMuted() { return g_set.soundOutput == 1; }
 extern std::atomic<bool> g_pendingStart;  // defined in playback/sync section
@@ -2941,6 +2978,7 @@ static bool MpvMuted() {
 static void RefreshPlaylistUi();  // fwd
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
+static void SetStatusNote(const std::wstring& note);  // fwd (menus)
 
 // pos is the video (mpv) position. The Chrome audio starts earlier by
 // the audio delay so the heard audio (and captions) lag the video by
@@ -3127,6 +3165,11 @@ static void LoadFileAt(int index) {
     g_playIndex = index;
     std::wstring path = g_playlist[index];
     double startPos = g_set.resumePos ? SavedResumePos(path) : 0;
+    if (g_pendingStartPos >= 0) {  // bookmark jump wins over resume
+        startPos = g_pendingStartPos;
+        g_pendingStartPos = -1;
+    }
+    g_abA = g_abB = -1;  // A-B loop belongs to the old file
     g_set.lastFile = path;
     AddRecentFile(path);
     SaveSettings();
@@ -3235,6 +3278,271 @@ static void SetRate(double rate) {
     BroadcastCmd(j);
     g_lastCorrectionMs = NowMs();
 }
+// ---------- v2.0.14 playback core (A-B/frame/rate/chapter/bookmark) ----------
+static bool HasFileState() {
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    return g_st.hasFile;
+}
+static std::wstring ClockText(double sec) {
+    return Utf8ToWide(FmtTime(sec));
+}
+static void SetAbPoint(bool isB) {
+    if (!HasFileState()) return;
+    double pos = g_mpv.GetDouble("time-pos", 0);
+    if (!isB) {
+        g_abA = pos;
+        if (g_abB >= 0 && g_abB <= g_abA + 0.5) g_abB = -1;
+        SetStatusNote(L"구간 반복 A 지점: " + ClockText(pos) +
+                      L" (B 지점을 정하면 반복 시작)");
+    } else {
+        if (g_abA < 0) {
+            SetStatusNote(L"먼저 A 지점을 정해주세요 (재생 메뉴 > 구간 반복)");
+            return;
+        }
+        if (pos <= g_abA + 0.5) {
+            SetStatusNote(L"B 지점은 A 지점보다 뒤여야 합니다");
+            return;
+        }
+        g_abB = pos;
+        SetStatusNote(L"구간 반복 중: " + ClockText(g_abA) + L" ~ " +
+                      ClockText(g_abB) + L" (해제는 재생 메뉴)");
+        SeekTo(g_abA);
+    }
+    if (g_main) RefreshUi();
+}
+static void ClearAbLoop() {
+    g_abA = g_abB = -1;
+    SetStatusNote(L"구간 반복 해제");
+    if (g_main) RefreshUi();
+}
+static void FrameStep(int dir) {
+    if (!HasFileState()) return;
+    g_mpv.SetProp("pause", "yes");
+    BroadcastCmd("{\"cmd\":\"pause\"}");
+    g_mpv.Cmd({dir > 0 ? "frame-step" : "frame-back-step"});
+    g_pendingChromeSyncMs = NowMs() + 400;
+    SetStatusNote(dir > 0 ? L"한 프레임 앞으로 (,/. 키)"
+                          : L"한 프레임 뒤로 (,/. 키)");
+    if (g_main) RefreshUi();
+}
+static void AdjustRate(double delta) {
+    double r = ClampRate(g_rate + delta);
+    SetRate(r);
+    wchar_t note[64];
+    swprintf(note, 64, L"배속 %.2gx ([ ] 키로 0.1씩)", r);
+    SetStatusNote(note);
+    if (g_main) RefreshUi();
+}
+static std::vector<Chapter> GetChapters() {
+    std::vector<Chapter> out;
+    int count = atoi(g_mpv.GetString("chapter-list/count").c_str());
+    for (int i = 0; i < count && i < 200; i++) {
+        std::string p = "chapter-list/" + std::to_string(i) + "/";
+        Chapter c;
+        c.time = atof(g_mpv.GetString(p + "time").c_str());
+        c.title = Utf8ToWide(g_mpv.GetString(p + "title"));
+        if (c.title.empty())
+            c.title = L"챕터 " + std::to_wstring(i + 1);
+        out.push_back(c);
+    }
+    return out;
+}
+static void GoChapter(int index) {
+    auto chs = GetChapters();
+    if (index < 0 || index >= (int)chs.size()) return;
+    SeekTo(chs[index].time + 0.01);
+    SetStatusNote(L"챕터: " + chs[index].title + L" (" +
+                  ClockText(chs[index].time) + L")");
+}
+static void GoChapterRel(int delta) {
+    auto chs = GetChapters();
+    if (chs.empty()) {
+        SetStatusNote(L"이 파일에는 챕터가 없습니다");
+        return;
+    }
+    int cur = ChapterIndexAt(chs, g_mpv.GetDouble("time-pos", 0));
+    int want = delta > 0 ? cur + 1 : cur - 1;
+    // Going back within the first 3 seconds of a chapter goes to the
+    // previous one; later it restarts the current chapter (player norm).
+    if (delta < 0 && cur >= 0 &&
+        g_mpv.GetDouble("time-pos", 0) - chs[cur].time > 3.0)
+        want = cur;
+    if (want < 0) want = 0;
+    if (want >= (int)chs.size()) {
+        SetStatusNote(L"마지막 챕터입니다");
+        return;
+    }
+    GoChapter(want);
+}
+static void AddBookmark() {
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    if (file.empty() || !HasFileState()) return;
+    double pos = g_mpv.GetDouble("time-pos", 0);
+    auto& v = g_set.bookmarks;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const ResumeEntry& e) {
+                return e.path == file && std::fabs(e.pos - pos) < 1.0;
+            }), v.end());
+    v.insert(v.begin(), ResumeEntry{file, pos, 0});
+    if (v.size() > 30) v.resize(30);
+    SaveSettings();
+    SetStatusNote(L"북마크 추가: " + BaseName(file) + L" " + ClockText(pos));
+}
+static void GoBookmark(int index) {
+    if (index < 0 || index >= (int)g_set.bookmarks.size()) return;
+    ResumeEntry b = g_set.bookmarks[index];
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    if (!FileExists(b.path)) {
+        SetStatusNote(L"북마크 파일이 없습니다: " + b.path);
+        return;
+    }
+    if (file == b.path && HasFileState()) {
+        SeekTo(b.pos);
+    } else {
+        g_pendingStartPos = b.pos;
+        LoadFiles({b.path});
+    }
+    SetStatusNote(L"북마크 이동: " + BaseName(b.path) + L" " + ClockText(b.pos));
+}
+static void DeleteCurrentFileBookmarks() {
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    auto& v = g_set.bookmarks;
+    size_t before = v.size();
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [&](const ResumeEntry& e) { return e.path == file; }),
+            v.end());
+    SaveSettings();
+    SetStatusNote(L"현재 파일 북마크 " +
+                  std::to_wstring(before - v.size()) + L"개 삭제");
+}
+static void SubSeekLine(int dir) {
+    if (!HasFileState()) return;
+    if (!g_set.ccOn || g_mpv.GetString("sid") == "no" ||
+        g_mpv.GetString("sid").empty()) {
+        SetStatusNote(L"내장 자막이 켜져 있을 때만 대사 이동이 됩니다 (CC 버튼)");
+        return;
+    }
+    g_mpv.Cmd({"sub-seek", std::to_string(dir)});
+    g_pendingChromeSyncMs = NowMs() + 400;
+    SetStatusNote(dir > 0 ? L"다음 대사" : L"이전 대사");
+}
+static void AdjustSubDelay(int deltaMs) {
+    g_set.subDelayMs = std::clamp(g_set.subDelayMs + deltaMs, -5000, 5000);
+    SaveSettings();
+    ApplyMpvSettings();
+    wchar_t note[96];
+    swprintf(note, 96, L"자막 지연 %+.2f초 (Z/X 키)", g_set.subDelayMs / 1000.0);
+    SetStatusNote(note);
+}
+static void AdjustAudioDelay(int deltaMs) {
+    g_set.audioDelayMs = std::clamp(g_set.audioDelayMs + deltaMs, -2000, 2000);
+    SaveSettings();
+    ApplyMpvSettings();
+    // Chrome offset only applies on load/seek, so resync at the
+    // current position right away.
+    if (HasFileState()) SeekTo(g_mpv.GetDouble("time-pos", 0));
+    wchar_t note[96];
+    swprintf(note, 96, L"오디오 지연 %+dms (Shift+Z/X 키)", g_set.audioDelayMs);
+    SetStatusNote(note);
+}
+static std::wstring HotkeyHelpText() {
+    return
+        L"Space\t재생 / 일시정지\n"
+        L"← / →\t뒤로 / 앞으로 (설정 초만큼)\n"
+        L"Shift+← / →\t이전 대사 / 다음 대사\n"
+        L", / .\t한 프레임 뒤로 / 앞으로\n"
+        L"[ / ]\t배속 0.1씩 느리게 / 빠르게\n"
+        L"PgUp / PgDn\t이전 챕터 / 다음 챕터\n"
+        L"Ctrl+1 / Ctrl+2\t구간 반복 A 지점 / B 지점\n"
+        L"Ctrl+0\t구간 반복 해제\n"
+        L"B\t현재 위치 북마크 추가\n"
+        L"Z / X\t자막 지연 0.1초씩\n"
+        L"Shift+Z / X\t오디오 지연 100ms씩\n"
+        L"M\t음소거\n"
+        L"마우스 휠\t볼륨 (표시는 슬라이더로만)\n"
+        L"Enter / F / F11 / 더블클릭\t전체화면 켜기/끄기\n"
+        L"Esc\t전체화면 끄기\n"
+        L"Ctrl+O / O\t파일 열기\n"
+        L"우클릭\t메뉴 (열기/재생/영상/소리/자막/재생목록/스킨)\n"
+        L"F1\t이 단축키 목록\n\n"
+        L"화면 클릭으로는 일시정지되지 않습니다. 재생/일시정지는 "
+        L"스페이스바와 재생 버튼만 됩니다.";
+}
+static std::wstring FormatBytes(long long bytes) {
+    wchar_t b[64];
+    if (bytes >= 1024LL * 1024 * 1024)
+        swprintf(b, 64, L"%.2f GB", bytes / 1073741824.0);
+    else if (bytes >= 1024 * 1024)
+        swprintf(b, 64, L"%.1f MB", bytes / 1048576.0);
+    else if (bytes >= 1024)
+        swprintf(b, 64, L"%.1f KB", bytes / 1024.0);
+    else
+        swprintf(b, 64, L"%lld B", bytes);
+    return b;
+}
+static std::wstring FileInfoText() {
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    if (file.empty() || !HasFileState())
+        return L"열린 파일이 없습니다. 먼저 파일을 열어주세요.";
+    std::wstring s = L"파일: " + file + L"\n";
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fad)) {
+        long long sz = ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        s += L"크기: " + FormatBytes(sz) + L"\n";
+    }
+    double dur = g_mpv.GetDouble("duration", 0);
+    s += L"길이: " + ClockText(dur) + L"\n";
+    std::string fmt = g_mpv.GetString("file-format");
+    if (!fmt.empty()) s += L"형식: " + Utf8ToWide(fmt) + L"\n";
+    RefreshTracks();
+    for (auto& t : g_tracks) {
+        if (t.type == "video") {
+            s += L"영상: " + Utf8ToWide(t.codec);
+            int w = (int)g_mpv.GetDouble("width", 0);
+            int h = (int)g_mpv.GetDouble("height", 0);
+            if (w > 0 && h > 0)
+                s += L" " + std::to_wstring(w) + L"x" + std::to_wstring(h);
+            double fps = g_mpv.GetDouble("container-fps", 0);
+            if (fps > 0) {
+                wchar_t b[32];
+                swprintf(b, 32, L" %.3gfps", fps);
+                s += b;
+            }
+            double br = g_mpv.GetDouble("video-bitrate", 0);
+            if (br > 0) {
+                wchar_t b[32];
+                swprintf(b, 32, L" %.1fMbps", br / 1000000.0);
+                s += b;
+            }
+            s += t.selected ? L" (재생 중)\n" : L"\n";
+        }
+    }
+    for (auto& t : g_tracks)
+        if (t.type == "audio")
+            s += L"소리: " + TrackLabel(t) +
+                 (t.selected ? L" (재생 중)\n" : L"\n");
+    for (auto& t : g_tracks)
+        if (t.type == "sub")
+            s += L"자막: " + TrackLabel(t) +
+                 (t.selected ? L" (재생 중)\n" : L"\n");
+    auto chs = GetChapters();
+    if (!chs.empty())
+        s += L"챕터: " + std::to_wstring(chs.size()) + L"개\n";
+    std::string title = g_mpv.GetString("metadata/by-key/title");
+    if (!title.empty()) s += L"제목: " + Utf8ToWide(title) + L"\n";
+    return s;
+}
+static void ShowHotkeys() {
+    MessageBoxW(g_main, HotkeyHelpText().c_str(), L"EasyPlayer 단축키",
+                MB_OK | MB_ICONINFORMATION);
+}
+static void ShowFileInfo() {
+    MessageBoxW(g_main, FileInfoText().c_str(), L"파일 정보",
+                MB_OK | MB_ICONINFORMATION);
+}
 static void ApplyVolume() {
     char b[64];
     snprintf(b, sizeof b, "%.1f", g_set.muted ? 0.0 : g_set.volume * 100.0);
@@ -3307,6 +3615,22 @@ static void SyncTick() {
         }
     }
 
+    // A-B 구간 반복: seek both sides back to A (Chrome included).
+    if (g_abA >= 0 && g_abB > g_abA && !mpvPaused && mpvPos >= g_abB &&
+        now - g_lastSeekMs > 800) {
+        SeekTo(g_abA);
+        return;
+    }
+    // Frame-step / 대사 이동 moved mpv only; resync Chrome once the
+    // new position has settled.
+    if (g_pendingChromeSyncMs && now >= g_pendingChromeSyncMs) {
+        g_pendingChromeSyncMs = 0;
+        char j[128];
+        snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}",
+                 ChromePosFor(mpvPos));
+        BroadcastCmd(j);
+        g_lastCorrectionMs = now;
+    }
     if (g_pendingStart) {
         bool chromePlaying = connected && !chromePaused && reportMs > g_pendingStartMs &&
                              chromePos > 0.15;
@@ -3452,10 +3776,20 @@ enum {
     ID_MENU_BATCH_FOLDER = 3307, ID_MENU_SUB_SAVE_SMI = 3308,
     ID_MENU_SUB_SAVE_SRT = 3309, ID_MENU_SUB_SAVE_AS = 3310,
     ID_MENU_SUB_EDIT = 3311,
+    ID_MENU_AB_A = 3312, ID_MENU_AB_B, ID_MENU_AB_CLEAR,
+    ID_MENU_FRAME_BACK, ID_MENU_FRAME_FWD,
+    ID_MENU_SPEED_DOWN, ID_MENU_SPEED_UP, ID_MENU_SPEED_RESET,
+    ID_MENU_CHAPTER_PREV, ID_MENU_CHAPTER_NEXT,
+    ID_MENU_BOOKMARK_ADD, ID_MENU_BOOKMARK_DEL_CUR, ID_MENU_BOOKMARK_DEL_ALL,
+    ID_MENU_SUB_PREV, ID_MENU_SUB_NEXT,
+    ID_MENU_AUDIO_DELAY_DOWN, ID_MENU_AUDIO_DELAY_UP,
+    ID_MENU_AUDIO_DELAY_RESET,
+    ID_MENU_HOTKEYS, ID_MENU_FILE_INFO,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
-    ID_THEME_BASE = 3550, ID_WHISPER_MODEL_BASE = 3560
+    ID_THEME_BASE = 3550, ID_WHISPER_MODEL_BASE = 3560,
+    ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -6988,6 +7322,13 @@ static HMENU BuildSpeedMenu() {
         UINT flags = MF_STRING | (std::fabs(g_rate - kRates[i]) < 0.001 ? MF_CHECKED : 0);
         AppendMenuW(m, flags, ID_SPEED_BASE + i, label);
     }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    wchar_t cur[64];
+    swprintf(cur, 64, L"현재 %.2gx", g_rate);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, cur);
+    AppendMenuW(m, MF_STRING, ID_MENU_SPEED_DOWN, L"0.1 느리게\t[");
+    AppendMenuW(m, MF_STRING, ID_MENU_SPEED_UP, L"0.1 빠르게\t]");
+    AppendMenuW(m, MF_STRING, ID_MENU_SPEED_RESET, L"1.0x로 되돌리기");
     return m;
 }
 static HMENU BuildAudioMenu() {
@@ -7141,6 +7482,61 @@ static HMENU BuildRepeatMenu() {
                     ID_REPEAT_BASE + i, labels[i]);
     return m;
 }
+static HMENU BuildChapterMenu() {
+    HMENU m = CreatePopupMenu();
+    auto chs = GetChapters();
+    if (chs.empty()) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"챕터 없음");
+        return m;
+    }
+    int cur = ChapterIndexAt(chs, g_mpv.GetDouble("time-pos", 0));
+    AppendMenuW(m, MF_STRING, ID_MENU_CHAPTER_PREV, L"이전 챕터\tPgUp");
+    AppendMenuW(m, MF_STRING, ID_MENU_CHAPTER_NEXT, L"다음 챕터\tPgDn");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < chs.size() && i < 100; i++) {
+        std::wstring label = ClockText(chs[i].time) + L"  " + chs[i].title;
+        AppendMenuW(m, MF_STRING | ((int)i == cur ? MF_CHECKED : 0),
+                    ID_CHAPTER_BASE + (int)i, label.c_str());
+    }
+    return m;
+}
+static HMENU BuildAbMenu() {
+    HMENU m = CreatePopupMenu();
+    bool hasFile = HasFileNow();
+    UINT f = MF_STRING | (hasFile ? 0 : MF_GRAYED);
+    std::wstring a = L"A 지점 정하기\tCtrl+1";
+    if (g_abA >= 0) a += L" (현재 " + ClockText(g_abA) + L")";
+    std::wstring b = L"B 지점 정하고 반복 시작\tCtrl+2";
+    if (g_abB >= 0) b += L" (현재 " + ClockText(g_abB) + L")";
+    AppendMenuW(m, f, ID_MENU_AB_A, a.c_str());
+    AppendMenuW(m, f | (g_abA < 0 ? MF_GRAYED : 0), ID_MENU_AB_B, b.c_str());
+    AppendMenuW(m, MF_STRING | (g_abA < 0 ? MF_GRAYED : 0),
+                ID_MENU_AB_CLEAR, L"구간 반복 해제\tCtrl+0");
+    return m;
+}
+static HMENU BuildBookmarkMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_BOOKMARK_ADD, L"현재 위치 북마크 추가\tB");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (g_set.bookmarks.empty()) {
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"북마크 없음");
+    } else {
+        for (size_t i = 0; i < g_set.bookmarks.size() && i < 30; i++) {
+            const auto& bm = g_set.bookmarks[i];
+            std::wstring label = BaseName(bm.path) + L"  " + ClockText(bm.pos);
+            if (!FileExists(bm.path)) label += L" (없음)";
+            AppendMenuW(m, MF_STRING | (FileExists(bm.path) ? 0 : MF_GRAYED),
+                        ID_BOOKMARK_BASE + (int)i, label.c_str());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_MENU_BOOKMARK_DEL_CUR,
+                    L"현재 파일 북마크 삭제");
+        AppendMenuW(m, MF_STRING, ID_MENU_BOOKMARK_DEL_ALL,
+                    L"북마크 전부 삭제");
+    }
+    return m;
+}
 static HMENU BuildPlayMenu() {
     HMENU m = CreatePopupMenu();
     bool hasFile = HasFileNow();
@@ -7154,9 +7550,21 @@ static HMENU BuildPlayMenu() {
     swprintf(fwd, 64, L"+%d초\t→", g_set.skipSec);
     AppendMenuW(m, fileFlags, ID_MENU_BACK, back);
     AppendMenuW(m, fileFlags, ID_MENU_FWD, fwd);
+    AppendMenuW(m, fileFlags, ID_MENU_FRAME_BACK, L"한 프레임 뒤로\t,");
+    AppendMenuW(m, fileFlags, ID_MENU_FRAME_FWD, L"한 프레임 앞으로\t.");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSpeedMenu(), L"배속");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRepeatMenu(), L"반복");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildChapterMenu(), L"챕터");
+    {
+        std::wstring ab = L"구간 반복 (A-B)";
+        if (g_abA >= 0 && g_abB > g_abA)
+            ab += L" (" + ClockText(g_abA) + L"~" + ClockText(g_abB) + L")";
+        else if (g_abA >= 0)
+            ab += L" (A " + ClockText(g_abA) + L")";
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAbMenu(), ab.c_str());
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildBookmarkMenu(), L"북마크");
     return m;
 }
 static HMENU BuildAspectMenu() {
@@ -7208,6 +7616,18 @@ static HMENU BuildSoundMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundOutputMenu(), L"소리 출력");
+    {
+        HMENU d = CreatePopupMenu();
+        AppendMenuW(d, MF_STRING, ID_MENU_AUDIO_DELAY_DOWN,
+                    L"-100ms (소리 빠르게)\tShift+Z");
+        AppendMenuW(d, MF_STRING, ID_MENU_AUDIO_DELAY_UP,
+                    L"+100ms (소리 늦게)\tShift+X");
+        AppendMenuW(d, MF_STRING | (g_set.audioDelayMs == 0 ? MF_CHECKED : 0),
+                    ID_MENU_AUDIO_DELAY_RESET, L"초기화 (0ms)");
+        wchar_t label[96];
+        swprintf(label, 96, L"오디오 지연 (현재 %+dms)", g_set.audioDelayMs);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)d, label);
+    }
     return m;
 }
 static HMENU BuildSubTrackMenu() {
@@ -7253,6 +7673,10 @@ static HMENU BuildCaptionMenu() {
     swprintf(delayLabel, 96, L"자막 지연 (현재 %+.2f초)",
              g_set.subDelayMs / 1000.0);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubDelayMenu(), delayLabel);
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_PREV, L"이전 대사\tShift+←");
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_NEXT, L"다음 대사\tShift+→");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_CAPTION, L"크롬 자막 설정 열기");
     return m;
@@ -7286,6 +7710,8 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlaylistMenu(), L"재생목록");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSkinMenu(), L"스킨");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_FILE_INFO, L"파일 정보");
+    AppendMenuW(m, MF_STRING, ID_MENU_HOTKEYS, L"단축키 목록\tF1");
     AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
     AppendMenuW(m, MF_STRING, ID_MENU_INFO, L"정보");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -7359,6 +7785,14 @@ static void HandleMenuCommand(int id) {
                              kWhisperModels[id - ID_WHISPER_MODEL_BASE].id);
         return;
     }
+    if (id >= ID_CHAPTER_BASE && id < ID_CHAPTER_BASE + 100) {
+        GoChapter(id - ID_CHAPTER_BASE);
+        return;
+    }
+    if (id >= ID_BOOKMARK_BASE && id < ID_BOOKMARK_BASE + 30) {
+        GoBookmark(id - ID_BOOKMARK_BASE);
+        return;
+    }
     if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 5) {
         int step = kSubDelaySteps[id - ID_SUBDELAY_BASE];
         g_set.subDelayMs = step == 0
@@ -7407,6 +7841,30 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_CAPTION_TOGGLE:
         ToggleChromeCaption();
         break;
+    case ID_MENU_AB_A: SetAbPoint(false); break;
+    case ID_MENU_AB_B: SetAbPoint(true); break;
+    case ID_MENU_AB_CLEAR: ClearAbLoop(); break;
+    case ID_MENU_FRAME_BACK: FrameStep(-1); break;
+    case ID_MENU_FRAME_FWD: FrameStep(1); break;
+    case ID_MENU_SPEED_DOWN: AdjustRate(-0.1); break;
+    case ID_MENU_SPEED_UP: AdjustRate(0.1); break;
+    case ID_MENU_SPEED_RESET: AdjustRate(1.0 - g_rate); break;
+    case ID_MENU_CHAPTER_PREV: GoChapterRel(-1); break;
+    case ID_MENU_CHAPTER_NEXT: GoChapterRel(1); break;
+    case ID_MENU_BOOKMARK_ADD: AddBookmark(); break;
+    case ID_MENU_BOOKMARK_DEL_CUR: DeleteCurrentFileBookmarks(); break;
+    case ID_MENU_BOOKMARK_DEL_ALL:
+        g_set.bookmarks.clear();
+        SaveSettings();
+        SetStatusNote(L"북마크 전부 삭제");
+        break;
+    case ID_MENU_SUB_PREV: SubSeekLine(-1); break;
+    case ID_MENU_SUB_NEXT: SubSeekLine(1); break;
+    case ID_MENU_AUDIO_DELAY_DOWN: AdjustAudioDelay(-100); break;
+    case ID_MENU_AUDIO_DELAY_UP: AdjustAudioDelay(100); break;
+    case ID_MENU_AUDIO_DELAY_RESET: AdjustAudioDelay(-g_set.audioDelayMs); break;
+    case ID_MENU_HOTKEYS: ShowHotkeys(); break;
+    case ID_MENU_FILE_INFO: ShowFileInfo(); break;
     }
 }
 static void ShowPopupMenu(HMENU menu, int x, int y) {
@@ -7864,6 +8322,7 @@ static void ApplySettingsDraft(const Settings& draft,
     d.lastDur = old.lastDur;
     d.recent = clearRecent ? std::vector<std::wstring>() : old.recent;
     d.resume = old.resume;
+    d.bookmarks = old.bookmarks;
     g_set = d;
     ApplyFileAssocSelection(videoChecked, audioChecked);  // sets fileAssoc
     SaveSettings();
@@ -8601,6 +9060,10 @@ static void RefreshUi() {
             s += connected ? (chromePaused ? L" / 크롬 일시정지" : L" / 크롬 재생 중")
                            : L" / 크롬 연결 안 됨";
             s += g_set.captionOn ? L" / 크롬 자막 켜짐" : L" / 크롬 자막 꺼짐";
+            if (g_abA >= 0 && g_abB > g_abA)
+                s += L" / 구간 반복 " + ClockText(g_abA) + L"~" + ClockText(g_abB);
+            else if (g_abA >= 0)
+                s += L" / 구간 반복 A " + ClockText(g_abA);
             s += ChromeMuted() ? L" / 플레이어 소리" : L" / 크롬 소리";
             if (!cvis.empty() && cvis != "visible")
                 s += L" / 크롬 창 " + Utf8ToWide(cvis);
@@ -9127,10 +9590,36 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_settingsOpen) return DefWindowProcW(hwnd, msg, wp, lp);
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         switch (wp) {
         case VK_SPACE: TogglePlay(); return 0;
-        case VK_LEFT: SeekRel(-g_set.skipSec); return 0;
-        case VK_RIGHT: SeekRel(g_set.skipSec); return 0;
+        case VK_LEFT:
+            if (shift) SubSeekLine(-1); else SeekRel(-g_set.skipSec);
+            return 0;
+        case VK_RIGHT:
+            if (shift) SubSeekLine(1); else SeekRel(g_set.skipSec);
+            return 0;
+        case VK_PRIOR: GoChapterRel(-1); return 0;
+        case VK_NEXT: GoChapterRel(1); return 0;
+        case VK_F1: ShowHotkeys(); return 0;
+        case VK_OEM_4: if (!ctrl && !alt) AdjustRate(-0.1); return 0;  // [
+        case VK_OEM_6: if (!ctrl && !alt) AdjustRate(0.1); return 0;   // ]
+        case VK_OEM_COMMA: if (!ctrl && !alt) FrameStep(-1); return 0;
+        case VK_OEM_PERIOD: if (!ctrl && !alt) FrameStep(1); return 0;
+        case '1': if (ctrl) SetAbPoint(false); return 0;
+        case '2': if (ctrl) SetAbPoint(true); return 0;
+        case '0': if (ctrl) ClearAbLoop(); return 0;
+        case 'B': if (!alt) AddBookmark(); return 0;
+        case 'Z':
+            if (!ctrl && !alt) {
+                if (shift) AdjustAudioDelay(-100); else AdjustSubDelay(-100);
+            }
+            return 0;
+        case 'X':
+            if (!ctrl && !alt) {
+                if (shift) AdjustAudioDelay(100); else AdjustSubDelay(100);
+            }
+            return 0;
         case VK_RETURN:
         case VK_F11: SetFullscreen(!g_fullscreen); return 0;
         case 'F':
@@ -9218,7 +9707,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.13", std::wstring(kAppVersion) == L"2.0.13",
+    all &= check("version is 2.0.14", std::wstring(kAppVersion) == L"2.0.14",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -9242,6 +9731,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.lastPos = 123.5; g_set.lastDur = 600;
         g_set.recent = {L"D:\\tmp\\a.mkv", L"D:\\tmp\\b.mp3"};
         g_set.resume = {ResumeEntry{L"D:\\tmp\\a.mkv", 100, 600}};
+        g_set.bookmarks = {ResumeEntry{L"D:\\tmp\\a.mkv", 42, 0}};
         SaveSettings();
         g_set = Settings();
         LoadSettings();
@@ -9272,7 +9762,9 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.recent.size() == 2 &&
                      g_set.recent[1] == L"D:\\tmp\\b.mp3" &&
                      g_set.resume.size() == 1 &&
-                     std::fabs(g_set.resume[0].pos - 100) < 0.01);
+                     std::fabs(g_set.resume[0].pos - 100) < 0.01 &&
+                     g_set.bookmarks.size() == 1 &&
+                     std::fabs(g_set.bookmarks[0].pos - 42) < 0.01);
         {
             double minRatio = 99, minBorder = 99;
             bool purple = false;
@@ -10067,7 +10559,7 @@ static int RunSelfTest(const std::wstring& file) {
                 return it && (it->state & MF_CHECKED);
             };
             bool structureOk =
-                top == L"열기|재생|영상|소리|자막|재생목록|스킨|설정…|정보|종료|" &&
+                top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|단축키 목록\tF1|설정…|정보|종료|" &&
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
                 findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
@@ -10109,7 +10601,12 @@ static int RunSelfTest(const std::wstring& file) {
                 saveSrt && saveSrt->text.find(L"SRT") != std::wstring::npos &&
                 saveAs && editItem &&
                 editItem->text.find(L"편집") != std::wstring::npos &&
-                shot && (!hasVideo || !(shot->state & MF_GRAYED));
+                shot && (!hasVideo || !(shot->state & MF_GRAYED)) &&
+                findId(ID_MENU_AB_A) && findId(ID_MENU_FRAME_FWD) &&
+                findId(ID_MENU_SPEED_UP) && findId(ID_MENU_BOOKMARK_ADD) &&
+                findId(ID_MENU_SUB_NEXT) && findId(ID_MENU_HOTKEYS) &&
+                findId(ID_MENU_FILE_INFO) && findText(L"챕터") &&
+                findText(L"구간 반복") && findText(L"북마크");
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
                      WideToUtf8(top).c_str(), items.size(), subIdx,
@@ -10232,6 +10729,62 @@ static int RunSelfTest(const std::wstring& file) {
                          subOk && shotOk && stopOk && playOk && persistOk &&
                          themeOk,
                          cb);
+            // v2.0.14 playback core: fine rate, A-B, bookmark, frame
+            // step, chapter index logic, help/info text.
+            {
+                AdjustRate(0.1);
+                bool rateOk = std::fabs(g_rate - 1.1) < 0.01 &&
+                              ClampRate(9.0) == 4.0 && ClampRate(0.01) == 0.25;
+                AdjustRate(-0.1);
+                rateOk = rateOk && std::fabs(g_rate - 1.0) < 0.01;
+                SeekTo(5.0);
+                Sleep(700);
+                SetAbPoint(false);
+                double abA = g_abA;
+                SeekTo(8.0);
+                Sleep(700);
+                SetAbPoint(true);
+                bool abOk = abA > 4.0 && abA < 6.5 && g_abB > 7.0 &&
+                            g_abB < 9.5;
+                ClearAbLoop();
+                abOk = abOk && g_abA < 0 && g_abB < 0;
+                g_set.bookmarks.clear();
+                AddBookmark();
+                bool bmOk = g_set.bookmarks.size() == 1 &&
+                            g_set.bookmarks[0].path == file;
+                LoadSettings();
+                bmOk = bmOk && g_set.bookmarks.size() == 1;
+                DeleteCurrentFileBookmarks();
+                bmOk = bmOk && g_set.bookmarks.empty();
+                std::vector<Chapter> chs = {{0, L"a"}, {10, L"b"}, {20, L"c"}};
+                bool chOk = ChapterIndexAt(chs, 0) == 0 &&
+                            ChapterIndexAt(chs, 15) == 1 &&
+                            ChapterIndexAt(chs, 99) == 2 &&
+                            ChapterIndexAt({}, 5) == -1;
+                g_mpv.SetProp("pause", "yes");
+                SeekTo(10.0);
+                Sleep(700);
+                double fBefore = g_mpv.GetDouble("time-pos", 0);
+                FrameStep(1);
+                Sleep(700);
+                double fAfter = g_mpv.GetDouble("time-pos", 0);
+                bool frameOk = fAfter > fBefore && fAfter < fBefore + 1.0 &&
+                               g_mpv.GetFlag("pause", false);
+                bool textOk =
+                    HotkeyHelpText().find(L"Space") != std::wstring::npos &&
+                    HotkeyHelpText().find(L"구간 반복") != std::wstring::npos &&
+                    FileInfoText().find(L"파일:") != std::wstring::npos &&
+                    FileInfoText().find(L"길이:") != std::wstring::npos;
+                char vb[256];
+                snprintf(vb, sizeof vb,
+                         "rate=%d ab=%d(%.2f) bm=%d ch=%d frame=%d(%.3f->%.3f) text=%d",
+                         rateOk, abOk, abA, bmOk, chOk, frameOk, fBefore,
+                         fAfter, textOk);
+                all &= check("playback core v2.0.14 (ab/frame/rate/bookmark)",
+                             rateOk && abOk && bmOk && chOk && frameOk &&
+                                 textOk,
+                             vb);
+            }
             DeleteFileW(srt.c_str());
             g_set = Settings();
             SaveSettings();
