@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.12";
+static const wchar_t* kAppVersion = L"2.0.13";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -944,6 +944,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_CAPTION_TOGGLE_DONE (WM_APP + 7)
 #define WM_APP_SUBTRANSLATE (WM_APP + 8)  // subtitle translation progress/done
 #define WM_APP_WHISPER (WM_APP + 9)       // whisper generation progress/done
+#define WM_APP_BATCH (WM_APP + 10)        // batch subtitle translation progress/done
 
 // Bubble window state for /state diagnostics (defined with the
 // bubble hide/show code below).
@@ -3447,10 +3448,14 @@ enum {
     ID_MENU_MUTE, ID_MENU_INFO, ID_MENU_EXIT,
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301, ID_MENU_SUB_OFF = 3302,
     ID_MENU_SUB_TRANSLATE = 3303, ID_MENU_WHISPER = 3304,
+    ID_MENU_SUB_EXPLORER = 3305, ID_MENU_BATCH_FILES = 3306,
+    ID_MENU_BATCH_FOLDER = 3307, ID_MENU_SUB_SAVE_SMI = 3308,
+    ID_MENU_SUB_SAVE_SRT = 3309, ID_MENU_SUB_SAVE_AS = 3310,
+    ID_MENU_SUB_EDIT = 3311,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
-    ID_THEME_BASE = 3550
+    ID_THEME_BASE = 3550, ID_WHISPER_MODEL_BASE = 3560
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -3658,7 +3663,8 @@ static void SetFullscreen(bool on) {
     Layout();
 }
 
-static std::vector<std::wstring> OpenFilesDialog(bool subtitleOnly) {
+static std::vector<std::wstring> OpenFilesDialog(bool subtitleOnly,
+                                                 bool allowMulti = false) {
     std::vector<std::wstring> out;
     std::vector<wchar_t> buf(65536, L'\0');
     OPENFILENAMEW ofn{};
@@ -3670,7 +3676,9 @@ static std::vector<std::wstring> OpenFilesDialog(bool subtitleOnly) {
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = (DWORD)buf.size();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
-                (subtitleOnly ? 0 : OFN_ALLOWMULTISELECT | OFN_EXPLORER);
+                ((!subtitleOnly || allowMulti)
+                     ? OFN_ALLOWMULTISELECT | OFN_EXPLORER
+                     : 0);
     if (!GetOpenFileNameW(&ofn)) return out;
     std::wstring first = buf.data();
     const wchar_t* p = buf.data() + first.size() + 1;
@@ -4132,6 +4140,98 @@ static bool ConvertSubToSrt(const std::wstring& input, int ffStreamIndex,
     args += L" -c:s srt " + QuoteArg(outSrt);
     return RunFfmpeg(args, 120000) == 0 && FileExists(outSrt);
 }
+
+// ---- subtitle file helpers (batch translate / edited save) ----
+static bool IsSubtitleFile(const std::wstring& path) {
+    std::wstring e = FileExtLower(path);
+    return e == L".srt" || e == L".vtt" || e == L".ass" || e == L".ssa" ||
+           e == L".smi";
+}
+// Load cues from a subtitle file (.srt parsed directly, the rest via
+// ffmpeg conversion). Empty result = unreadable / no text cues.
+static std::vector<SubCue> LoadSubtitleFileCues(const std::wstring& path) {
+    if (FileExtLower(path) == L".srt")
+        return ParseSrt(ReadWholeFileUtf8(path));
+    std::wstring tmp = TempSrtPath();
+    std::vector<SubCue> cues;
+    if (ConvertSubToSrt(path, -1, tmp))
+        cues = ParseSrt(ReadWholeFileUtf8(tmp));
+    DeleteFileW(tmp.c_str());
+    return cues;
+}
+static std::string FormatSrtTiming(long long startMs, long long endMs) {
+    auto fmt = [](long long ms) {
+        if (ms < 0) ms = 0;
+        char b[32];
+        snprintf(b, sizeof b, "%02lld:%02lld:%02lld,%03lld",
+                 ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60,
+                 ms % 1000);
+        return std::string(b);
+    };
+    return fmt(startMs) + " --> " + fmt(endMs);
+}
+// Bake the subtitle delay into the cue timings (positive delay =
+// subtitle shows later, same meaning as mpv sub-delay). Times are
+// clamped at 0 and every cue keeps a positive duration.
+static std::vector<SubCue> ShiftCues(const std::vector<SubCue>& cues,
+                                     long long delayMs) {
+    std::vector<SubCue> out = cues;
+    if (delayMs == 0) return out;
+    for (auto& cue : out) {
+        long long startMs = 0, endMs = 0;
+        if (!ParseSrtTimingMs(cue.timing, startMs, endMs)) continue;
+        startMs = std::max(0LL, startMs + delayMs);
+        endMs = std::max(startMs + 100, endMs + delayMs);
+        cue.timing = FormatSrtTiming(startMs, endMs);
+    }
+    return out;
+}
+// Editor: replace one cue's text (empty text keeps the old line so a
+// stray clear cannot silently drop a cue from the saved file).
+static bool ApplyCueEdit(std::vector<SubCue>& cues, size_t index,
+                         const std::string& text) {
+    if (index >= cues.size()) return false;
+    std::string clean = StripSubTags(text);
+    if (clean.empty()) return false;
+    cues[index].text = clean;
+    return true;
+}
+// Write cues (their own texts) with the delay baked in. The output
+// extension picks SMI/SRT (WriteSubtitleFile); lang is the SAMI class.
+static bool SaveEditedSubtitleFile(const std::wstring& path,
+                                   const std::vector<SubCue>& cues,
+                                   long long delayMs,
+                                   const std::string& lang = "ko") {
+    std::vector<SubCue> shifted = ShiftCues(cues, delayMs);
+    std::vector<std::string> texts;
+    texts.reserve(shifted.size());
+    for (auto& cue : shifted) texts.push_back(cue.text);
+    return WriteSubtitleFile(path, shifted, texts, lang);
+}
+// Subtitle files under a folder (recursive, natural name order) for
+// 폴더 일괄 번역. Capped so a drive root cannot queue forever.
+static std::vector<std::wstring> CollectSubtitleFiles(
+    const std::wstring& folder) {
+    std::vector<std::wstring> out;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        std::filesystem::path(folder),
+        std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (out.size() >= 500) break;
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) continue;
+        std::wstring path = it->path().wstring();
+        if (IsSubtitleFile(path)) out.push_back(path);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const std::wstring& a, const std::wstring& b) {
+                  return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+              });
+    return out;
+}
+
 // <media>.<target>.<ext> next to the media (ext from the subtitle
 // format setting, SMI by default). An existing file is never
 // overwritten: if that name is the source subtitle or already taken,
@@ -4225,6 +4325,16 @@ static void CloseHeadlessTranslateChrome(int port) {
         int nextId = 1;
         CdpCall(ws, nextId, "Browser.close", "{}");
     }
+    // Browser.close is asynchronous: the profile stays locked while
+    // Chrome shuts down, so an immediate relaunch (batch translation
+    // runs jobs back to back) forwards to the dying instance and no
+    // new instance ever starts (measured 2026-12-21: second batch
+    // file failed). Wait until the DevTools port stops answering.
+    for (int i = 0; i < 40; i++) {
+        std::string v;
+        if (!CdpHttp(port, "GET", "/json/version", v, 500)) break;
+        Sleep(200);
+    }
 }
 // Find the translate-page target in the headless instance, creating a
 // background tab for it if the initial page is gone.
@@ -4254,7 +4364,6 @@ static std::string FindTranslateTarget(int port) {
     return te == std::string::npos ? "" : resp.substr(tp, te - tp);
 }
 static int EnsureTranslateDevToolsPort(SubTranslateJob& job) {
-    bool launched = false;
     for (int i = 0; i < 75; i++) {
         if (job.cancel) return 0;
         int port = ReadDevToolsPort(TranslateProfileDir());
@@ -4263,8 +4372,10 @@ static int EnsureTranslateDevToolsPort(SubTranslateJob& job) {
             ver.find("webSocketDebuggerUrl") != std::string::npos &&
             !FindTranslateTarget(port).empty())
             return port;
-        if (i == 3 && !launched) {
-            launched = true;
+        // Launch, and relaunch every ~4s while it is still not up: a
+        // launch that forwarded to a shutting-down instance (profile
+        // lock) exits without starting anything.
+        if (i % 20 == 3) {
             std::wstring err;
             if (!LaunchHeadlessTranslateChrome(err)) {
                 job.message = err;
@@ -5695,10 +5806,10 @@ static bool HasAudioTrack() {
 }
 // Menu/settings label + enabled state for the generate item.
 static void WhisperMenuState(std::wstring& label, bool& enabled) {
-    label = L"음성인식 자막 생성…";
+    label = L"소리로 자막 추출 (음성인식)";
     enabled = false;
     if (g_whisperRunning) {
-        label = L"음성인식 자막 생성 (생성 중…)";
+        label = L"소리로 자막 추출 (생성 중…)";
         return;
     }
     if (!HasFileNow()) {
@@ -5764,7 +5875,8 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static void StartWhisperSubtitle(HWND owner) {
+static void StartWhisperSubtitle(HWND owner,
+                                 const std::string& modelOverride = "") {
     HWND anchor = owner ? owner : g_main;
     auto tell = [&](const std::wstring& msg) {
         SetStatusNote(msg);
@@ -5822,6 +5934,12 @@ static void StartWhisperSubtitle(HWND owner) {
     ui.job.mediaPath = mediaPath;
     ui.job.audioFfIndex = audioFfIndex;
     ui.job.durationSec = duration;
+    // A model picked in the 자막 menu becomes the saved model too, so
+    // the settings tab and the menu check mark stay in agreement.
+    if (!modelOverride.empty() && modelOverride != g_set.whisperModel) {
+        g_set.whisperModel = modelOverride;
+        SaveSettings();
+    }
     ui.job.modelId = g_set.whisperModel;
     ui.job.subFormat = g_set.subFileFormat;
     ui.job.langSetting = g_set.whisperLang;
@@ -5982,6 +6100,778 @@ static void StartWhisperSubtitle(HWND owner) {
     }
 }
 
+// ---------- subtitle menu expansion (v2.0.13) ----------
+// User request 2026-12-21: 자막 메뉴에 탐색기, 소리로 자막 추출,
+// 일괄 번역, 수정된 자막 저장. Everything here is wired to a real
+// action from both the right-click 자막 menu and the main-bar CC menu.
+
+// explorer.exe argument that opens the folder with the file selected.
+static std::wstring ExplorerSelectArgs(const std::wstring& path) {
+    return L"/select,\"" + path + L"\"";
+}
+// What the 탐색기 item points at: the selected external subtitle file
+// when there is one, otherwise the media file itself.
+static std::wstring CurrentSubtitleOrMediaPath() {
+    RefreshTracks();
+    const Track* t = SelectedSubTrack();
+    if (t && t->external) {
+        std::wstring p = Utf8ToWide(t->externalFilename);
+        if (!p.empty() && FileExists(p)) return p;
+    }
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    return g_st.hasFile ? g_st.file : std::wstring();
+}
+static void OpenSubtitleFolderInExplorer() {
+    std::wstring path = CurrentSubtitleOrMediaPath();
+    if (path.empty() || !FileExists(path)) {
+        SetStatusNote(L"탐색기로 열 파일이 없습니다. 먼저 영상 파일을 열어주세요.");
+        return;
+    }
+    HINSTANCE r = ShellExecuteW(g_main, L"open", L"explorer.exe",
+                                ExplorerSelectArgs(path).c_str(), nullptr,
+                                SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32)
+        SetStatusNote(L"탐색기를 열지 못했습니다: " + path);
+    else
+        SetStatusNote(L"탐색기로 열었습니다: " + path);
+}
+
+// Load the currently selected text subtitle's cues (external file or
+// embedded track). Returns "" on success or an 안내 message.
+static std::wstring LoadCurrentSubtitleCues(std::vector<SubCue>& cues,
+                                            std::wstring& sourcePath,
+                                            std::wstring& mediaPath,
+                                            std::string& langHint) {
+    RefreshTracks();
+    const Track* trackPtr = SelectedSubTrack();
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        mediaPath = g_st.hasFile ? g_st.file : std::wstring();
+    }
+    sourcePath.clear();
+    langHint.clear();
+    if (mediaPath.empty() || !trackPtr)
+        return L"선택된 자막이 없습니다. 내장 자막(CC)을 켜고 텍스트 자막 "
+               L"트랙을 선택한 뒤 다시 눌러주세요.";
+    Track track = *trackPtr;
+    if (IsImageSubCodec(track.codec))
+        return L"이미지 자막(PGS/VobSub)은 텍스트가 없어 저장/편집할 수 "
+               L"없습니다. 텍스트 자막 트랙을 선택해주세요.";
+    langHint = TrackLangToSource(track.lang);
+    if (track.external) {
+        sourcePath = Utf8ToWide(track.externalFilename);
+        if (sourcePath.empty() || !FileExists(sourcePath))
+            return L"외부 자막 파일을 찾을 수 없습니다: " + sourcePath;
+        cues = LoadSubtitleFileCues(sourcePath);
+    } else {
+        std::wstring tmp = TempSrtPath();
+        if (!ConvertSubToSrt(mediaPath, track.ffIndex, tmp)) {
+            DeleteFileW(tmp.c_str());
+            return L"내장 자막을 추출하지 못했습니다. 텍스트 자막 트랙인지 "
+                   L"확인해주세요. (코덱: " +
+                   Utf8ToWide(track.codec) + L")";
+        }
+        cues = ParseSrt(ReadWholeFileUtf8(tmp));
+        DeleteFileW(tmp.c_str());
+    }
+    if (cues.empty())
+        return L"자막에서 텍스트를 찾지 못했습니다.";
+    return L"";
+}
+// Menu label + enabled state for 수정된 자막 저장.
+static void SubSaveMenuState(std::wstring& label, bool& enabled) {
+    label = L"수정된 자막 저장";
+    enabled = false;
+    RefreshTracks();
+    const Track* t = SelectedSubTrack();
+    if (!t) {
+        label += L" (선택된 자막 없음)";
+        return;
+    }
+    if (IsImageSubCodec(t->codec)) {
+        label = L"수정된 자막 저장 (이미지 자막은 불가)";
+        return;
+    }
+    enabled = true;
+}
+static bool ConfirmOverwriteFile(HWND owner, const std::wstring& path) {
+    if (!FileExists(path)) return true;
+    if (g_selfTest) return false;  // never overwrite from a test
+    std::wstring msg = L"이미 있는 파일입니다. 덮어쓸까요?\n" + path;
+    return MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+}
+// Save-as dialog (SMI first = default format). Returns false on cancel.
+static bool PickSaveSubtitlePath(HWND owner,
+                                 const std::wstring& defaultName,
+                                 std::wstring& outPath) {
+    std::vector<wchar_t> buf(4096, L'\0');
+    wcsncpy_s(buf.data(), buf.size(), defaultName.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner ? owner : g_main;
+    ofn.lpstrFilter = L"SMI 자막 (*.smi)\0*.smi\0SRT 자막 (*.srt)\0*.srt\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = (DWORD)buf.size();
+    ofn.lpstrDefExt = L"smi";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (!GetSaveFileNameW(&ofn)) return false;
+    outPath = buf.data();
+    // Honour the chosen filter when the name has no subtitle extension.
+    if (!IsSubtitleFile(outPath))
+        outPath += ofn.nFilterIndex == 2 ? L".srt" : L".smi";
+    return true;
+}
+// Apply a just-saved subtitle and, when the delay was baked into the
+// file, reset the player delay so it is not applied twice.
+static void ApplySavedSubtitle(const std::wstring& path, bool delayBaked) {
+    g_set.ccOn = true;
+    if (delayBaked && g_set.subDelayMs != 0) g_set.subDelayMs = 0;
+    SaveSettings();
+    ApplyMpvSettings();
+    g_mpv.Cmd({"sub-add", WideToUtf8(path), "select"});
+    g_externalSubAdded = true;
+    RefreshTracks();
+    if (g_main) RefreshUi();
+}
+// Shared save path for the menu items and the editor. format is
+// "smi"/"srt" for a direct save next to the source/media, or "" for
+// 다른 이름으로 저장 (save dialog). Returns true when a file was saved.
+static bool DoSaveEditedSubtitle(HWND owner,
+                                 const std::vector<SubCue>& cues,
+                                 const std::wstring& sourcePath,
+                                 const std::wstring& mediaPath,
+                                 const std::string& langHint,
+                                 const std::string& format,
+                                 long long delayMs,
+                                 std::wstring& savedPath) {
+    HWND anchor = owner ? owner : g_main;
+    std::wstring base = !sourcePath.empty() ? sourcePath : mediaPath;
+    std::wstring target;
+    if (format.empty()) {
+        std::wstring defName = StemName(base) +
+                               SubFormatExt(g_set.subFileFormat);
+        if (!PickSaveSubtitlePath(anchor, defName, target))
+            return false;  // cancelled: not an error
+    } else {
+        target = DirName(base) + L"\\" + StemName(base) +
+                 SubFormatExt(format);
+        if (!ConfirmOverwriteFile(anchor, target)) {
+            SetStatusNote(L"자막 저장을 취소했습니다 (기존 파일 유지): " +
+                          target);
+            return false;
+        }
+    }
+    std::string lang = langHint.empty() ? "ko" : langHint;
+    if (!SaveEditedSubtitleFile(target, cues, delayMs, lang)) {
+        std::wstring msg = L"자막 파일을 저장하지 못했습니다: " + target;
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(anchor, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    savedPath = target;
+    return true;
+}
+static void TellSubtitleSaved(HWND owner, const std::wstring& path,
+                              long long delayMs, size_t cueCount) {
+    wchar_t delayNote[96] = {};
+    if (delayMs != 0)
+        swprintf(delayNote, 96,
+                 L"지연 %+.2f초를 자막 파일에 적용했고, 플레이어 지연은 "
+                 L"0초로 되돌렸습니다.\n",
+                 delayMs / 1000.0);
+    std::wstring msg = L"수정된 자막을 저장하고 적용했습니다.\n" + path +
+                       L"\n자막 " + std::to_wstring(cueCount) + L"줄\n" +
+                       delayNote;
+    SetStatusNote(L"수정된 자막 저장: " + path);
+    if (!g_selfTest)
+        MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
+                    MB_OK | MB_ICONINFORMATION);
+}
+// Menu: 지연 적용 저장 (SMI/SRT) / 다른 이름으로 저장.
+static void SaveEditedSubtitle(HWND owner, const std::string& format) {
+    std::vector<SubCue> cues;
+    std::wstring sourcePath, mediaPath;
+    std::string langHint;
+    std::wstring err =
+        LoadCurrentSubtitleCues(cues, sourcePath, mediaPath, langHint);
+    if (!err.empty()) {
+        SetStatusNote(err);
+        if (!g_selfTest)
+            MessageBoxW(owner ? owner : g_main, err.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    long long delayMs = g_set.subDelayMs;
+    std::wstring savedPath;
+    if (!DoSaveEditedSubtitle(owner, cues, sourcePath, mediaPath, langHint,
+                              format, delayMs, savedPath))
+        return;
+    ApplySavedSubtitle(savedPath, delayMs != 0);
+    TellSubtitleSaved(owner, savedPath, delayMs, cues.size());
+}
+
+// ---- subtitle editor (줄 텍스트 수정 + 지연 적용 저장) ----
+enum {
+    ID_SUBEDIT_LIST = 5101, ID_SUBEDIT_EDIT, ID_SUBEDIT_APPLY,
+    ID_SUBEDIT_SAVE_SMI, ID_SUBEDIT_SAVE_SRT, ID_SUBEDIT_SAVE_AS,
+    ID_SUBEDIT_DELAY, ID_SUBEDIT_CLOSE
+};
+struct SubEditUi {
+    std::vector<SubCue> cues;
+    std::wstring sourcePath, mediaPath;
+    std::string langHint;
+    HWND dlg = nullptr, list = nullptr, edit = nullptr, delayCheck = nullptr;
+    int current = -1;
+    bool saved = false;
+    bool delayBaked = false;
+    long long savedDelayMs = 0;
+    std::wstring savedPath;
+};
+static SubEditUi* g_subEditUi = nullptr;
+static std::wstring SubEditListLabel(const SubCue& cue) {
+    long long startMs = 0, endMs = 0;
+    ParseSrtTimingMs(cue.timing, startMs, endMs);
+    wchar_t head[32];
+    swprintf(head, 32, L"[%02lld:%02lld:%02lld] ", startMs / 3600000,
+             (startMs / 60000) % 60, (startMs / 1000) % 60);
+    return std::wstring(head) + Utf8ToWide(cue.text);
+}
+static void SubEditRefreshItem(SubEditUi* ui, int index) {
+    if (!ui->list || index < 0 || index >= (int)ui->cues.size()) return;
+    SendMessageW(ui->list, LB_DELETESTRING, index, 0);
+    std::wstring label = SubEditListLabel(ui->cues[index]);
+    SendMessageW(ui->list, LB_INSERTSTRING, index, (LPARAM)label.c_str());
+    SendMessageW(ui->list, LB_SETCURSEL, index, 0);
+}
+// Write the edit box back into the current cue (no-op when unchanged
+// or cleared). Returns true when the cue text changed.
+static bool SubEditCommit(SubEditUi* ui) {
+    if (!ui || ui->current < 0 || ui->current >= (int)ui->cues.size() ||
+        !ui->edit)
+        return false;
+    int len = GetWindowTextLengthW(ui->edit);
+    std::vector<wchar_t> buf((size_t)len + 1, L'\0');
+    GetWindowTextW(ui->edit, buf.data(), len + 1);
+    std::string text = WideToUtf8(buf.data());
+    if (StripSubTags(text) == ui->cues[ui->current].text) return false;
+    if (!ApplyCueEdit(ui->cues, (size_t)ui->current, text)) return false;
+    SubEditRefreshItem(ui, ui->current);
+    return true;
+}
+static void SubEditLoadCurrent(SubEditUi* ui, int index) {
+    ui->current = index;
+    if (ui->edit && index >= 0 && index < (int)ui->cues.size())
+        SetWindowTextW(ui->edit,
+                       Utf8ToWide(ui->cues[index].text).c_str());
+}
+static void SubEditSave(SubEditUi* ui, const std::string& format) {
+    SubEditCommit(ui);
+    bool bake = ui->delayCheck &&
+                SendMessageW(ui->delayCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    long long delayMs = bake ? g_set.subDelayMs : 0;
+    std::wstring savedPath;
+    if (!DoSaveEditedSubtitle(ui->dlg, ui->cues, ui->sourcePath,
+                              ui->mediaPath, ui->langHint, format, delayMs,
+                              savedPath))
+        return;  // cancelled/failed: editor stays open
+    ui->saved = true;
+    ui->delayBaked = delayMs != 0;
+    ui->savedDelayMs = delayMs;
+    ui->savedPath = savedPath;
+    DestroyWindow(ui->dlg);
+}
+static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
+                                    LPARAM lp) {
+    SubEditUi* ui = g_subEditUi;
+    switch (msg) {
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (!ui) return 0;
+        if (id == ID_SUBEDIT_LIST && HIWORD(wp) == LBN_SELCHANGE) {
+            int sel = (int)SendMessageW(ui->list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel != ui->current) {
+                SubEditCommit(ui);  // keep the edit we are leaving
+                SubEditLoadCurrent(ui, sel);
+            }
+            return 0;
+        }
+        switch (id) {
+        case ID_SUBEDIT_APPLY: {
+            bool changed = SubEditCommit(ui);
+            SetStatusNote(changed ? L"자막 줄을 수정했습니다 (저장해야 파일에 반영됩니다)"
+                                  : L"바뀐 내용이 없습니다");
+            break;
+        }
+        case ID_SUBEDIT_SAVE_SMI: SubEditSave(ui, "smi"); break;
+        case ID_SUBEDIT_SAVE_SRT: SubEditSave(ui, "srt"); break;
+        case ID_SUBEDIT_SAVE_AS: SubEditSave(ui, ""); break;
+        case ID_SUBEDIT_CLOSE:
+        case IDCANCEL: DestroyWindow(hwnd); break;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void OpenSubtitleEditor(HWND owner) {
+    HWND anchor = owner ? owner : g_main;
+    std::vector<SubCue> cues;
+    std::wstring sourcePath, mediaPath;
+    std::string langHint;
+    std::wstring err =
+        LoadCurrentSubtitleCues(cues, sourcePath, mediaPath, langHint);
+    if (!err.empty()) {
+        SetStatusNote(err);
+        if (!g_selfTest)
+            MessageBoxW(anchor, err.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = SubEditProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"EasyPlayerSubEdit";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+    }
+    SubEditUi ui;
+    ui.cues = cues;
+    ui.sourcePath = sourcePath;
+    ui.mediaPath = mediaPath;
+    ui.langHint = langHint;
+    g_subEditUi = &ui;
+    int w = 780, h = 580;
+    int x = 100, y = 60;
+    if (anchor) {
+        RECT mr;
+        GetWindowRect(anchor, &mr);
+        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
+        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
+    }
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerSubEdit", L"자막 편집하고 저장",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
+        inst, nullptr);
+    if (!dlg) {
+        g_subEditUi = nullptr;
+        SetStatusNote(L"자막 편집 창을 열지 못했습니다.");
+        return;
+    }
+    ui.dlg = dlg;
+    auto mk = [&](const wchar_t* cls, const std::wstring& text, DWORD style,
+                  int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, text.c_str(),
+                                 WS_CHILD | WS_VISIBLE | style, cx, cy, cw,
+                                 ch, dlg, (HMENU)(intptr_t)id, inst,
+                                 nullptr);
+        if (g_font) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+        return c;
+    };
+    mk(L"STATIC",
+       L"줄을 골라 아래에서 고친 뒤 저장하세요. 다른 줄로 옮기거나 저장할 때 "
+       L"수정이 반영됩니다.",
+       0, 16, 12, w - 32, 22, 0);
+    ui.list = mk(L"LISTBOX", L"",
+                 WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                 16, 38, w - 32, 330, ID_SUBEDIT_LIST);
+    for (auto& cue : ui.cues) {
+        std::wstring label = SubEditListLabel(cue);
+        SendMessageW(ui.list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+    }
+    mk(L"STATIC", L"선택한 줄:", 0, 16, 376, 90, 22, 0);
+    ui.edit = mk(L"EDIT", L"",
+                 WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL |
+                     WS_TABSTOP,
+                 16, 400, w - 32, 56, ID_SUBEDIT_EDIT);
+    wchar_t delayLabel[128];
+    swprintf(delayLabel, 128,
+             L"현재 자막 지연(%+.2f초)을 파일에 적용해서 저장",
+             g_set.subDelayMs / 1000.0);
+    ui.delayCheck = mk(L"BUTTON", delayLabel,
+                       BS_AUTOCHECKBOX | WS_TABSTOP, 16, 464, 420, 24,
+                       ID_SUBEDIT_DELAY);
+    SendMessageW(ui.delayCheck, BM_SETCHECK,
+                 g_set.subDelayMs != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 176, 462,
+       160, 30, ID_SUBEDIT_APPLY);
+    mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 16, h - 56, 130,
+       34, ID_SUBEDIT_SAVE_SMI);
+    mk(L"BUTTON", L"SRT로 저장", BS_PUSHBUTTON | WS_TABSTOP, 154, h - 56,
+       130, 34, ID_SUBEDIT_SAVE_SRT);
+    mk(L"BUTTON", L"다른 이름으로 저장…", BS_PUSHBUTTON | WS_TABSTOP, 292,
+       h - 56, 190, 34, ID_SUBEDIT_SAVE_AS);
+    mk(L"BUTTON", L"닫기", BS_PUSHBUTTON | WS_TABSTOP, w - 146, h - 56, 130,
+       34, ID_SUBEDIT_CLOSE);
+    if (!ui.cues.empty()) {
+        SendMessageW(ui.list, LB_SETCURSEL, 0, 0);
+        SubEditLoadCurrent(&ui, 0);
+    }
+    if (anchor) EnableWindow(anchor, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(ui.list);
+    MSG msg{};
+    bool quit = false;
+    while (IsWindow(dlg)) {
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) { quit = (r == 0); break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (anchor) {
+        EnableWindow(anchor, TRUE);
+        SetForegroundWindow(anchor);
+    }
+    if (quit) PostQuitMessage((int)msg.wParam);
+    g_subEditUi = nullptr;
+    if (ui.saved) {
+        ApplySavedSubtitle(ui.savedPath, ui.delayBaked);
+        TellSubtitleSaved(anchor, ui.savedPath, ui.savedDelayMs,
+                          ui.cues.size());
+    }
+}
+
+// ---- batch subtitle translation (일괄 번역) ----
+struct BatchItemResult {
+    std::wstring input;
+    std::wstring output;   // saved path when state == 1
+    std::wstring message;  // skip/fail reason
+    int state = 3;         // 1 done, 4 already target (skip), 3 fail, 2 cancel
+};
+// Translate every file in order with the same job as the single-file
+// translation. Output naming keeps the no-overwrite rule
+// (<stem>.<target>.smi, or .<target>.translated.smi when taken);
+// already-target files are skipped (state 4), failures are reported
+// per file and never stop the rest of the batch.
+static std::vector<BatchItemResult> RunBatchTranslate(
+    const std::vector<std::wstring>& files, const std::string& target,
+    const std::string& sourceSetting, const std::string& format,
+    std::atomic<bool>& cancel,
+    const std::function<void(int, const std::wstring&)>& progress) {
+    std::vector<BatchItemResult> results;
+    int total = (int)files.size();
+    for (int i = 0; i < total; i++) {
+        BatchItemResult r;
+        r.input = files[i];
+        if (cancel) {
+            r.state = 2;
+            r.message = L"취소됨";
+            results.push_back(r);
+            break;
+        }
+        auto report = [&](int filePct, const std::wstring& text) {
+            if (!progress) return;
+            int pct = total ? (i * 100 + std::clamp(filePct, 0, 100)) / total
+                            : 100;
+            progress(pct, L"일괄 번역 " + std::to_wstring(i + 1) + L"/" +
+                              std::to_wstring(total) + L" · " +
+                              BaseName(files[i]) + L"\n" + text);
+        };
+        report(0, L"자막 파일 읽는 중…");
+        std::vector<SubCue> cues = LoadSubtitleFileCues(files[i]);
+        if (cues.empty()) {
+            r.state = 3;
+            r.message = L"자막 텍스트를 읽지 못했습니다";
+            results.push_back(r);
+            continue;
+        }
+        SubTranslateJob job;
+        job.cues = cues;
+        job.mediaPath = files[i];
+        job.target = target;
+        job.sourceSetting = sourceSetting;
+        job.outputPath = TranslatedSubPath(files[i], target, files[i],
+                                           format);
+        int lastPct = 0;
+        job.progress = [&](int pct, const std::wstring& text) {
+            if (cancel) job.cancel = true;
+            lastPct = std::max(lastPct, pct);
+            report(lastPct, text);
+        };
+        RunSubTranslateJob(job);
+        r.state = job.state;
+        r.output = job.savedPath;
+        r.message = job.message;
+        results.push_back(r);
+        if (job.state == 2) break;  // cancelled mid-file
+    }
+    if (progress && !cancel) progress(100, L"일괄 번역 완료");
+    return results;
+}
+struct BatchTranslateUi {
+    std::vector<std::wstring> files;
+    std::vector<BatchItemResult> results;
+    std::atomic<bool> cancel{false};
+    HWND dlg = nullptr, label = nullptr, bar = nullptr;
+    std::mutex mu;
+    int percent = 0;
+    std::wstring text;
+    bool finished = false;
+};
+static BatchTranslateUi* g_batchUi = nullptr;
+static LRESULT CALLBACK BatchTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
+                                           LPARAM lp) {
+    BatchTranslateUi* ui = g_batchUi;
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDCANCEL && ui) {
+            ui->cancel = true;
+            if (ui->label)
+                SetWindowTextW(ui->label,
+                               L"취소 중… (지금 파일이 끝나면 멈춥니다)");
+            EnableWindow(GetDlgItem(hwnd, IDCANCEL), FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (ui && !ui->finished) {
+            ui->cancel = true;
+            if (ui->label)
+                SetWindowTextW(ui->label,
+                               L"취소 중… (지금 파일이 끝나면 멈춥니다)");
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_APP_BATCH: {
+        if (!ui) return 0;
+        int pct;
+        std::wstring text;
+        bool finished;
+        {
+            std::lock_guard<std::mutex> lk(ui->mu);
+            pct = ui->percent;
+            text = ui->text;
+            finished = ui->finished;
+        }
+        if (ui->bar) SendMessageW(ui->bar, PBM_SETPOS, pct, 0);
+        if (ui->label && !text.empty())
+            SetWindowTextW(ui->label, text.c_str());
+        if (finished) DestroyWindow(hwnd);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void StartBatchTranslate(HWND owner,
+                                const std::vector<std::wstring>& files) {
+    HWND anchor = owner ? owner : g_main;
+    auto tell = [&](const std::wstring& msg) {
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(anchor, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+    };
+    if (files.empty()) {
+        tell(L"번역할 자막 파일이 없습니다.");
+        return;
+    }
+    if (g_subTranslating || g_whisperRunning) {
+        tell(L"자막 번역/생성이 진행 중입니다. 끝난 뒤 다시 눌러주세요.");
+        return;
+    }
+    std::wstring targetLabel = LangLabelForTarget(g_set.translateLang);
+    std::wstring ext = SubFormatExt(g_set.subFileFormat);
+    if (!g_selfTest) {
+        std::wstring ask =
+            L"자막 " + std::to_wstring(files.size()) + L"개를 " +
+            targetLabel + L"로 일괄 번역할까요?\n"
+            L"결과는 각 파일 옆에 <이름>." +
+            Utf8ToWide(BaseLangCode(g_set.translateLang)) + ext +
+            L" 로 저장되고, 이미 있는 파일은 덮어쓰지 않습니다.\n"
+            L"이미 " + targetLabel + L"인 파일은 건너뜁니다.";
+        if (MessageBoxW(anchor, ask.c_str(), L"EasyPlayer",
+                        MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+    }
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
+    InitCommonControlsEx(&icc);
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = BatchTranslateProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"EasyPlayerBatchTranslate";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+    }
+    BatchTranslateUi ui;
+    ui.files = files;
+    ui.text = L"일괄 번역 준비 중…";
+    g_batchUi = &ui;
+    int w = 520, h = 200;
+    int x = 100, y = 100;
+    if (anchor) {
+        RECT mr;
+        GetWindowRect(anchor, &mr);
+        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
+        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
+    }
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerBatchTranslate",
+        (L"자막 일괄 번역 (" + targetLabel + L")").c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
+        inst, nullptr);
+    if (!dlg) {
+        g_batchUi = nullptr;
+        tell(L"일괄 번역 창을 열지 못했습니다.");
+        return;
+    }
+    ui.dlg = dlg;
+    ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
+                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 64,
+                               dlg, nullptr, inst, nullptr);
+    ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 88,
+                             w - 32, 22, dlg, nullptr, inst, nullptr);
+    SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    HWND cancelBtn = CreateWindowExW(
+        0, L"BUTTON", L"취소",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, w - 116,
+        h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst, nullptr);
+    if (g_font) {
+        SendMessageW(ui.label, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)g_font, TRUE);
+    }
+    std::string target = g_set.translateLang;
+    std::string sourceSetting = g_set.subTranslateSource;
+    std::string format = g_set.subFileFormat;
+    g_subTranslating = true;
+    std::thread worker([&ui, target, sourceSetting, format]() {
+        ui.results = RunBatchTranslate(
+            ui.files, target, sourceSetting, format, ui.cancel,
+            [&ui](int pct, const std::wstring& text) {
+                {
+                    std::lock_guard<std::mutex> lk(ui.mu);
+                    ui.percent = pct;
+                    ui.text = text;
+                }
+                if (ui.dlg) PostMessageW(ui.dlg, WM_APP_BATCH, 0, 0);
+            });
+        {
+            std::lock_guard<std::mutex> lk(ui.mu);
+            ui.finished = true;
+            if (!ui.cancel) ui.percent = 100;
+        }
+        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_BATCH, 0, 0);
+    });
+    if (anchor) EnableWindow(anchor, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(cancelBtn);
+    MSG msg{};
+    bool quit = false;
+    while (IsWindow(dlg)) {
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) { quit = (r == 0); break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    worker.join();
+    if (anchor) {
+        EnableWindow(anchor, TRUE);
+        SetForegroundWindow(anchor);
+    }
+    if (quit) PostQuitMessage((int)msg.wParam);
+    g_subTranslating = false;
+    g_batchUi = nullptr;
+    int done = 0, skipped = 0, failed = 0;
+    bool cancelled = ui.cancel;
+    std::wstring detail;
+    int lines = 0;
+    for (auto& r : ui.results) {
+        if (r.state == 1) done++;
+        else if (r.state == 4) skipped++;
+        else if (r.state == 2) cancelled = true;
+        else failed++;
+        if (lines < 30) {
+            detail += L"\n";
+            if (r.state == 1)
+                detail += L"완료: " + BaseName(r.input) + L" → " +
+                          BaseName(r.output);
+            else if (r.state == 4)
+                detail += L"건너뜀 (이미 " + targetLabel + L"): " +
+                          BaseName(r.input);
+            else if (r.state == 2)
+                detail += L"취소: " + BaseName(r.input);
+            else
+                detail += L"실패: " + BaseName(r.input) + L" — " +
+                          r.message;
+            lines++;
+        }
+    }
+    if ((int)ui.results.size() > lines)
+        detail += L"\n… 외 " +
+                  std::to_wstring(ui.results.size() - lines) + L"개";
+    std::wstring summary =
+        L"일괄 번역 " + std::wstring(cancelled ? L"취소" : L"완료") +
+        L": 성공 " + std::to_wstring(done) + L"개, 건너뜀 " +
+        std::to_wstring(skipped) + L"개, 실패 " +
+        std::to_wstring(failed) + L"개 (전체 " +
+        std::to_wstring(files.size()) + L"개)" + detail;
+    tell(summary);
+    if (g_main) RefreshUi();
+}
+static void StartBatchTranslateFiles(HWND owner) {
+    auto picked = OpenFilesDialog(true, true);
+    std::vector<std::wstring> files;
+    for (auto& f : picked) {
+        if (!IsSubtitleFile(f)) continue;
+        if (std::find(files.begin(), files.end(), f) == files.end())
+            files.push_back(f);
+    }
+    if (files.empty()) {
+        if (!picked.empty())
+            SetStatusNote(L"자막 파일(.smi/.srt/.ass/.ssa/.vtt)만 골라주세요.");
+        return;
+    }
+    StartBatchTranslate(owner, files);
+}
+static void StartBatchTranslateFolder(HWND owner) {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = owner ? owner : g_main;
+    bi.lpszTitle =
+        L"자막 일괄 번역 — 폴더 안 자막 파일을 전부 번역합니다 (하위 폴더 포함)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {};
+    bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok || !path[0]) return;
+    auto files = CollectSubtitleFiles(path);
+    if (files.empty()) {
+        std::wstring msg =
+            L"폴더에 자막 파일(.smi/.srt/.ass/.ssa/.vtt)이 없습니다: " +
+            std::wstring(path);
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    StartBatchTranslate(owner, files);
+}
+
 // ---------- menus (PotPlayer-style submenus, stage 2) ----------
 // Right-click menu: 열기/재생/영상/소리/자막/재생목록/설정/정보/종료.
 // Every item is wired to a real action; check marks show the current
@@ -6113,6 +7003,88 @@ static HMENU BuildAudioMenu() {
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"오디오 트랙 없음");
     return m;
 }
+
+// 소리로 자막 추출 submenu: pick a whisper model and extraction starts
+// with it (the choice is saved as the current model). The check mark
+// is the saved model; 다운로드됨 means no first-use download wait.
+static HMENU BuildWhisperMenu() {
+    HMENU m = CreatePopupMenu();
+    for (int i = 0; i < kWhisperModelCount; i++) {
+        const WhisperModelSpec& spec = kWhisperModels[i];
+        std::wstring label = std::wstring(spec.label) + L" 모델로 추출";
+        if (WhisperModelDownloaded(spec)) label += L" (다운로드됨)";
+        AppendMenuW(m,
+                    MF_STRING |
+                        (g_set.whisperModel == spec.id ? MF_CHECKED : 0),
+                    ID_WHISPER_MODEL_BASE + i, label.c_str());
+    }
+    return m;
+}
+static HMENU BuildBatchMenu() {
+    HMENU m = CreatePopupMenu();
+    UINT flags = MF_STRING |
+                 ((g_subTranslating || g_whisperRunning) ? MF_GRAYED : 0);
+    AppendMenuW(m, flags, ID_MENU_BATCH_FILES,
+                L"자막 파일 여러 개 선택…");
+    AppendMenuW(m, flags, ID_MENU_BATCH_FOLDER,
+                L"폴더 골라서 전부 번역… (하위 폴더 포함)");
+    return m;
+}
+static HMENU BuildSubSaveMenu() {
+    HMENU m = CreatePopupMenu();
+    wchar_t delayNote[96];
+    swprintf(delayNote, 96, L"지연 %+.2f초 적용", g_set.subDelayMs / 1000.0);
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_SAVE_SMI,
+                (std::wstring(L"SMI로 저장 (") + delayNote + L")").c_str());
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_SAVE_SRT,
+                (std::wstring(L"SRT로 저장 (") + delayNote + L")").c_str());
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_SAVE_AS,
+                L"다른 이름으로 저장… (SMI/SRT 선택)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집하고 저장…");
+    return m;
+}
+// Shared 자막 도구 items for the CC menu and the right-click 자막 menu:
+// file open (탐색기), folder in Explorer, translate, batch translate,
+// 소리로 자막 추출 (model submenu), 수정된 자막 저장 (submenu).
+static void AppendSubtitleTools(HMENU m) {
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_FILE, L"자막 파일 열기 (탐색기)…");
+    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
+                ID_MENU_SUB_EXPLORER, L"자막 폴더 탐색기로 열기");
+    {
+        std::wstring label;
+        bool enabled = false;
+        SubTranslateMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_SUB_TRANSLATE, label.c_str());
+    }
+    {
+        std::wstring label = L"자막 " +
+            LangLabelForTarget(g_set.translateLang) + L"로 일괄 번역";
+        if (g_subTranslating) label += L" (번역 중…)";
+        AppendMenuW(m,
+                    MF_POPUP |
+                        ((g_subTranslating || g_whisperRunning)
+                             ? MF_GRAYED
+                             : 0),
+                    (UINT_PTR)BuildBatchMenu(), label.c_str());
+    }
+    {
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        AppendMenuW(m, MF_POPUP | (enabled ? 0 : MF_GRAYED),
+                    (UINT_PTR)BuildWhisperMenu(), label.c_str());
+    }
+    {
+        std::wstring label;
+        bool enabled = false;
+        SubSaveMenuState(label, enabled);
+        AppendMenuW(m, MF_POPUP | (enabled ? 0 : MF_GRAYED),
+                    (UINT_PTR)BuildSubSaveMenu(), label.c_str());
+    }
+}
 // CC button menu (main bar): embedded subtitle on/off + tracks + file.
 static HMENU BuildSubMenu() {
     RefreshTracks();
@@ -6129,22 +7101,7 @@ static HMENU BuildSubMenu() {
     }
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
-                ID_MENU_SUB_FILE, L"자막 파일 불러오기…");
-    {
-        std::wstring label;
-        bool enabled = false;
-        SubTranslateMenuState(label, enabled);
-        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
-                    ID_MENU_SUB_TRANSLATE, label.c_str());
-    }
-    {
-        std::wstring label;
-        bool enabled = false;
-        WhisperMenuState(label, enabled);
-        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
-                    ID_MENU_WHISPER, label.c_str());
-    }
+    AppendSubtitleTools(m);
     return m;
 }
 static HMENU BuildRecentMenu() {
@@ -6172,7 +7129,7 @@ static HMENU BuildOpenMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRecentMenu(), L"최근 파일");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
-                ID_MENU_SUB_FILE, L"자막 파일 열기");
+                ID_MENU_SUB_FILE, L"자막 파일 열기 (탐색기)…");
     return m;
 }
 static HMENU BuildRepeatMenu() {
@@ -6287,22 +7244,7 @@ static HMENU BuildCaptionMenu() {
     AppendMenuW(m, MF_STRING | (g_set.ccOn ? MF_CHECKED : 0),
                 ID_MENU_CC_TOGGLE, L"내장 자막 켜기");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubTrackMenu(), L"내장 자막 트랙");
-    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
-                ID_MENU_SUB_FILE, L"자막 파일 열기");
-    {
-        std::wstring label;
-        bool enabled = false;
-        SubTranslateMenuState(label, enabled);
-        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
-                    ID_MENU_SUB_TRANSLATE, label.c_str());
-    }
-    {
-        std::wstring label;
-        bool enabled = false;
-        WhisperMenuState(label, enabled);
-        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
-                    ID_MENU_WHISPER, label.c_str());
-    }
+    AppendSubtitleTools(m);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // Same toggle as the main-bar 번역 button (g_set.captionOn).
     AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
@@ -6411,6 +7353,12 @@ static void HandleMenuCommand(int id) {
         SetStatusNote(std::wstring(L"스킨: ") + kThemes[idx].label);
         return;
     }
+    if (id >= ID_WHISPER_MODEL_BASE &&
+        id < ID_WHISPER_MODEL_BASE + kWhisperModelCount) {
+        StartWhisperSubtitle(g_main,
+                             kWhisperModels[id - ID_WHISPER_MODEL_BASE].id);
+        return;
+    }
     if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 5) {
         int step = kSubDelaySteps[id - ID_SUBDELAY_BASE];
         g_set.subDelayMs = step == 0
@@ -6431,8 +7379,15 @@ static void HandleMenuCommand(int id) {
         if (g_set.ccOn) ToggleCc();
         break;
     case ID_MENU_SUB_FILE: OpenSubtitleDialog(); break;
+    case ID_MENU_SUB_EXPLORER: OpenSubtitleFolderInExplorer(); break;
     case ID_MENU_SUB_TRANSLATE: StartSubtitleTranslation(g_main); break;
+    case ID_MENU_BATCH_FILES: StartBatchTranslateFiles(g_main); break;
+    case ID_MENU_BATCH_FOLDER: StartBatchTranslateFolder(g_main); break;
     case ID_MENU_WHISPER: StartWhisperSubtitle(g_main); break;
+    case ID_MENU_SUB_SAVE_SMI: SaveEditedSubtitle(g_main, "smi"); break;
+    case ID_MENU_SUB_SAVE_SRT: SaveEditedSubtitle(g_main, "srt"); break;
+    case ID_MENU_SUB_SAVE_AS: SaveEditedSubtitle(g_main, ""); break;
+    case ID_MENU_SUB_EDIT: OpenSubtitleEditor(g_main); break;
     case ID_MENU_PLAY: TogglePlay(); break;
     case ID_MENU_STOP: StopPlayback(); break;
     case ID_MENU_BACK: SeekRel(-g_set.skipSec); break;
@@ -6756,7 +7711,7 @@ static void RefreshSettingsUpdate() {
         WhisperMenuState(label, enabled);
         EnableWindow(g_ctl.whisperBtn, enabled);
         SetWindowTextW(g_ctl.whisperBtn,
-                       enabled ? L"음성인식 자막 생성" : label.c_str());
+                       enabled ? L"소리로 자막 추출 (음성인식)" : label.c_str());
     }
     if (g_setUpdateStatus) SetWindowTextW(g_setUpdateStatus, UpdateStatusText().c_str());
     if (g_setUpdateInstall) {
@@ -8263,7 +9218,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.12", std::wstring(kAppVersion) == L"2.0.12",
+    all &= check("version is 2.0.13", std::wstring(kAppVersion) == L"2.0.13",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -8454,6 +9409,95 @@ static int RunSelfTest(const std::wstring& file) {
                      readUserChoice() == userChoiceBefore,
                      "userChoice=" + WideToUtf8(userChoiceBefore));
     }
+
+    // subtitle menu expansion units (v2.0.13): delay-baked save,
+    // cue edit, explorer args, batch file collect + output naming.
+    {
+        std::wstring dir = L"D:\\tmp\\easyplayer_selftest_batch";
+        std::wstring sub = dir + L"\\sub";
+        SHCreateDirectoryExW(nullptr, sub.c_str(), nullptr);
+        auto writeFile = [&](const std::wstring& path,
+                             const std::string& body) {
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+            DWORD w = 0;
+            if (f != INVALID_HANDLE_VALUE) {
+                WriteFile(f, body.data(), (DWORD)body.size(), &w, nullptr);
+                CloseHandle(f);
+            }
+        };
+        std::string enSrt =
+            "1\n00:00:01,000 --> 00:00:03,000\nHello there\n\n"
+            "2\n00:00:04,000 --> 00:00:05,500\nSecond line\n";
+        writeFile(dir + L"\\a.en.srt", enSrt);
+        writeFile(dir + L"\\b.srt", enSrt);
+        writeFile(sub + L"\\c.smi", "<SAMI><BODY></BODY></SAMI>");
+        writeFile(dir + L"\\d.txt", "not a subtitle");
+        auto collected = CollectSubtitleFiles(dir);
+        bool collectOk = collected.size() == 3 &&
+                         IsSubtitleFile(L"x.SMI") && IsSubtitleFile(L"x.ass") &&
+                         !IsSubtitleFile(L"x.mkv");
+        std::wstring batchOut = TranslatedSubPath(dir + L"\\a.en.srt", "ko",
+                                                  dir + L"\\a.en.srt",
+                                                  "smi");
+        bool namingOk = batchOut == dir + L"\\a.en.ko.smi";
+        writeFile(batchOut, "taken");
+        namingOk = namingOk &&
+                   TranslatedSubPath(dir + L"\\a.en.srt", "ko",
+                                     dir + L"\\a.en.srt", "smi") ==
+                       dir + L"\\a.en.ko.translated.smi";
+        DeleteFileW(batchOut.c_str());
+        std::vector<SubCue> cues = ParseSrt(enSrt);
+        auto shifted = ShiftCues(cues, 500);
+        bool shiftOk = shifted.size() == 2 &&
+                       shifted[0].timing ==
+                           "00:00:01,500 --> 00:00:03,500";
+        auto clamped = ShiftCues(cues, -2000);
+        shiftOk = shiftOk &&
+                  clamped[0].timing == "00:00:00,000 --> 00:00:01,000";
+        bool editOk = ApplyCueEdit(cues, 0, "Edited <b>line</b>") &&
+                      cues[0].text == "Edited line" &&
+                      !ApplyCueEdit(cues, 0, "   ") &&
+                      cues[0].text == "Edited line" &&
+                      !ApplyCueEdit(cues, 99, "nope");
+        bool explorerOk =
+            ExplorerSelectArgs(L"D:\\tmp\\a b\\movie.smi") ==
+            L"/select,\"D:\\tmp\\a b\\movie.smi\"";
+        // Delay-baked SMI save, read back through ffmpeg conversion.
+        std::wstring smiOut = dir + L"\\edited.smi";
+        bool saveOk = SaveEditedSubtitleFile(smiOut, cues, 500, "en");
+        auto back = LoadSubtitleFileCues(smiOut);
+        long long backStart = -1, backEnd = -1;
+        if (!back.empty())
+            ParseSrtTimingMs(back[0].timing, backStart, backEnd);
+        saveOk = saveOk && back.size() == 2 &&
+                 back[0].text.find("Edited line") != std::string::npos &&
+                 backStart >= 1400 && backStart <= 1600;
+        std::wstring srtOut = dir + L"\\edited.srt";
+        saveOk = saveOk && SaveEditedSubtitleFile(srtOut, cues, -500, "en");
+        auto backSrt = ParseSrt(ReadWholeFileUtf8(srtOut));
+        saveOk = saveOk && backSrt.size() == 2 &&
+                 backSrt[0].timing == "00:00:00,500 --> 00:00:02,500" &&
+                 backSrt[0].text == "Edited line";
+        char bb[256];
+        snprintf(bb, sizeof bb,
+                 "collect=%d naming=%d shift=%d edit=%d explorer=%d "
+                 "save=%d back=%zu start=%lld",
+                 collectOk, namingOk, shiftOk, editOk, explorerOk, saveOk,
+                 back.size(), backStart);
+        all &= check("subtitle menu expansion units (v2.0.13)",
+                     collectOk && namingOk && shiftOk && editOk &&
+                         explorerOk && saveOk,
+                     bb);
+        for (auto n : {L"a.en.srt", L"b.srt", L"d.txt", L"edited.smi",
+                       L"edited.srt"})
+            DeleteFileW((dir + L"\\" + n).c_str());
+        DeleteFileW((sub + L"\\c.smi").c_str());
+        RemoveDirectoryW(sub.c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+
     // same-name subtitle finder
     {
         std::wstring dir = L"D:\\tmp\\easyplayer_selftest_sub";
@@ -8960,6 +10004,7 @@ static int RunSelfTest(const std::wstring& file) {
             g_set.recentOn = true; g_set.recent = {file};
             g_set.skipSec = 10;
             g_set.theme = "green";
+            g_set.whisperModel = "small";
             ApplyTheme(ThemeIndexFromName("green"));
             SaveSettings();
             ApplyMpvSettings();
@@ -9001,7 +10046,14 @@ static int RunSelfTest(const std::wstring& file) {
             const MItem* recent = findId(ID_RECENT_BASE);
             const MItem* delay = findText(L"자막 지연");
             const MItem* subTr = findId(ID_MENU_SUB_TRANSLATE);
-            const MItem* whisperItem = findId(ID_MENU_WHISPER);
+            const MItem* whisperItem = findText(L"소리로 자막 추출");
+            const MItem* explorerItem = findId(ID_MENU_SUB_EXPLORER);
+            const MItem* batchFiles = findId(ID_MENU_BATCH_FILES);
+            const MItem* batchFolder = findId(ID_MENU_BATCH_FOLDER);
+            const MItem* saveSmi = findId(ID_MENU_SUB_SAVE_SMI);
+            const MItem* saveSrt = findId(ID_MENU_SUB_SAVE_SRT);
+            const MItem* saveAs = findId(ID_MENU_SUB_SAVE_AS);
+            const MItem* editItem = findId(ID_MENU_SUB_EDIT);
             int speedChecked = 0, speedItems = 0;
             for (int i = 0; i < kRateCount; i++) {
                 const MItem* it = findId(ID_SPEED_BASE + i);
@@ -9042,6 +10094,21 @@ static int RunSelfTest(const std::wstring& file) {
                 whisperItem &&
                 whisperItem->text.find(L"음성인식") != std::wstring::npos &&
                 !(whisperItem->state & MF_GRAYED) &&
+                findId(ID_WHISPER_MODEL_BASE) &&
+                findId(ID_WHISPER_MODEL_BASE + kWhisperModelCount - 1) &&
+                checked(ID_WHISPER_MODEL_BASE + 2) &&  // small saved
+                explorerItem &&
+                explorerItem->text.find(L"탐색기") != std::wstring::npos &&
+                !(explorerItem->state & MF_GRAYED) &&
+                findText(L"자막 파일 열기 (탐색기)") &&
+                findText(L"일괄 번역") &&
+                batchFiles && !(batchFiles->state & MF_GRAYED) &&
+                batchFolder && !(batchFolder->state & MF_GRAYED) &&
+                findText(L"수정된 자막 저장") &&
+                saveSmi && saveSmi->text.find(L"SMI") != std::wstring::npos &&
+                saveSrt && saveSrt->text.find(L"SRT") != std::wstring::npos &&
+                saveAs && editItem &&
+                editItem->text.find(L"편집") != std::wstring::npos &&
                 shot && (!hasVideo || !(shot->state & MF_GRAYED));
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
@@ -9513,11 +10580,21 @@ static int RunSelfTest(const std::wstring& file) {
 // not left locked. Exit: 0 translated, 4 already target language,
 // 1 error. Progress/messages go to the parent console.
 static void ConsoleLine(const std::wstring& line) {
+    // Redirected stdout (file/pipe): write UTF-8 there so CLI runs
+    // can be logged; WriteConsoleW would bypass the redirection.
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE &&
+        GetFileType(out) != FILE_TYPE_CHAR) {
+        std::string utf8 = WideToUtf8(line) + "\r\n";
+        DWORD w = 0;
+        WriteFile(out, utf8.data(), (DWORD)utf8.size(), &w, nullptr);
+        return;
+    }
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         DWORD w = 0;
-        std::wstring out = line + L"\r\n";
-        WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), out.c_str(),
-                      (DWORD)out.size(), &w, nullptr);
+        std::wstring text = line + L"\r\n";
+        WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), text.c_str(),
+                      (DWORD)text.size(), &w, nullptr);
     }
 }
 static int RunTranslateSubtitleCli(const std::wstring& input,
@@ -9686,6 +10763,94 @@ static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
     return 1;
 }
 
+
+// Headless batch subtitle translation (verification / scripting):
+//   EasyPlayer.exe --batch-translate-subtitles <file-or-folder> [...]
+// Folders expand recursively to subtitle files. Each result is saved
+// next to its source with the menu naming rule; already-target files
+// are skipped and reported. Exit: 0 all done/skipped, 1 any failure.
+static int RunBatchTranslateCli(const std::vector<std::wstring>& paths) {
+    std::vector<std::wstring> files;
+    for (auto& path : paths) {
+        DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            auto found = CollectSubtitleFiles(path);
+            files.insert(files.end(), found.begin(), found.end());
+        } else if (IsSubtitleFile(path)) {
+            files.push_back(path);
+        } else {
+            ConsoleLine(L"자막 파일이 아닙니다: " + path);
+        }
+    }
+    if (files.empty()) {
+        ConsoleLine(L"번역할 자막 파일이 없습니다.");
+        return 1;
+    }
+    if (!StartServer()) {
+        ConsoleLine(L"로컬 서버 시작 실패");
+        return 1;
+    }
+    ConsoleLine(L"일괄 번역 시작: 자막 " + std::to_wstring(files.size()) +
+                L"개 → " + LangLabelForTarget(g_set.translateLang) +
+                L" (" + Utf8ToWide(g_set.subFileFormat) + L")");
+    std::atomic<bool> cancel{false};
+    std::wstring lastText;
+    auto results = RunBatchTranslate(
+        files, g_set.translateLang, g_set.subTranslateSource,
+        g_set.subFileFormat, cancel,
+        [&](int pct, const std::wstring& text) {
+            std::wstring line =
+                L"[" + std::to_wstring(pct) + L"%] " + text;
+            if (line != lastText) {
+                lastText = line;
+                ConsoleLine(line);
+            }
+        });
+    int done = 0, skipped = 0, failed = 0;
+    for (auto& r : results) {
+        if (r.state == 1) {
+            done++;
+            ConsoleLine(L"완료: " + r.input + L" → " + r.output);
+        } else if (r.state == 4) {
+            skipped++;
+            ConsoleLine(L"건너뜀 (이미 " +
+                        LangLabelForTarget(g_set.translateLang) + L"): " +
+                        r.input);
+        } else {
+            failed++;
+            ConsoleLine(L"실패: " + r.input + L" — " + r.message);
+        }
+    }
+    ConsoleLine(L"일괄 번역 결과: 성공 " + std::to_wstring(done) +
+                L"개, 건너뜀 " + std::to_wstring(skipped) + L"개, 실패 " +
+                std::to_wstring(failed) + L"개");
+    g_running = false;
+    return failed ? 1 : 0;
+}
+
+// Headless edited-subtitle save (verification / scripting):
+//   EasyPlayer.exe --save-subtitle <input> <output.smi|.srt> [delayMs]
+// Loads the input subtitle, bakes the delay into the timings and
+// writes the output (extension picks SMI/SRT). Exit: 0 saved, 1 error.
+static int RunSaveSubtitleCli(const std::wstring& input,
+                              const std::wstring& output,
+                              long long delayMs) {
+    std::vector<SubCue> cues = LoadSubtitleFileCues(input);
+    if (cues.empty()) {
+        ConsoleLine(L"자막 텍스트를 읽지 못했습니다: " + input);
+        return 1;
+    }
+    if (!SaveEditedSubtitleFile(output, cues, delayMs, "ko")) {
+        ConsoleLine(L"자막 저장 실패: " + output);
+        return 1;
+    }
+    ConsoleLine(L"수정된 자막 저장: " + output + L" (자막 " +
+                std::to_wstring(cues.size()) + L"줄, 지연 " +
+                std::to_wstring(delayMs) + L"ms 적용)");
+    return 0;
+}
+
 // ---------- entry ----------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::wstring cmd = cmdLine ? cmdLine : L"";
@@ -9706,6 +10871,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::wstring selftestFile;
     std::vector<std::wstring> translateArgs;
     std::vector<std::wstring> whisperArgs;
+    std::vector<std::wstring> batchArgs;
+    std::vector<std::wstring> saveArgs;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--selftest") {
@@ -9717,6 +10884,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         } else if (a == L"--whisper-subtitle") {
             while (i + 1 < argc && whisperArgs.size() < 4)
                 whisperArgs.push_back(argv[++i]);
+        } else if (a == L"--batch-translate-subtitles") {
+            while (i + 1 < argc) batchArgs.push_back(argv[++i]);
+        } else if (a == L"--save-subtitle") {
+            while (i + 1 < argc && saveArgs.size() < 3)
+                saveArgs.push_back(argv[++i]);
         } else if (a.rfind(L"--", 0) == 0) {
             // unknown switches ignored (installer --update handled by installer)
         } else {
@@ -9730,6 +10902,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
             whisperArgs.size() > 1 ? whisperArgs[1] : L"",
             whisperArgs.size() > 2 ? WideToUtf8(whisperArgs[2]) : "",
             whisperArgs.size() > 3 ? WideToUtf8(whisperArgs[3]) : "");
+    if (!batchArgs.empty()) return RunBatchTranslateCli(batchArgs);
+    if (saveArgs.size() >= 2)
+        return RunSaveSubtitleCli(
+            saveArgs[0], saveArgs[1],
+            saveArgs.size() > 2 ? _wtoi64(saveArgs[2].c_str()) : 0);
     if (translateArgs.size() >= 2)
         return RunTranslateSubtitleCli(
             translateArgs[0], translateArgs[1],
