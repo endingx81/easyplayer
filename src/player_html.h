@@ -1,5 +1,6 @@
 #pragma once
 // EasyPlayer player page (embedded). UTF-8.
+// v1.1.12: volume slider widened 50% (56px -> 84px, user request).
 // v1.1.11: update notice. The launcher checks versions.json at
 // startup and every 30 min; a newer version only shows an update
 // button on the main bar (no popup during playback). Clicking it
@@ -108,7 +109,7 @@ static const char kPlayerHtml[] = R"EPHTML(<!DOCTYPE html>
     border-radius: 6px; padding: 2px 2px; font-size: 12.5px; height: 28px; }
   #rate { width: 56px; }
   #audioSel { width: 92px; }
-  #vol { width: 56px; accent-color: #2dd4bf; }
+  #vol { width: 84px; accent-color: #2dd4bf; }
   #title { flex: 1; font-size: 12.5px; color: #c9d6e2; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap; min-width: 40px; }
   #modeBadge { font-size: 11px; color: #5eead4; border: 1px solid #155e75;

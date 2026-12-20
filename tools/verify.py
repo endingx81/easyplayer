@@ -1,4 +1,4 @@
-# EasyPlayer v1.1.11 selftest verification (no GUI)
+# EasyPlayer v1.1.12 selftest verification (no GUI)
 # NOTE: this Python script is a development test tool only. It is
 # not shipped in the installer and never runs at playback time;
 # runtime conversion is the C++ launcher spawning native ffmpeg.
@@ -165,6 +165,9 @@ check("ui wheel volume anywhere + persistence",
 # v1.1.9: no volume OSD on the video, playlist in its own window,
 # drag video to move window, same-name sidecar subtitles auto-load,
 # no ambiguous standalone label in the audio box.
+# v1.1.12: volume slider widened 50% (56px -> 84px).
+check("ui volume slider width 84px",
+      b"#vol { width: 84px;" in body)
 check("ui no volume OSD (slider position only)",
       b"volHud" not in body and b"showVolHud" not in body and
       b"volVal" not in body)

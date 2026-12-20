@@ -1,4 +1,5 @@
-// EasyPlayer v1.1.11
+// EasyPlayer v1.1.12
+// v1.1.12: volume slider widened 50% (56px -> 84px) in player_html.h.
 // v1.1.11: update check (launcher side, reusing the shared
 // AiOpenUpdater manifest/download/hash helpers). Checks
 // ai-open.kr/programs versions.json at startup and every 30 min;
@@ -129,7 +130,7 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.11";
+static const wchar_t* kAppVersion = L"1.1.12";
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
 // without launching the installer.
