@@ -239,6 +239,10 @@ check("exe autoplay policy flag",
       "autoplay-policy=no-user-gesture-required".encode("utf-16le") in exe_bytes)
 check("exe aac_adtstoasc filter",
       "aac_adtstoasc".encode("utf-16le") in exe_bytes)
+# v1.1.17: transcoded audio is loudness-normalized so quiet sources
+# (measured -37 LUFS .mpg) are audible to Chrome Live Caption.
+check("exe loudnorm transcoded audio",
+      "loudnorm=I=-16:TP=-1.5:LRA=11".encode("utf-16le") in exe_bytes)
 # v1.1.10: caption settings must open via the DevTools endpoint of
 # the dedicated profile (Chrome drops chrome:// command-line URLs,
 # so the old --new-window launch only opened a new tab). The POST

@@ -1,4 +1,9 @@
-// EasyPlayer v1.1.16
+// EasyPlayer v1.1.17
+// v1.1.17: loudness-normalize transcoded audio (loudnorm -16 LUFS).
+// A quiet source (measured: an MPEG-PS .mpg at -37 LUFS integrated,
+// mean -40 dB) plays audibly only at high volume and Chrome Live
+// Caption cannot hear the speech, so no captions appear. Copy modes
+// (direct/remux) keep the original audio untouched.
 // v1.1.16: fullscreen control bar auto-hides (page-side overlay;
 // mouse move shows it, idle hides it and the cursor).
 // v1.1.15: fullscreen no longer shows Chrome's "press Esc to exit"
@@ -155,7 +160,7 @@ static std::wstring g_ffprobePath;
 static std::atomic<long long> g_lastSettingsOpen{0};
 static std::atomic<int> g_encoder{-1};  // -1 unknown, 0 x264, 1 nvenc, 2 qsv, 3 amf
 static std::mutex g_streamMutex;
-static const wchar_t* kAppVersion = L"1.1.16";
+static const wchar_t* kAppVersion = L"1.1.17";
 static bool g_magnetTest = false;  // --magnet-test: run magnet loop in selftest
 // Update test hooks (honored only in --selftest/--instance-test):
 // fake manifest URL, simulated current version, and download+verify
@@ -2069,7 +2074,7 @@ static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::stri
             push({L"-bsf:a", L"aac_adtstoasc"});
     } else if (mode == "audioconv" && !transcodeVideo) {
         if (it.videoIndex >= 0) push({L"-c:v", L"copy"});
-        if (audio) push({L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
+        if (audio) push({L"-af", L"loudnorm=I=-16:TP=-1.5:LRA=11", L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
     } else {  // fullconv, or copy mode after a seek
         if (it.videoIndex >= 0) {
             int enc = Encoder();
@@ -2102,7 +2107,7 @@ static std::vector<std::wstring> StreamArgs(const MediaItem& it, const std::stri
                 if (audio->codec == "aac")
                     push({L"-bsf:a", L"aac_adtstoasc"});  // ADTS -> ASC (see remux)
             } else {
-                push({L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
+                push({L"-af", L"loudnorm=I=-16:TP=-1.5:LRA=11", L"-c:a", L"aac", L"-ac", L"2", L"-b:a", L"192k", L"-ar", L"48000"});
             }
         }
     }
