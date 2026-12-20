@@ -370,3 +370,49 @@ versions.json `easyplayer` 항목, GitHub `endingx81/easyplayer` 저장소를 �
   블루 복귀, 미리보기 중 설정 파일은 theme=blue 유지)를
   실측했다 (2026-12-21). GUI 검증 뒤 사용자 설정 파일은
   백업본으로 복원했다.
+
+## 단계 4 기록 (2026-12-21, v2.0.8): 자막 파일 자동번역
+- 우클릭 자막 메뉴/CC 메뉴와 설정창 자막 탭에 "자막 한국어로 번역"
+  (대상 언어는 음성인식·번역 탭 설정, 기본 한국어). 선택된 텍스트
+  자막(내장 트랙은 ffmpeg로 추출, 외부 .srt/.vtt/.ass/.ssa/.smi는
+  변환/파싱)을 크롬 내장 Translator API로 번역해 영상 파일 옆
+  `movie.ko.srt`로 저장하고 즉시 그 자막으로 교체 적용한다.
+  원본 언어는 LanguageDetector 자동 감지(설정 자막 탭에서 직접 선택
+  가능, 트랙 언어 힌트 폴백). 이미 대상 언어 자막이면 번역하지
+  않고 안내한다. 이미지 자막(PGS/VobSub)은 메뉴에서 비활성
+  ("이미지 자막은 번역 불가"). 진행 대화상자에 언어 팩 다운로드
+  %/번역 줄 수 진행률을 표시하고 취소할 수 있다.
+- 실측 근거 (2026-12-21, Chrome 159):
+  - `Translator`/`LanguageDetector` 존재, en->ko/ja->ko availability
+    "downloadable", 실제 번역 성공. 100줄 번역 약 1.6초(팩 있을 때).
+    LanguageDetector ja 감지 신뢰도 0.998.
+  - 언어 팩 다운로드에는 user gesture가 필요하다. 없으면
+    NotAllowedError("Requires a user gesture when availability is
+    \"downloadable\""). CDP `Runtime.evaluate`의 `userGesture:true`로
+    충족되고 monitor downloadprogress로 0~1 진행률이 온다.
+  - **ghost 창(알파 0) 안에서는 언어 팩 다운로드가 전혀 진행되지
+    않는다** (실제 GUI에서 downloadprogress 0, availability
+    downloadable 상태로 수 분간 멈춤). 그래서 번역은 ghost 음성
+    페이지에서 하지 않는다. 전용 헤드리스 크롬
+    (`--headless=new`, `%LOCALAPPDATA%\EasyPlayer\ChromeTranslateProfile`,
+    창 없음)을 작업마다 띄우고 끝나면 닫는다. 헤드리스 다운로드는
+    약 6초, 팩은 프로필에 남아 다음 실행 availability가 "available".
+    ghost 창과 실시간 자막은 건드리지 않는다.
+  - 신선 프로필 첫 수 초는 isSecureContext=false + Translator
+    undefined였다가 나타난다. 폴링할 것.
+  - 다운로드 상태가 꼬인 프로필에서는 create()가 0%에서 영원히
+    멈추는 것을 실측했다. 45초간 0%면 전용 번역 프로필을
+    초기화하고 1회 자동 재시도한다.
+  - 같은 언어 create는 NotSupportedError라, 이미 한국어 자막은
+    스크립트 비율/감지 결과로 먼저 걸러 안내한다.
+- 검증: 영어/일본어 .srt와 내장 자막 mkv를 실제로 번역해 한국어
+  .srt 생성 확인 (예: "Hello, where are you going?" → "안녕, 어디
+  가니? 나는 오랫동안 당신을 기다려 왔습니다."). 한국어 자막은
+  안내 후 파일 미생성. GUI(세션 1 자동화)에서 설정창 자막 탭,
+  진행 대화상자(다운로드 0→100%), 저장+적용 완료 메시지, 설정
+  파일 복원까지 확인. selftest에 SRT 파싱/태그 제거/저장/이름
+  규칙/이미지 코덱/이미 한국어 감지/JSON \u 이스케이프/ffmpeg
+  .vtt 변환 검사를 추가했다.
+- 검증용 CLI: `EasyPlayer.exe --translate-subtitle <입력> <출력.srt>
+  [원본] [대상]` (입력은 자막 파일 또는 내장 자막 있는 영상).
+  종료 코드 0=번역, 4=이미 대상 언어, 1=실패.

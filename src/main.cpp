@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -37,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.7";
+static const wchar_t* kAppVersion = L"2.0.8";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -415,6 +416,7 @@ struct Settings {
     int subPos = 100;          // mpv sub-pos (100 = bottom)
     int subColor = 0;          // index into kSubColors
     int subDelayMs = 0;        // mpv sub-delay
+    std::string subTranslateSource = "auto";  // subtitle file translation source ("auto" or lang code)
     // 음성인식·번역 (크롬)
     bool translateOn = true;
     std::string captionLang = "ko-KR";   // live_caption_language
@@ -499,6 +501,7 @@ static void LoadSettings() {
     g_set.subPos = std::clamp(getI("subPos", 100), 50, 110);
     g_set.subColor = std::clamp(getI("subColor", 0), 0, 3);
     g_set.subDelayMs = std::clamp(getI("subDelayMs", 0), -5000, 5000);
+    g_set.subTranslateSource = getS("subTranslateSource", "auto");
     g_set.translateOn = getB("translateOn", true);
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
@@ -565,6 +568,7 @@ static void SaveSettings() {
     integer("subPos", g_set.subPos);
     integer("subColor", g_set.subColor);
     integer("subDelayMs", g_set.subDelayMs);
+    s += "subTranslateSource=" + g_set.subTranslateSource + "\n";
     boolean("translateOn", g_set.translateOn);
     s += "captionLang=" + g_set.captionLang + "\n";
     s += "translateLang=" + g_set.translateLang + "\n";
@@ -721,6 +725,7 @@ struct Track {
     std::string codec;
     bool selected = false;
     bool external = false;
+    std::string externalFilename;  // mpv external-filename (external subs)
 };
 struct State {
     std::mutex mu;
@@ -916,6 +921,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_UPDATE (WM_APP + 5)
 #define WM_APP_REAPPLY_CHROME (WM_APP + 6)
 #define WM_APP_CAPTION_TOGGLE_DONE (WM_APP + 7)
+#define WM_APP_SUBTRANSLATE (WM_APP + 8)  // subtitle translation progress/done
 
 static void HandleConn(SOCKET s) {
     std::string req;
@@ -985,6 +991,14 @@ static void HandleConn(SOCKET s) {
     }
     if (route == "/" || route == "/audio-page") {
         reply(AudioPageHtml(), "text/html; charset=utf-8");
+    } else if (route == "/translate-page") {
+        // Minimal page hosting Chrome's Translator/LanguageDetector APIs
+        // for subtitle file translation when no audio page exists yet.
+        // No audio element: creating a second audio page would double-play.
+        reply("<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"utf-8\">"
+              "<title>EasyPlayer 자막 번역</title></head><body>"
+              "자막 번역용 페이지입니다.</body></html>",
+              "text/html; charset=utf-8");
     } else if (route == "/events") {
         SendAll(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n");
         {
@@ -1683,7 +1697,7 @@ struct CdpWs {
         if (connect) { WinHttpCloseHandle(connect); connect = nullptr; }
         if (session) { WinHttpCloseHandle(session); session = nullptr; }
     }
-    bool Open(int port, const std::string& path) {
+    bool Open(int port, const std::string& path, DWORD timeoutMs = 5000) {
         session = WinHttpOpen(L"EasyPlayer", WINHTTP_ACCESS_TYPE_NO_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!session) return false;
@@ -1693,7 +1707,7 @@ struct CdpWs {
                                      nullptr, WINHTTP_NO_REFERER,
                                      WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
         if (!request) return false;
-        DWORD timeout = 5000;
+        DWORD timeout = timeoutMs;
         WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_TIMEOUT,
                          &timeout, sizeof timeout);
         WinHttpSetOption(request, WINHTTP_OPTION_SEND_TIMEOUT,
@@ -1733,14 +1747,84 @@ struct CdpWs {
         }
     }
 };
+// Unescape a JSON string body (the part between the quotes) to UTF-8.
+// Handles \\uXXXX including surrogate pairs: translated subtitle text
+// comes back through here, so a naive copy would corrupt Korean text
+// whenever Chrome escapes it.
+static std::string JsonUnescape(const std::string& in) {
+    std::string out;
+    auto hex4 = [&](size_t pos, unsigned& cp) {
+        if (pos + 4 > in.size()) return false;
+        cp = 0;
+        for (int i = 0; i < 4; i++) {
+            char c = in[pos + i];
+            cp <<= 4;
+            if (c >= '0' && c <= '9') cp += (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') cp += (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') cp += (unsigned)(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    };
+    auto appendCp = [&](unsigned cp) {
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) {
+            out += (char)(0xC0 | (cp >> 6));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += (char)(0xE0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else {
+            out += (char)(0xF0 | (cp >> 18));
+            out += (char)(0x80 | ((cp >> 12) & 0x3F));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        }
+    };
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] != '\\' || i + 1 >= in.size()) { out += in[i]; continue; }
+        char e = in[++i];
+        switch (e) {
+        case 'n': out += '\n'; break;
+        case 't': out += '\t'; break;
+        case 'r': out += '\r'; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'u': {
+            unsigned cp = 0;
+            if (!hex4(i + 1, cp)) { out += 'u'; break; }
+            i += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < in.size() &&
+                in[i + 1] == '\\' && in[i + 2] == 'u') {
+                unsigned lo = 0;
+                if (hex4(i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 6;
+                }
+            }
+            appendCp(cp);
+            break;
+        }
+        default: out += e; break;  // \" \\ \/
+        }
+    }
+    return out;
+}
 // Evaluate JS, return its string value (our expressions return simple
-// ASCII status strings). Skips CDP event messages until the reply id.
+// ASCII status strings, or JSON text for subtitle translation).
+// Skips CDP event messages until the reply id. userGesture=true makes
+// Runtime.evaluate count as a user gesture, which Chrome's Translator
+// API requires before it downloads a language pack (measured
+// 2026-12-21: without it create() throws NotAllowedError
+// "Requires a user gesture when availability is \"downloadable\"").
 static int CdpEval(CdpWs& ws, int& nextId, const std::string& expr,
-                   std::string& value) {
+                   std::string& value, bool userGesture = false) {
     int id = nextId++;
     std::string req = "{\"id\":" + std::to_string(id) +
         ",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"" +
-        JsonEscape(expr) + "\",\"returnByValue\":true,\"awaitPromise\":true}}";
+        JsonEscape(expr) + "\",\"returnByValue\":true,\"awaitPromise\":true" +
+        (userGesture ? ",\"userGesture\":true" : "") + "}}";
     if (!ws.Send(req)) {
         CaptionToggleLog("ws send FAILED err=" + std::to_string(GetLastError()));
         return -1;
@@ -1753,12 +1837,17 @@ static int CdpEval(CdpWs& ws, int& nextId, const std::string& expr,
         size_t p = msg.find("\"value\":\"");
         if (p == std::string::npos) { value.clear(); return 0; }
         p += 9;
-        value.clear();
+        std::string raw;
         for (size_t k = p; k < msg.size(); k++) {
-            if (msg[k] == '\\' && k + 1 < msg.size()) { value += msg[++k]; continue; }
+            if (msg[k] == '\\' && k + 1 < msg.size()) {
+                raw += msg[k];
+                raw += msg[++k];
+                continue;
+            }
             if (msg[k] == '"') break;
-            value += msg[k];
+            raw += msg[k];
         }
+        value = JsonUnescape(raw);
         return 1;
     }
     return 0;
@@ -2714,6 +2803,7 @@ static void RefreshTracks() {
         t.codec = g_mpv.GetString(p + "codec");
         t.selected = g_mpv.GetString(p + "selected") == "yes";
         t.external = g_mpv.GetString(p + "external") == "yes";
+        t.externalFilename = g_mpv.GetString(p + "external-filename");
         g_tracks.push_back(t);
     }
     // Keep the chrome-audio ffmpeg mapping on the selected audio track.
@@ -3069,6 +3159,7 @@ enum {
     ID_MENU_OPEN, ID_MENU_OPEN_FOLDER, ID_MENU_STOP, ID_MENU_SCREENSHOT,
     ID_MENU_MUTE, ID_MENU_INFO, ID_MENU_EXIT,
     ID_MENU_CC_TOGGLE = 3300, ID_MENU_SUB_FILE = 3301, ID_MENU_SUB_OFF = 3302,
+    ID_MENU_SUB_TRANSLATE = 3303,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
@@ -3320,6 +3411,1063 @@ static void OpenSubtitleDialog() {
     RefreshTracks();
 }
 
+// ---------- subtitle file translation (stage 4, v2.0.8) ----------
+// Translates the selected text subtitle (embedded track or external
+// file) with Chrome's built-in Translator API and saves the result as
+// <media>.<target>.srt next to the media
+// file, then selects it. Measured 2026-12-21 on this PC (Chrome 159,
+// temp profile, http://127.0.0.1 page = secure context):
+//  - Translator/LanguageDetector exist; availability en->ko/ja->ko is
+//    "downloadable" before the language pack is fetched.
+//  - create() without a user gesture throws NotAllowedError
+//    ("Requires a user gesture when availability is \"downloadable\"");
+//    CDP Runtime.evaluate with userGesture:true satisfies it, and the
+//    monitor downloadprogress events report loaded 0..1.
+//  - en->ko and ja->ko really translate on-device; 100 cues took
+//    ~1.6s once the pack was present. LanguageDetector detected ja
+//    with 0.998 confidence. Same-language create throws
+//    NotSupportedError, so already-target subtitles are 안내'd instead.
+//  - A brand-new profile reports isSecureContext=false and no
+//    Translator for the first ~2s, then both appear: poll, don't fail
+//    on the first check.
+//  - In the GHOST window (alpha 0) the language-pack download never
+//    progresses: downloadprogress stayed 0 and availability stayed
+//    "downloadable" for minutes (measured 2026-12-21 in the real GUI,
+//    en->ko). So translation does NOT run in the ghost audio page.
+//    Instead a dedicated headless Chrome (--headless=new, own
+//    ChromeTranslateProfile, no window at all) is launched per job
+//    and closed afterwards; headless download took ~6s and the pack
+//    persisted across restarts (availability "available" next run).
+//    The ghost window and live caption are never touched.
+// Image subtitles (PGS/VobSub) have no text and cannot be translated.
+static void RefreshTracks();       // fwd (defined with playback)
+static void SetStatusNote(const std::wstring& note);  // fwd (menus)
+static void RefreshUi();           // fwd
+
+struct SubCue {
+    std::string timing;  // "00:00:01,000 --> 00:00:03,000"
+    std::string text;    // plain text, tags stripped, lines joined
+};
+static bool IsImageSubCodec(const std::string& codec) {
+    static const char* kImage[] = {"hdmv_pgs_subtitle", "dvd_subtitle",
+                                   "dvb_subtitle", "xsub", "pgssub",
+                                   "vobsub", "dvb_teletext"};
+    for (auto c : kImage) if (codec == c) return true;
+    return false;
+}
+static std::string BaseLangCode(std::string code) {
+    for (auto& c : code) c = (char)tolower((unsigned char)c);
+    size_t p = code.find('-');
+    return p == std::string::npos ? code : code.substr(0, p);
+}
+static std::wstring LangLabelForTarget(const std::string& target) {
+    for (int i = 0; i < kLangCount; i++)
+        if (target == kLangOptions[i].targetCode) return kLangOptions[i].label;
+    return Utf8ToWide(target);
+}
+// ISO 639-2 track language (mkv lang) -> Translator source code.
+static std::string TrackLangToSource(const std::string& lang) {
+    static const std::pair<const char*, const char*> kMap[] = {
+        {"kor", "ko"}, {"eng", "en"}, {"jpn", "ja"}, {"zho", "zh-CN"},
+        {"chi", "zh-CN"}, {"spa", "es"}, {"fra", "fr"}, {"fre", "fr"},
+        {"deu", "de"}, {"ger", "de"}, {"ita", "it"}, {"por", "pt"},
+        {"rus", "ru"}, {"vie", "vi"}, {"tha", "th"}, {"ind", "id"},
+        {"ara", "ar"}, {"hin", "hi"}, {"nld", "nl"}, {"dut", "nl"},
+        {"pol", "pl"}, {"tur", "tr"}, {"ukr", "uk"}};
+    std::string l = BaseLangCode(lang);
+    if (l.size() == 2) return l;
+    for (auto& m : kMap) if (l == m.first) return m.second;
+    return "";
+}
+static std::string StripSubTags(std::string s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '<') {
+            size_t e = s.find('>', i);
+            if (e != std::string::npos) { i = e; continue; }
+        }
+        if (s[i] == '{' && i + 1 < s.size() && s[i + 1] == '\\') {
+            size_t e = s.find('}', i);
+            if (e != std::string::npos) { i = e; continue; }
+        }
+        out += s[i];
+    }
+    // common entities
+    auto repl = [&](const char* from, const char* to) {
+        std::string f = from;
+        size_t p = 0;
+        while ((p = out.find(f, p)) != std::string::npos) {
+            out.replace(p, f.size(), to);
+            p += strlen(to);
+        }
+    };
+    repl("&nbsp;", " ");
+    repl("&amp;", "&");
+    repl("&lt;", "<");
+    repl("&gt;", ">");
+    repl("&quot;", "\"");
+    repl("&#39;", "'");
+    // collapse whitespace
+    std::string clean;
+    bool lastSpace = true;
+    for (char c : out) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!lastSpace) clean += ' ';
+            lastSpace = true;
+        } else {
+            clean += c;
+            lastSpace = false;
+        }
+    }
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    return clean;
+}
+static bool CueNeedsTranslation(const std::string& text) {
+    for (unsigned char c : text)
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80)
+            return true;
+    return false;
+}
+// Decode UTF-8 codepoints (invalid bytes skipped as 0xFFFD).
+static std::vector<unsigned> Utf8Codepoints(const std::string& s) {
+    std::vector<unsigned> out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { out.push_back(c); i++; continue; }
+        int len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                  : (c & 0xF8) == 0xF0 ? 4 : 0;
+        if (!len || i + (size_t)len > s.size()) { i++; continue; }
+        unsigned cp = c & (0x7F >> len);
+        bool ok = true;
+        for (int k = 1; k < len; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (ok) out.push_back(cp);
+        i += (size_t)len;
+    }
+    return out;
+}
+static bool LooksAlreadyTarget(const std::vector<SubCue>& cues,
+                               const std::string& target) {
+    std::string base = BaseLangCode(target);
+    long long hangul = 0, kana = 0, han = 0, latin = 0, letters = 0;
+    for (auto& cue : cues) {
+        for (unsigned cp : Utf8Codepoints(cue.text)) {
+            bool isHangul = cp >= 0xAC00 && cp <= 0xD7A3;
+            bool isKana = (cp >= 0x3040 && cp <= 0x30FF);
+            bool isHan = cp >= 0x4E00 && cp <= 0x9FFF;
+            bool isLatin = (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                           (cp >= 0xC0 && cp <= 0x24F);
+            if (isHangul) hangul++;
+            if (isKana) kana++;
+            if (isHan) han++;
+            if (isLatin) latin++;
+            if (isHangul || isKana || isHan || isLatin) letters++;
+        }
+        if (letters > 4000) break;
+    }
+    if (letters < 10) return false;
+    if (base == "ko") return hangul * 2 > letters;
+    if (base == "ja") return (kana + han) * 2 > letters && kana > 0;
+    if (base == "zh") return han * 2 > letters && kana == 0 && hangul == 0;
+    if (base == "en") return latin * 10 > letters * 9 && hangul == 0 && kana == 0;
+    return false;
+}
+static std::string ReadWholeFileUtf8(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return "";
+    std::string s;
+    char buf[65536];
+    DWORD got = 0;
+    while (s.size() < 32 * 1024 * 1024 &&
+           ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0)
+        s.append(buf, got);
+    CloseHandle(f);
+    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF &&
+        (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+        s.erase(0, 3);
+    // Not valid UTF-8: assume CP949 (common for Korean .srt files).
+    if (!s.empty() &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                            (int)s.size(), nullptr, 0) == 0) {
+        int n = MultiByteToWideChar(949, 0, s.data(), (int)s.size(),
+                                    nullptr, 0);
+        if (n > 0) {
+            std::wstring w((size_t)n, L'\0');
+            MultiByteToWideChar(949, 0, s.data(), (int)s.size(), w.data(), n);
+            s = WideToUtf8(w);
+        }
+    }
+    return s;
+}
+static std::vector<SubCue> ParseSrt(const std::string& content) {
+    std::vector<SubCue> cues;
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        size_t eol = content.find('\n', pos);
+        std::string line = content.substr(
+            pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (lines[i].find(" --> ") == std::string::npos) continue;
+        SubCue cue;
+        cue.timing = lines[i];
+        std::string text;
+        for (size_t k = i + 1; k < lines.size() && !lines[k].empty(); k++) {
+            if (!text.empty()) text += " ";
+            text += lines[k];
+            i = k;
+        }
+        cue.text = StripSubTags(text);
+        if (!cue.text.empty()) cues.push_back(cue);
+    }
+    return cues;
+}
+static bool WriteSrtFile(const std::wstring& path,
+                         const std::vector<SubCue>& cues,
+                         const std::vector<std::string>& texts) {
+    std::string out = "\xEF\xBB\xBF";  // BOM: other players read Korean right
+    for (size_t i = 0; i < cues.size(); i++) {
+        out += std::to_string(i + 1) + "\r\n" + cues[i].timing + "\r\n" +
+               texts[i] + "\r\n\r\n";
+    }
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr) &&
+              w == out.size();
+    CloseHandle(f);
+    if (!ok) DeleteFileW(path.c_str());
+    return ok;
+}
+static std::wstring FfmpegPath() {
+    std::wstring p = ExeDir() + L"\\ffmpeg.exe";
+    return FileExists(p) ? p : std::wstring(L"ffmpeg.exe");
+}
+static std::wstring QuoteArg(const std::wstring& a) {
+    return L"\"" + a + L"\"";
+}
+// Run ffmpeg hidden, wait (with timeout), return exit code or -1.
+// stderrText optionally receives captured stderr (stream listing).
+static int RunFfmpeg(const std::wstring& args, DWORD timeoutMs,
+                     std::string* stderrText = nullptr) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (stderrText && !CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = nul;
+    si.hStdError = stderrText ? wr : nul;
+    si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = QuoteArg(FfmpegPath()) + L" -hide_banner -nostdin " + args;
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (wr) CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        if (rd) CloseHandle(rd);
+        return -1;
+    }
+    std::string captured;
+    std::thread reader;
+    if (rd) {
+        reader = std::thread([&]() {
+            char buf[8192];
+            DWORD got = 0;
+            while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) {
+                if (captured.size() < 1024 * 1024) captured.append(buf, got);
+            }
+        });
+    }
+    DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (wait != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    if (reader.joinable()) reader.join();
+    if (rd) CloseHandle(rd);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (stderrText) *stderrText = captured;
+    return wait == WAIT_OBJECT_0 ? (int)code : -1;
+}
+static std::wstring TempSrtPath() {
+    wchar_t dir[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, dir);
+    return std::wstring(dir) + L"easyplayer-subtranslate-" +
+           std::to_wstring(GetCurrentProcessId()) + L".srt";
+}
+// Convert an external subtitle file (.vtt/.ass/.ssa/.smi) or an embedded
+// stream (mediaPath + ffmpeg stream index) to a temp .srt via ffmpeg.
+static bool ConvertSubToSrt(const std::wstring& input, int ffStreamIndex,
+                            const std::wstring& outSrt) {
+    std::wstring args = L"-loglevel error -y -i " + QuoteArg(input);
+    if (ffStreamIndex >= 0)
+        args += L" -map 0:" + std::to_wstring(ffStreamIndex);
+    args += L" -c:s srt " + QuoteArg(outSrt);
+    return RunFfmpeg(args, 120000) == 0 && FileExists(outSrt);
+}
+static std::wstring TranslatedSubPath(const std::wstring& mediaPath,
+                                      const std::string& target,
+                                      const std::wstring& sourceSubPath) {
+    std::string suffix = target;
+    for (auto& c : suffix) c = (char)tolower((unsigned char)c);
+    std::wstring out = DirName(mediaPath) + L"\\" + StemName(mediaPath) +
+                       L"." + Utf8ToWide(suffix) + L".srt";
+    if (!sourceSubPath.empty() &&
+        _wcsicmp(out.c_str(), sourceSubPath.c_str()) == 0)
+        out = DirName(mediaPath) + L"\\" + StemName(mediaPath) + L"." +
+              Utf8ToWide(suffix) + L".translated.srt";
+    return out;
+}
+
+// ---- Chrome Translator API session over CDP ----
+struct SubTranslateJob {
+    // input
+    std::vector<SubCue> cues;
+    std::wstring outputPath;    // final .srt to write
+    std::wstring mediaPath;     // for applying / fallback naming
+    std::string sourceSetting = "auto";  // "auto" or lang code
+    std::string target = "ko";
+    std::string trackLangHint;  // mapped source code or ""
+    int fileGen = 0;
+    std::atomic<bool> cancel{false};
+    std::function<void(int, const std::wstring&)> progress;  // percent, text
+    // output
+    int state = 0;  // 0 running, 1 done, 2 cancelled, 3 error, 4 already-target
+    std::wstring message;       // error / 안내 / saved path note
+    std::wstring savedPath;
+    std::string detectedSource;
+    int translatedCount = 0;
+    bool downloadStuck = false;  // pack download at 0% for 45s+
+};
+static void JobProgress(SubTranslateJob& job, int percent,
+                        const std::wstring& text) {
+    if (job.progress) job.progress(percent, text);
+}
+// Dedicated headless Chrome for translation (see header comment: the
+// ghost window's language-pack download never progresses). Own
+// profile so packs persist and the caption profile is untouched.
+static std::wstring TranslateProfileDir() {
+    if (g_multiInstance)
+        return AppDataDir() + L"\\ChromeTranslateProfile-" +
+               std::to_wstring(GetCurrentProcessId());
+    return AppDataDir() + L"\\ChromeTranslateProfile";
+}
+static bool LaunchHeadlessTranslateChrome(std::wstring& err) {
+    std::wstring chrome = FindChrome();
+    if (chrome.empty()) { err = L"Google Chrome을 찾을 수 없음"; return false; }
+    SHCreateDirectoryExW(nullptr, TranslateProfileDir().c_str(), nullptr);
+    char url[256];
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/translate-page?token=%s",
+             g_port, g_token.c_str());
+    std::wstring cmd = L"\"" + chrome + L"\" --headless=new" +
+        L" --user-data-dir=\"" + TranslateProfileDir() + L"\"" +
+        L" --remote-debugging-port=0"
+        L" --no-first-run --no-default-browser-check " +
+        Utf8ToWide(url);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        err = L"Chrome 실행 실패";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+static void CloseHeadlessTranslateChrome(int port) {
+    std::string ver;
+    if (!CdpHttp(port, "GET", "/json/version", ver)) return;
+    size_t p = ver.find("/devtools/browser/");
+    size_t e = p == std::string::npos ? p : ver.find('"', p);
+    if (p == std::string::npos || e == std::string::npos) return;
+    CdpWs ws;
+    if (ws.Open(port, ver.substr(p, e - p))) {
+        int nextId = 1;
+        CdpCall(ws, nextId, "Browser.close", "{}");
+    }
+}
+// Find the translate-page target in the headless instance, creating a
+// background tab for it if the initial page is gone.
+static std::string FindTranslateTarget(int port) {
+    std::string list;
+    if (!CdpHttp(port, "GET", "/json/list", list)) return "";
+    std::string id = CdpTargetId(list, "translate-page");
+    if (!id.empty()) return id;
+    std::string ver;
+    if (!CdpHttp(port, "GET", "/json/version", ver)) return "";
+    size_t p = ver.find("/devtools/browser/");
+    if (p == std::string::npos) return "";
+    size_t e = ver.find('"', p);
+    if (e == std::string::npos) return "";
+    CdpWs ws;
+    if (!ws.Open(port, ver.substr(p, e - p))) return "";
+    int nextId = 1;
+    std::string url = "http://127.0.0.1:" + std::to_string(g_port) +
+                      "/translate-page?token=" + g_token;
+    std::string resp = CdpCall(
+        ws, nextId, "Target.createTarget",
+        "{\"url\":\"" + url + "\",\"background\":true}");
+    size_t tp = resp.find("\"targetId\":\"");
+    if (tp == std::string::npos) return "";
+    tp += 12;
+    size_t te = resp.find('"', tp);
+    return te == std::string::npos ? "" : resp.substr(tp, te - tp);
+}
+static int EnsureTranslateDevToolsPort(SubTranslateJob& job) {
+    bool launched = false;
+    for (int i = 0; i < 75; i++) {
+        if (job.cancel) return 0;
+        int port = ReadDevToolsPort(TranslateProfileDir());
+        std::string ver;
+        if (port != 0 && CdpHttp(port, "GET", "/json/version", ver, 700) &&
+            ver.find("webSocketDebuggerUrl") != std::string::npos &&
+            !FindTranslateTarget(port).empty())
+            return port;
+        if (i == 3 && !launched) {
+            launched = true;
+            std::wstring err;
+            if (!LaunchHeadlessTranslateChrome(err)) {
+                job.message = err;
+                return 0;
+            }
+        }
+        Sleep(200);
+    }
+    return 0;
+}
+// Poll a JS state object (window.__epDet / __epTr) until done/error.
+static bool PollJsState(CdpWs& ws, int& nextId, const char* varName,
+                        SubTranslateJob& job, DWORD timeoutMs,
+                        const std::wstring& waitLabel, std::string& stateJson) {
+    long long start = NowMs();
+    std::string expr = std::string("JSON.stringify(window.") + varName +
+                       "||{state:'missing'})";
+    int lastPct = -1;
+    while (NowMs() - start < (long long)timeoutMs) {
+        if (job.cancel) return false;
+        std::string v;
+        if (CdpEval(ws, nextId, expr, v, true) < 0) {
+            job.message = L"크롬과의 연결이 끊겼습니다.";
+            return false;
+        }
+        stateJson = v;
+        std::string state = JsonStr(v, "state");
+        if (state == "done") return true;
+        if (state == "error") {
+            job.message = Utf8ToWide(JsonStr(v, "error"));
+            return false;
+        }
+        double prog = JsonNum(v, "progress", 0);
+        int pct = (int)(prog * 100);
+        // A healthy pack download reports progress within seconds
+        // (measured). Exactly 0% for 45s means the profile's download
+        // state is wedged (measured 2026-12-21: create() never
+        // resolved and availability stayed "downloadable" for
+        // minutes, across restarts, until the profile was reset).
+        // Bail out so the caller can reset the profile and retry.
+        if (pct == 0 && NowMs() - start > 45000) {
+            job.downloadStuck = true;
+            job.message = waitLabel + L" 멈춤 (0%에서 진행 없음)";
+            return false;
+        }
+        if (pct != lastPct) {
+            lastPct = pct;
+            JobProgress(job, pct,
+                        waitLabel + L" " + std::to_wstring(pct) + L"%");
+        }
+        Sleep(250);
+    }
+    job.message = waitLabel + L" 시간이 초과됐습니다.";
+    return false;
+}
+static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
+    job.state = 3;
+    if (job.cues.empty()) {
+        job.message = L"번역할 자막 줄이 없습니다.";
+        return false;
+    }
+    std::string target = SanitizeLangCode(job.target, "ko");
+    // Already in the target language (script heuristic first: cheap and
+    // avoids a same-language Translator create error).
+    if (LooksAlreadyTarget(job.cues, target)) {
+        job.state = 4;
+        job.message = L"이미 " + LangLabelForTarget(target) +
+                      L" 자막이라 번역하지 않았습니다.";
+        return false;
+    }
+    std::string source = job.sourceSetting;
+    if (source != "auto") {
+        source = SanitizeLangCode(source, "auto");
+        if (BaseLangCode(source) == BaseLangCode(target)) {
+            job.state = 4;
+            job.message = L"원본 언어와 번역 대상 언어가 같아 번역하지 않았습니다.";
+            return false;
+        }
+    }
+    JobProgress(job, 0, L"크롬 번역 준비 중…");
+    int port = EnsureTranslateDevToolsPort(job);
+    if (job.cancel) { job.state = 2; return false; }
+    if (port == 0) {
+        if (job.message.empty())
+            job.message = L"번역용 크롬을 시작하지 못했습니다. "
+                          L"Google Chrome이 설치돼 있는지 확인해주세요.";
+        return false;
+    }
+    // The headless instance is ours alone: close it when the job ends
+    // (language packs persist in its profile for the next job).
+    struct HeadlessCloser {
+        int port;
+        ~HeadlessCloser() { CloseHeadlessTranslateChrome(port); }
+    } headlessCloser{port};
+    std::string targetId = FindTranslateTarget(port);
+    if (targetId.empty()) {
+        job.message = L"크롬 번역 페이지를 열지 못했습니다.";
+        return false;
+    }
+    CdpWs ws;
+    if (!ws.Open(port, "/devtools/page/" + targetId, 30000)) {
+        job.message = L"크롬 번역 페이지에 연결하지 못했습니다.";
+        return false;
+    }
+    int nextId = 1;
+    // Wait for the API (fresh profiles need ~2s, measured).
+    bool apiReady = false;
+    std::string apiState;
+    for (int i = 0; i < 50 && !apiReady; i++) {
+        if (job.cancel) { job.state = 2; return false; }
+        std::string v;
+        if (CdpEval(ws, nextId,
+                    "JSON.stringify({secure:isSecureContext,"
+                    "t:typeof Translator,d:typeof LanguageDetector})",
+                    v, true) > 0) {
+            apiState = v;
+            apiReady = v.find("\"t\":\"function\"") != std::string::npos;
+        }
+        if (!apiReady) Sleep(200);
+    }
+    if (!apiReady) {
+        job.message = L"이 크롬에서는 내장 번역(Translator API)을 쓸 수 "
+                      L"없습니다. 크롬을 최신 버전으로 업데이트한 뒤 "
+                      L"다시 시도해주세요. (" +
+                      Utf8ToWide(apiState) + L")";
+        return false;
+    }
+    // Source language: setting, or LanguageDetector on a text sample.
+    if (source == "auto") {
+        std::string sample;
+        for (auto& cue : job.cues) {
+            if (!sample.empty()) sample += " ";
+            sample += cue.text;
+            if (sample.size() > 1500) break;
+        }
+        JobProgress(job, 0, L"자막 언어 감지 중…");
+        std::string js =
+            "(()=>{window.__epDet={state:'working',progress:0};"
+            "(async()=>{try{"
+            "const d=await LanguageDetector.create({monitor(m){"
+            "m.addEventListener('downloadprogress',e=>{"
+            "window.__epDet.progress=e.loaded;});}});"
+            "const r=await d.detect(" +
+            std::string("\"") + JsonEscape(sample) + "\"" +
+            ");const top=r&&r[0]?r[0]:{};"
+            "window.__epDet={state:'done',progress:1,"
+            "lang:top.detectedLanguage||'und',"
+            "conf:top.confidence||0};"
+            "}catch(e){window.__epDet={state:'error',"
+            "error:e.name+': '+e.message};}})();return 'started';})()";
+        std::string v;
+        bool detected = false;
+        if (CdpEval(ws, nextId, js, v, true) > 0 && v == "started") {
+            std::string stateJson;
+            if (PollJsState(ws, nextId, "__epDet", job, 180000,
+                            L"언어 감지 언어 팩 다운로드 중…", stateJson)) {
+                std::string lang = JsonStr(stateJson, "lang");
+                double conf = JsonNum(stateJson, "conf", 0);
+                if (!lang.empty() && lang != "und" && conf > 0.3) {
+                    source = lang;
+                    detected = true;
+                }
+            } else if (job.cancel) {
+                job.state = 2;
+                return false;
+            }
+        }
+        if (!detected) {
+            if (!job.trackLangHint.empty()) {
+                source = job.trackLangHint;
+            } else {
+                job.message =
+                    L"자막 언어를 자동으로 감지하지 못했습니다. 설정 > 자막에서 "
+                    L"원본 언어를 직접 골라주세요." +
+                    (job.message.empty() ? L"" : L" (" + job.message + L")");
+                return false;
+            }
+        }
+        job.detectedSource = source;
+        if (BaseLangCode(source) == BaseLangCode(target)) {
+            job.state = 4;
+            job.message = L"이미 " + LangLabelForTarget(target) +
+                          L" 자막이라 번역하지 않았습니다.";
+            return false;
+        }
+    }
+    // Create the translator (downloads the language pack on first use).
+    JobProgress(job, 0,
+                L"번역 준비 중 (" + Utf8ToWide(source) + L" → " +
+                    Utf8ToWide(target) + L")…");
+    {
+        std::string js =
+            "(()=>{window.__epTr={state:'working',progress:0};"
+            "window.__epTranslator=null;"
+            "(async()=>{try{"
+            "const avail=await Translator.availability({sourceLanguage:'" +
+            SanitizeLangCode(source, "en") + "',targetLanguage:'" + target +
+            "'});"
+            "if(avail==='unavailable'){window.__epTr={state:'error',"
+            "error:'unavailable:'+avail};return;}"
+            "const t=await Translator.create({sourceLanguage:'" +
+            SanitizeLangCode(source, "en") + "',targetLanguage:'" + target +
+            "',monitor(m){m.addEventListener('downloadprogress',e=>{"
+            "window.__epTr.progress=e.loaded;});}});"
+            "window.__epTranslator=t;"
+            "window.__epTr={state:'done',progress:1};"
+            "}catch(e){window.__epTr={state:'error',"
+            "error:e.name+': '+e.message};}})();return 'started';})()";
+        std::string v;
+        if (CdpEval(ws, nextId, js, v, true) <= 0 || v != "started") {
+            job.message = L"크롬 번역기를 시작하지 못했습니다.";
+            return false;
+        }
+        std::string stateJson;
+        if (!PollJsState(ws, nextId, "__epTr", job, 300000,
+                         L"번역 언어 팩 다운로드 중…", stateJson)) {
+            if (job.cancel) { job.state = 2; return false; }
+            if (job.message.rfind(L"unavailable", 0) == 0)
+                job.message = L"크롬 내장 번역이 " + Utf8ToWide(source) +
+                              L" → " + Utf8ToWide(target) +
+                              L" 번역을 지원하지 않습니다.";
+            else
+                job.message = L"번역 언어 팩을 준비하지 못했습니다. (" +
+                              job.message + L")";
+            return false;
+        }
+    }
+    // Translate in chunks so progress/cancel stay responsive.
+    std::vector<std::string> texts(job.cues.size());
+    std::vector<size_t> todo;
+    for (size_t i = 0; i < job.cues.size(); i++) {
+        texts[i] = job.cues[i].text;
+        if (CueNeedsTranslation(job.cues[i].text)) todo.push_back(i);
+    }
+    const size_t kChunk = 25;
+    size_t done = 0;
+    for (size_t begin = 0; begin < todo.size(); begin += kChunk) {
+        if (job.cancel) { job.state = 2; return false; }
+        size_t end = std::min(todo.size(), begin + kChunk);
+        std::string arr = "[";
+        for (size_t k = begin; k < end; k++) {
+            if (k > begin) arr += ",";
+            arr += "\"" + JsonEscape(job.cues[todo[k]].text) + "\"";
+        }
+        arr += "]";
+        std::string js =
+            "(async()=>{try{const lines=" + arr +
+            ";let out=[];for(const l of lines)"
+            "out.push(await window.__epTranslator.translate(l));"
+            "return JSON.stringify({ok:true,out:out});}"
+            "catch(e){return JSON.stringify({ok:false,"
+            "error:e.name+': '+e.message});}})()";
+        std::string v;
+        if (CdpEval(ws, nextId, js, v, true) <= 0) {
+            job.message = L"번역 중 크롬과의 연결이 끊겼습니다.";
+            return false;
+        }
+        if (v.find("\"ok\":true") == std::string::npos) {
+            job.message = L"번역에 실패했습니다. (" +
+                          Utf8ToWide(JsonStr(v, "error")) + L")";
+            return false;
+        }
+        // Parse the "out" string array.
+        size_t p = v.find("\"out\":[");
+        if (p == std::string::npos) {
+            job.message = L"번역 결과를 읽지 못했습니다.";
+            return false;
+        }
+        std::vector<std::string> out;
+        size_t i = p + 7;
+        while (i < v.size() && v[i] != ']') {
+            if (v[i] != '"') { i++; continue; }
+            std::string raw;
+            i++;
+            while (i < v.size()) {
+                if (v[i] == '\\' && i + 1 < v.size()) {
+                    raw += v[i];
+                    raw += v[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (v[i] == '"') { i++; break; }
+                raw += v[i++];
+            }
+            out.push_back(JsonUnescape(raw));
+        }
+        if (out.size() != end - begin) {
+            job.message = L"번역 결과 개수가 맞지 않습니다.";
+            return false;
+        }
+        for (size_t k = begin; k < end; k++) {
+            std::string t = StripSubTags(out[k - begin]);
+            if (!t.empty()) texts[todo[k]] = t;
+        }
+        done = end;
+        job.translatedCount = (int)done;
+        int pct = todo.empty() ? 100 : (int)(done * 100 / todo.size());
+        JobProgress(job, pct,
+                    L"자막 번역 중… " + std::to_wstring(done) + L"/" +
+                        std::to_wstring(todo.size()) + L"줄 (" +
+                        std::to_wstring(pct) + L"%)");
+    }
+    if (job.cancel) { job.state = 2; return false; }
+    // Save next to the media file; fall back to AppData when the media
+    // folder is not writable (read-only drive, etc.).
+    std::wstring outPath = job.outputPath;
+    if (!WriteSrtFile(outPath, job.cues, texts)) {
+        std::wstring dir = AppDataDir() + L"\\translated";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        outPath = dir + L"\\" + BaseName(job.outputPath);
+        if (!WriteSrtFile(outPath, job.cues, texts)) {
+            job.message = L"번역 자막 파일을 저장하지 못했습니다: " +
+                          job.outputPath;
+            return false;
+        }
+    }
+    job.savedPath = outPath;
+    job.state = 1;
+    job.message = L"번역 자막 저장: " + outPath;
+    JobProgress(job, 100, job.message);
+    return true;
+}
+
+// Run the job; if the language-pack download wedges at 0% (corrupt
+// download state in our dedicated translate profile, measured
+// 2026-12-21), reset that profile and retry once instead of leaving
+// the user with a permanently stuck download.
+static bool RunSubTranslateJob(SubTranslateJob& job) {
+    if (RunSubTranslateJobOnce(job)) return true;
+    if (!job.downloadStuck || job.cancel) return false;
+    JobProgress(job, 0,
+                L"언어 팩 다운로드가 멈춰 번역 프로필을 초기화하고 "
+                L"다시 시도합니다…");
+    Sleep(1500);  // let the headless Chrome finish closing
+    std::wstring dir = TranslateProfileDir();
+    if (dir.find(L"ChromeTranslateProfile") != std::wstring::npos) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+    job.downloadStuck = false;
+    job.message.clear();
+    job.state = 0;
+    return RunSubTranslateJobOnce(job);
+}
+
+// ---- GUI: progress dialog + start from menu/settings ----
+static std::atomic<bool> g_subTranslating{false};
+struct SubTranslateUi {
+    SubTranslateJob job;
+    HWND dlg = nullptr;
+    HWND label = nullptr;
+    HWND bar = nullptr;
+    std::mutex mu;
+    int percent = 0;
+    std::wstring text;
+    bool finished = false;
+};
+static SubTranslateUi* g_subUi = nullptr;
+static const Track* SelectedSubTrack() {
+    for (auto& t : g_tracks)
+        if (t.type == "sub" && t.selected) return &t;
+    return nullptr;
+}
+// Menu/settings label + enabled state for the translate item.
+static void SubTranslateMenuState(std::wstring& label, bool& enabled) {
+    std::wstring targetLabel = LangLabelForTarget(g_set.translateLang);
+    label = L"자막 " + targetLabel + L"로 번역";
+    enabled = false;
+    if (g_subTranslating) {
+        label += L" (번역 중…)";
+        return;
+    }
+    const Track* t = SelectedSubTrack();
+    if (!t) {
+        label += L" (선택된 자막 없음)";
+        return;
+    }
+    if (IsImageSubCodec(t->codec)) {
+        label = L"자막 번역 (이미지 자막은 번역 불가)";
+        return;
+    }
+    enabled = true;
+}
+static LRESULT CALLBACK SubTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
+                                         LPARAM lp) {
+    SubTranslateUi* ui = g_subUi;
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDCANCEL && ui) {
+            ui->job.cancel = true;
+            if (ui->label)
+                SetWindowTextW(ui->label, L"취소 중…");
+            EnableWindow(GetDlgItem(hwnd, IDCANCEL), FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (ui && !ui->finished) {
+            ui->job.cancel = true;
+            if (ui->label) SetWindowTextW(ui->label, L"취소 중…");
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_APP_SUBTRANSLATE: {
+        if (!ui) return 0;
+        int pct;
+        std::wstring text;
+        bool finished;
+        {
+            std::lock_guard<std::mutex> lk(ui->mu);
+            pct = ui->percent;
+            text = ui->text;
+            finished = ui->finished;
+        }
+        if (ui->bar) SendMessageW(ui->bar, PBM_SETPOS, pct, 0);
+        if (ui->label && !text.empty()) SetWindowTextW(ui->label, text.c_str());
+        if (finished) DestroyWindow(hwnd);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+// Pre-check + collect cues on the UI thread (ffmpeg extraction may take
+// a moment; the progress dialog is already up by then in the caller
+// flow below, so this runs inside the worker instead). Returns "" on
+// success or an 안내 message.
+static std::wstring PrepareSubTranslateJob(SubTranslateJob& job,
+                                           const Track& track,
+                                           const std::wstring& mediaPath) {
+    job.mediaPath = mediaPath;
+    job.target = g_set.translateLang;
+    job.sourceSetting = g_set.subTranslateSource;
+    job.trackLangHint = TrackLangToSource(track.lang);
+    job.fileGen = g_fileGen;
+    std::wstring sourceSubPath;
+    std::vector<SubCue> cues;
+    if (track.external) {
+        sourceSubPath = Utf8ToWide(track.externalFilename);
+        if (sourceSubPath.empty() || !FileExists(sourceSubPath))
+            return L"외부 자막 파일을 찾을 수 없습니다: " + sourceSubPath;
+        JobProgress(job, 0, L"자막 파일 읽는 중…");
+        if (FileExtLower(sourceSubPath) == L".srt") {
+            cues = ParseSrt(ReadWholeFileUtf8(sourceSubPath));
+        } else {
+            std::wstring tmp = TempSrtPath();
+            if (!ConvertSubToSrt(sourceSubPath, -1, tmp))
+                return L"자막 파일을 변환하지 못했습니다: " + sourceSubPath;
+            cues = ParseSrt(ReadWholeFileUtf8(tmp));
+            DeleteFileW(tmp.c_str());
+        }
+    } else {
+        JobProgress(job, 0, L"내장 자막 추출 중…");
+        std::wstring tmp = TempSrtPath();
+        int ff = track.ffIndex;
+        if (!ConvertSubToSrt(mediaPath, ff, tmp)) {
+            DeleteFileW(tmp.c_str());
+            return L"내장 자막을 추출하지 못했습니다. 텍스트 자막 트랙인지 "
+                   L"확인해주세요. (코덱: " +
+                   Utf8ToWide(track.codec) + L")";
+        }
+        cues = ParseSrt(ReadWholeFileUtf8(tmp));
+        DeleteFileW(tmp.c_str());
+    }
+    if (cues.empty())
+        return L"자막에서 번역할 텍스트를 찾지 못했습니다.";
+    job.cues = cues;
+    job.outputPath = TranslatedSubPath(mediaPath, job.target, sourceSubPath);
+    return L"";
+}
+static void StartSubtitleTranslation(HWND owner) {
+    if (g_subTranslating) return;
+    RefreshTracks();
+    const Track* trackPtr = SelectedSubTrack();
+    std::wstring mediaPath;
+    { std::lock_guard<std::mutex> lk(g_st.mu); mediaPath = g_st.file; }
+    auto tell = [&](const std::wstring& msg) {
+        SetStatusNote(msg);
+        if (!g_selfTest)
+            MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+    };
+    if (mediaPath.empty() || !trackPtr) {
+        tell(L"번역할 자막이 선택돼 있지 않습니다. 내장 자막(CC)을 켜고 "
+             L"텍스트 자막 트랙을 선택한 뒤 다시 눌러주세요.");
+        return;
+    }
+    Track track = *trackPtr;
+    if (IsImageSubCodec(track.codec)) {
+        tell(L"이미지 자막(PGS/VobSub)은 텍스트가 없어 번역할 수 없습니다. "
+             L"텍스트 자막 트랙을 선택해주세요.");
+        return;
+    }
+    // Progress dialog (modal to owner; playback keeps running).
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
+    InitCommonControlsEx(&icc);
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = SubTranslateProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"EasyPlayerSubTranslate";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+    }
+    SubTranslateUi ui;
+    g_subUi = &ui;
+    ui.text = L"자막 번역 준비 중…";
+    ui.job.progress = [&ui](int pct, const std::wstring& text) {
+        {
+            std::lock_guard<std::mutex> lk(ui.mu);
+            ui.percent = pct;
+            ui.text = text;
+        }
+        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_SUBTRANSLATE, 0, 0);
+    };
+    int w = 460, h = 170;
+    int x = 100, y = 100;
+    HWND anchor = owner ? owner : g_main;
+    if (anchor) {
+        RECT mr;
+        GetWindowRect(anchor, &mr);
+        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
+        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
+    }
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerSubTranslate",
+        (L"자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역")
+            .c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
+        inst, nullptr);
+    if (!dlg) { g_subUi = nullptr; return; }
+    ui.dlg = dlg;
+    HFONT font = g_font;
+    ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
+                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 44,
+                               dlg, nullptr, inst, nullptr);
+    ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 64,
+                             w - 32, 22, dlg, nullptr, inst, nullptr);
+    SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    HWND cancelBtn = CreateWindowExW(
+        0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        w - 116, h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        nullptr);
+    if (font) {
+        SendMessageW(ui.label, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)font, TRUE);
+    }
+    g_subTranslating = true;
+    std::thread worker([&ui, track, mediaPath]() {
+        std::wstring prepErr = PrepareSubTranslateJob(ui.job, track, mediaPath);
+        if (!prepErr.empty()) {
+            ui.job.state = 3;
+            ui.job.message = prepErr;
+        } else if (ui.job.cancel) {
+            ui.job.state = 2;
+        } else {
+            RunSubTranslateJob(ui.job);
+        }
+        {
+            std::lock_guard<std::mutex> lk(ui.mu);
+            ui.finished = true;
+            if (ui.job.state == 1) ui.percent = 100;
+            ui.text = ui.job.message;
+        }
+        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_SUBTRANSLATE, 0, 0);
+    });
+    if (anchor) EnableWindow(anchor, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetFocus(cancelBtn);
+    MSG msg{};
+    bool quit = false;
+    while (IsWindow(dlg)) {
+        int r = GetMessageW(&msg, nullptr, 0, 0);
+        if (r <= 0) { quit = (r == 0); break; }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    worker.join();
+    if (anchor) {
+        EnableWindow(anchor, TRUE);
+        SetForegroundWindow(anchor);
+    }
+    if (quit) PostQuitMessage((int)msg.wParam);
+    g_subTranslating = false;
+    g_subUi = nullptr;
+    // Apply the result on the UI thread.
+    if (ui.job.state == 1) {
+        bool sameFile = ui.job.fileGen == g_fileGen;
+        if (sameFile) {
+            g_set.ccOn = true;
+            SaveSettings();
+            g_mpv.Cmd({"sub-add", WideToUtf8(ui.job.savedPath), "select"});
+            g_externalSubAdded = true;
+            RefreshTracks();
+            SetStatusNote(L"번역 자막 적용: " + ui.job.savedPath);
+        } else {
+            SetStatusNote(L"번역 자막 저장 (파일이 바뀌어 적용은 안 함): " +
+                          ui.job.savedPath);
+        }
+        if (!g_selfTest)
+            MessageBoxW(anchor, (L"번역 자막을 저장하고 적용했습니다.\n" +
+                                 ui.job.savedPath)
+                                    .c_str(),
+                        L"EasyPlayer", MB_OK | MB_ICONINFORMATION);
+    } else if (ui.job.state == 2) {
+        SetStatusNote(L"자막 번역을 취소했습니다.");
+    } else {
+        tell(ui.job.message.empty() ? L"자막 번역에 실패했습니다."
+                                    : ui.job.message);
+    }
+    if (g_main) RefreshUi();
+}
+
 // ---------- menus (PotPlayer-style submenus, stage 2) ----------
 // Right-click menu: 열기/재생/영상/소리/자막/재생목록/설정/정보/종료.
 // Every item is wired to a real action; check marks show the current
@@ -3469,6 +4617,13 @@ static HMENU BuildSubMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
                 ID_MENU_SUB_FILE, L"자막 파일 불러오기…");
+    {
+        std::wstring label;
+        bool enabled = false;
+        SubTranslateMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_SUB_TRANSLATE, label.c_str());
+    }
     return m;
 }
 static HMENU BuildRecentMenu() {
@@ -3613,6 +4768,13 @@ static HMENU BuildCaptionMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSubTrackMenu(), L"내장 자막 트랙");
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
                 ID_MENU_SUB_FILE, L"자막 파일 열기");
+    {
+        std::wstring label;
+        bool enabled = false;
+        SubTranslateMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_SUB_TRANSLATE, label.c_str());
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // Same toggle as the main-bar 번역 button (g_set.captionOn).
     AppendMenuW(m, MF_STRING | (g_set.captionOn ? MF_CHECKED : 0),
@@ -3741,6 +4903,7 @@ static void HandleMenuCommand(int id) {
         if (g_set.ccOn) ToggleCc();
         break;
     case ID_MENU_SUB_FILE: OpenSubtitleDialog(); break;
+    case ID_MENU_SUB_TRANSLATE: StartSubtitleTranslation(g_main); break;
     case ID_MENU_PLAY: TogglePlay(); break;
     case ID_MENU_STOP: StopPlayback(); break;
     case ID_MENU_BACK: SeekRel(-g_set.skipSec); break;
@@ -3996,7 +5159,8 @@ enum {
     SID_ASSOC_AUDIO_BASE = 4200,
     SID_THEME = 4300, SID_BAR_AUTOHIDE, SID_ALWAYS_TOP,  // after assoc bases
     SID_PROGRAMS_LINK, SID_LICENSE_OPEN, SID_UPDATE_CHECK,
-    SID_UPDATE_INSTALL
+    SID_UPDATE_INSTALL,
+    SID_SUB_TR_SOURCE, SID_SUB_TRANSLATE  // after assoc bases (4100/4200)
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -4021,6 +5185,7 @@ struct SetCtls {
     HWND subSize = nullptr, subSizeVal = nullptr;
     HWND subPos = nullptr, subPosVal = nullptr;
     HWND subColor = nullptr, subDelay = nullptr, subDelayVal = nullptr;
+    HWND subTrSource = nullptr, subTranslateBtn = nullptr;
     HWND captionToggle = nullptr, translateToggle = nullptr;
     HWND captionLang = nullptr, translateLang = nullptr;
     HWND assocVideo[18] = {};
@@ -4147,6 +5312,13 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.subPos = CtlSlider(g_ctl.subPos, d.subPos);
     d.subColor = CtlSel(g_ctl.subColor, d.subColor);
     d.subDelayMs = CtlSlider(g_ctl.subDelay, d.subDelayMs);
+    {
+        int srcSel = CtlSel(g_ctl.subTrSource, 0);
+        d.subTranslateSource =
+            srcSel <= 0 ? "auto"
+                        : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
+                              .targetCode;
+    }
     d.captionOn = CtlChecked(g_ctl.captionToggle);
     d.translateOn = CtlChecked(g_ctl.translateToggle);
     int capLang = CtlSel(g_ctl.captionLang, 0);
@@ -4438,7 +5610,35 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             y += 44;
             note(4, L"양수면 자막이 늦게, 음수면 먼저 나옵니다. 이미지 "
                     L"자막(PGS/VobSub)은 크기/색이 적용되지 않을 수 "
-                    L"있습니다.", y, 52);
+                    L"있습니다.", y, 40);
+            y += 48;
+            {
+                std::vector<const wchar_t*> srcs;
+                srcs.push_back(L"자동 감지");
+                int srcSel = 0;
+                for (int i = 0; i < kLangCount; i++) {
+                    srcs.push_back(kLangOptions[i].label);
+                    if (g_set.subTranslateSource ==
+                        kLangOptions[i].targetCode)
+                        srcSel = i + 1;
+                }
+                g_ctl.subTrSource = combo(4, L"자막 번역 원본 언어:", y,
+                                          srcs, srcSel, SID_SUB_TR_SOURCE);
+            }
+            y += 40;
+            g_ctl.subTranslateBtn = button(
+                4,
+                (L"현재 자막 " + LangLabelForTarget(g_set.translateLang) +
+                 L"로 번역")
+                    .c_str(),
+                IX, y, 260, SID_SUB_TRANSLATE);
+            y += 40;
+            note(4, L"선택된 텍스트 자막(내장/외부 파일)을 크롬 내장 "
+                    L"번역으로 번역해 영상 파일 옆에 .ko.srt 같은 번역 "
+                    L"자막 파일로 저장하고 바로 적용합니다. 번역 대상 "
+                    L"언어는 음성인식·번역 탭 설정을 따르고, 처음 쓰는 "
+                    L"언어는 크롬이 언어 팩을 내려받습니다. 이미지 "
+                    L"자막(PGS/VobSub)은 번역할 수 없습니다.", y, 72);
         }
         // ---- 5 음성인식·번역 ----
         group(5);
@@ -4627,6 +5827,17 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             for (int i = 0; i < count; i++)
                 SendMessageW(arr[i], BM_SETCHECK,
                              on ? BST_CHECKED : BST_UNCHECKED, 0);
+        } else if (id == SID_SUB_TRANSLATE) {
+            // Action button: use the source language shown now and save
+            // it, then translate with this dialog as the modal owner.
+            int srcSel = CtlSel(g_ctl.subTrSource, 0);
+            g_set.subTranslateSource =
+                srcSel <= 0
+                    ? "auto"
+                    : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
+                          .targetCode;
+            SaveSettings();
+            StartSubtitleTranslation(hwnd);
         } else if (id == SID_CAPTION) {
             OpenCaptionSettingsUi(hwnd);
         } else if (id == SID_PROGRAMS_LINK) {
@@ -5412,7 +6623,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.7", std::wstring(kAppVersion) == L"2.0.7",
+    all &= check("version is 2.0.8", std::wstring(kAppVersion) == L"2.0.8",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -5426,6 +6637,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.loudnorm = false; g_set.audioDelayMs = 300;
         g_set.subAutoLoad = false; g_set.subFontSize = 70; g_set.subPos = 90;
         g_set.subColor = 1; g_set.subDelayMs = 250;
+        g_set.subTranslateSource = "ja";
         g_set.translateOn = false; g_set.captionLang = "ja-JP";
         g_set.translateLang = "en";
         g_set.theme = "blue";
@@ -5451,6 +6663,7 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.audioDelayMs == 300 && !g_set.subAutoLoad &&
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
+                     g_set.subTranslateSource == "ja" &&
                      !g_set.translateOn && g_set.captionLang == "ja-JP" &&
                      g_set.translateLang == "en" && g_set.theme == "blue" &&
                      g_themeIndex == ThemeIndexFromName("blue") &&
@@ -5622,6 +6835,87 @@ static int RunSelfTest(const std::wstring& file) {
                        L"movie.srt", L"other.srt"})
             DeleteFileW((dir + L"\\" + n).c_str());
         RemoveDirectoryW(dir.c_str());
+    }
+
+    // subtitle translation units (stage 4): SRT parse/strip/write,
+    // output naming, image codec + already-target detection, JSON
+    // unescape, ffmpeg conversion of a .vtt file.
+    {
+        std::string srtText =
+            "1\n00:00:01,000 --> 00:00:03,000\n"
+            "<i>Hello</i> {\\pos(10,10)}world &amp; friends\n"
+            "second line\n\n"
+            "2\n00:00:04,000 --> 00:00:05,500\n12345\n\n"
+            "3\n00:00:06,000 --> 00:00:08,000\n"
+            "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94\n";
+        auto cues = ParseSrt(srtText);
+        bool parseOk = cues.size() == 3 &&
+                       cues[0].timing == "00:00:01,000 --> 00:00:03,000" &&
+                       cues[0].text == "Hello world & friends second line" &&
+                       CueNeedsTranslation(cues[0].text) &&
+                       !CueNeedsTranslation(cues[1].text);
+        std::wstring outPath = L"D:\\tmp\\easyplayer_selftest_tr.srt";
+        bool writeOk = WriteSrtFile(
+            outPath, cues, {"translated one", "12345", "translated three"});
+        auto back = ParseSrt(ReadWholeFileUtf8(outPath));
+        writeOk = writeOk && back.size() == 3 &&
+                  back[0].text == "translated one" &&
+                  back[2].timing == cues[2].timing;
+        DeleteFileW(outPath.c_str());
+        std::vector<SubCue> koCues = {
+            {"00:00:01,000 --> 00:00:02,000",
+             "\xEC\x9D\xB4\xEA\xB2\x83\xEC\x9D\x80 \xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4 "
+             "\xEC\x9E\x90\xEB\xA7\x89\xEC\x9E\x85\xEB\x8B\x88\xEB\x8B\xA4. "
+             "\xEB\x82\xB4\xEC\x9D\xBC \xEB\xA7\x8C\xEB\x82\x98\xEC\x9A\x94."}};
+        bool namingOk =
+            TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko", L"") ==
+                L"D:\\movies\\movie.ko.srt" &&
+            TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko",
+                              L"D:\\movies\\movie.ko.srt") ==
+                L"D:\\movies\\movie.ko.translated.srt" &&
+            TrackLangToSource("eng") == "en" &&
+            TrackLangToSource("jpn") == "ja" &&
+            TrackLangToSource("kor") == "ko";
+        bool detectOk = IsImageSubCodec("hdmv_pgs_subtitle") &&
+                        IsImageSubCodec("dvd_subtitle") &&
+                        !IsImageSubCodec("subrip") &&
+                        LooksAlreadyTarget(koCues, "ko") &&
+                        !LooksAlreadyTarget(cues, "ko");
+        bool jsonOk = JsonUnescape("\\uD83D\\uDE00") ==
+                          "\xF0\x9F\x98\x80" &&
+                      JsonUnescape(R"(a\nb\"c)") == "a\nb\"c";
+        // ffmpeg: .vtt -> .srt conversion used for external files.
+        std::wstring vtt = L"D:\\tmp\\easyplayer_selftest.vtt";
+        std::wstring conv = L"D:\\tmp\\easyplayer_selftest_conv.srt";
+        {
+            HANDLE f = CreateFileW(vtt.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+            const char* body =
+                "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n"
+                "Hello from vtt\n";
+            DWORD w = 0;
+            if (f != INVALID_HANDLE_VALUE) {
+                WriteFile(f, body, (DWORD)strlen(body), &w, nullptr);
+                CloseHandle(f);
+            }
+        }
+        bool convOk = ConvertSubToSrt(vtt, -1, conv);
+        auto convCues = convOk ? ParseSrt(ReadWholeFileUtf8(conv))
+                               : std::vector<SubCue>();
+        convOk = convOk && convCues.size() == 1 &&
+                 convCues[0].text == "Hello from vtt";
+        DeleteFileW(vtt.c_str());
+        DeleteFileW(conv.c_str());
+        char tb[256];
+        snprintf(tb, sizeof tb, "parse=%d write=%d naming=%d detect=%d "
+                               "json=%d conv=%d cues=%zu",
+                 parseOk, writeOk, namingOk, detectOk, jsonOk, convOk,
+                 cues.size());
+        all &= check("subtitle translation units (stage 4)",
+                     parseOk && writeOk && namingOk && detectOk && jsonOk &&
+                         convOk,
+                     tb);
     }
 
     // 폴더 열기: media files only, natural order, no recursion
@@ -5821,6 +7115,7 @@ static int RunSelfTest(const std::wstring& file) {
             const MItem* shot = findId(ID_MENU_SCREENSHOT);
             const MItem* recent = findId(ID_RECENT_BASE);
             const MItem* delay = findText(L"자막 지연");
+            const MItem* subTr = findId(ID_MENU_SUB_TRANSLATE);
             int speedChecked = 0, speedItems = 0;
             for (int i = 0; i < kRateCount; i++) {
                 const MItem* it = findId(ID_SPEED_BASE + i);
@@ -5856,6 +7151,8 @@ static int RunSelfTest(const std::wstring& file) {
                 (subIdx < 0 || checked(ID_SUB_BASE + subIdx)) &&
                 recent && recent->text == BaseName(file) &&
                 delay && delay->text.find(L"+0.50초") != std::wstring::npos &&
+                subTr && subTr->text.find(L"번역") != std::wstring::npos &&
+                !(subTr->state & MF_GRAYED) &&
                 shot && (!hasVideo || !(shot->state & MF_GRAYED));
             char mb[512];
             snprintf(mb, sizeof mb, "top=%s items=%zu subIdx=%d hasVideo=%d",
@@ -6007,7 +7304,7 @@ static int RunSelfTest(const std::wstring& file) {
             " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 8192, true);
         all &= check("report/state roundtrip",
                      st.find("\"chromePos\":3.250") != std::string::npos &&
-                     st.find("\"version\":\"2.0.7\"") != std::string::npos &&
+                     st.find("\"version\":\"2.0.8\"") != std::string::npos &&
                      st.find("\"chromeVis\":\"visible\"") != std::string::npos &&
                      st.find("\"captionOn\":true") != std::string::npos);
     }
@@ -6090,10 +7387,15 @@ static int RunSelfTest(const std::wstring& file) {
             tabSwitch = videoShown &&
                 SendMessageW(g_ctl.skip, CB_GETCURSEL, 0, 0) == 2 &&
                 SendMessageW(g_ctl.bright, TBM_GETPOS, 0, 0) == 33;
+            bool subTrCtlOk =
+                g_ctl.subTrSource &&
+                SendMessageW(g_ctl.subTrSource, CB_GETCOUNT, 0, 0) ==
+                    kLangCount + 1 &&
+                g_ctl.subTranslateBtn != nullptr;
             SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
             Settings afterCancel = g_set;
             LoadSettings();
-            cancelOk = afterCancel.skipSec == 10 &&
+            cancelOk = subTrCtlOk && afterCancel.skipSec == 10 &&
                        afterCancel.brightness == 0 && g_set.skipSec == 10;
             g_set = Settings();
             SaveSettings();
@@ -6186,7 +7488,7 @@ static int RunSelfTest(const std::wstring& file) {
                      st == AiOpenUpdater::CheckStatus::UpdateAvailable &&
                      info.version == L"9.9.9",
                      WideToUtf8(info.version));
-        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.7", g_port);
+        swprintf(url, 256, L"http://127.0.0.1:%d/fake-versions.json?v=2.0.8", g_port);
         st = CheckUpdateSync(url, kAppVersion, info);
         all &= check("update check up-to-date (fake manifest)",
                      st == AiOpenUpdater::CheckStatus::UpToDate);
@@ -6222,6 +7524,128 @@ static int RunSelfTest(const std::wstring& file) {
     return all ? 0 : 1;
 }
 
+// Headless subtitle translation (verification / scripting):
+//   EasyPlayer.exe --translate-subtitle <input> <output.srt> [source] [target]
+// Input is a subtitle file (.srt/.vtt/.ass/.ssa/.smi) or a media file
+// (first embedded text subtitle track). Source defaults to the saved
+// setting ("auto" = LanguageDetector), target to the saved translate
+// language. Uses the same ghost Chrome profile and job as the GUI; if
+// it had to launch Chrome itself it closes it again so the profile is
+// not left locked. Exit: 0 translated, 4 already target language,
+// 1 error. Progress/messages go to the parent console.
+static void ConsoleLine(const std::wstring& line) {
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        DWORD w = 0;
+        std::wstring out = line + L"\r\n";
+        WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), out.c_str(),
+                      (DWORD)out.size(), &w, nullptr);
+    }
+}
+static int RunTranslateSubtitleCli(const std::wstring& input,
+                                   const std::wstring& output,
+                                   const std::string& sourceArg,
+                                   const std::string& targetArg) {
+    if (!StartServer()) {
+        ConsoleLine(L"로컬 서버 시작 실패");
+        return 1;
+    }
+    SubTranslateJob job;
+    job.outputPath = output;
+    job.mediaPath = input;
+    job.sourceSetting = sourceArg.empty() ? g_set.subTranslateSource
+                                          : sourceArg;
+    job.target = targetArg.empty() ? g_set.translateLang : targetArg;
+    std::wstring ext = FileExtLower(input);
+    bool isSubFile = ext == L".srt" || ext == L".vtt" || ext == L".ass" ||
+                     ext == L".ssa" || ext == L".smi";
+    if (isSubFile) {
+        if (ext == L".srt") {
+            job.cues = ParseSrt(ReadWholeFileUtf8(input));
+        } else {
+            std::wstring tmp = TempSrtPath();
+            if (!ConvertSubToSrt(input, -1, tmp)) {
+                ConsoleLine(L"자막 파일 변환 실패: " + input);
+                return 1;
+            }
+            job.cues = ParseSrt(ReadWholeFileUtf8(tmp));
+            DeleteFileW(tmp.c_str());
+        }
+    } else {
+        // Media file: list streams with ffmpeg, take the first text
+        // subtitle stream (image subtitles cannot be translated).
+        std::string listing;
+        RunFfmpeg(L"-i " + QuoteArg(input), 60000, &listing);
+        int chosen = -1;
+        std::string chosenCodec, chosenLang;
+        bool sawImage = false;
+        size_t pos = 0;
+        while (pos < listing.size()) {
+            size_t eol = listing.find('\n', pos);
+            std::string line = listing.substr(
+                pos, eol == std::string::npos ? std::string::npos : eol - pos);
+            pos = eol == std::string::npos ? listing.size() : eol + 1;
+            size_t sp = line.find("Stream #0:");
+            if (sp == std::string::npos) continue;
+            size_t subPos = line.find(": Subtitle: ");
+            if (subPos == std::string::npos) continue;
+            int idx = atoi(line.c_str() + sp + 10);
+            std::string codec = line.substr(subPos + 12);
+            size_t cEnd = codec.find_first_of(" (");
+            if (cEnd != std::string::npos) codec = codec.substr(0, cEnd);
+            std::string lang;
+            size_t lp = line.find('(', sp);
+            if (lp != std::string::npos && lp < subPos) {
+                size_t rp = line.find(')', lp);
+                if (rp != std::string::npos && rp < subPos)
+                    lang = line.substr(lp + 1, rp - lp - 1);
+            }
+            if (IsImageSubCodec(codec)) { sawImage = true; continue; }
+            if (chosen < 0) {
+                chosen = idx;
+                chosenCodec = codec;
+                chosenLang = lang;
+            }
+        }
+        if (chosen < 0) {
+            ConsoleLine(sawImage
+                            ? L"이미지 자막만 있어 번역할 수 없습니다."
+                            : L"내장 텍스트 자막 트랙을 찾지 못했습니다.");
+            return 1;
+        }
+        job.trackLangHint = TrackLangToSource(chosenLang);
+        std::wstring tmp = TempSrtPath();
+        if (!ConvertSubToSrt(input, chosen, tmp)) {
+            ConsoleLine(L"내장 자막 추출 실패 (코덱: " +
+                        Utf8ToWide(chosenCodec) + L")");
+            return 1;
+        }
+        job.cues = ParseSrt(ReadWholeFileUtf8(tmp));
+        DeleteFileW(tmp.c_str());
+    }
+    if (job.cues.empty()) {
+        ConsoleLine(L"번역할 자막 줄이 없습니다: " + input);
+        return 1;
+    }
+    ConsoleLine(L"자막 " + std::to_wstring(job.cues.size()) +
+                L"줄 번역 시작 (" + Utf8ToWide(job.sourceSetting) +
+                L" → " + Utf8ToWide(job.target) + L")");
+    std::wstring lastText;
+    job.progress = [&](int, const std::wstring& text) {
+        if (text != lastText) {
+            lastText = text;
+            ConsoleLine(text);
+        }
+    };
+    RunSubTranslateJob(job);
+    if (!job.detectedSource.empty())
+        ConsoleLine(L"감지된 원본 언어: " + Utf8ToWide(job.detectedSource));
+    ConsoleLine(job.message);
+    g_running = false;
+    if (job.state == 1) return 0;
+    if (job.state == 4) return 4;
+    return 1;
+}
+
 // ---------- entry ----------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::wstring cmd = cmdLine ? cmdLine : L"";
@@ -6240,11 +7664,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::vector<std::wstring> files;
     bool selftest = false;
     std::wstring selftestFile;
+    std::vector<std::wstring> translateArgs;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
         if (a == L"--selftest") {
             selftest = true;
             if (i + 1 < argc && argv[i + 1][0] != L'-') selftestFile = argv[++i];
+        } else if (a == L"--translate-subtitle") {
+            while (i + 1 < argc && translateArgs.size() < 4)
+                translateArgs.push_back(argv[++i]);
         } else if (a.rfind(L"--", 0) == 0) {
             // unknown switches ignored (installer --update handled by installer)
         } else {
@@ -6252,6 +7680,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         }
     }
     if (selftest) return RunSelfTest(selftestFile);
+    if (translateArgs.size() >= 2)
+        return RunTranslateSubtitleCli(
+            translateArgs[0], translateArgs[1],
+            translateArgs.size() > 2 ? WideToUtf8(translateArgs[2]) : "",
+            translateArgs.size() > 3 ? WideToUtf8(translateArgs[3]) : "");
 
     // Single instance (일반 tab, default on): forward files to the
     // running player. Off: a second launch opens a new window with its
