@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.19";
+static const wchar_t* kAppVersion = L"2.0.20";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -802,6 +802,14 @@ static bool IsMediaFile(const std::wstring& path) {
     for (auto a : kAudioExts) if (e == a) return true;
     return false;
 }
+// Network stream URL (URL 열기, v2.0.20). mpv and the ffmpeg audio
+// feed both accept these directly as the input path.
+static bool IsUrlPath(const std::wstring& path) {
+    return path.rfind(L"http://", 0) == 0 ||
+           path.rfind(L"https://", 0) == 0 ||
+           path.rfind(L"rtsp://", 0) == 0 ||
+           path.rfind(L"rtmp://", 0) == 0;
+}
 // Media files directly inside a folder (not recursive), natural name
 // order (ep2 before ep10) for 폴더 열기 -> playlist.
 static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) {
@@ -1169,6 +1177,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_SUBTRANSLATE (WM_APP + 8)  // subtitle translation progress/done
 #define WM_APP_WHISPER (WM_APP + 9)       // whisper generation progress/done
 #define WM_APP_BATCH (WM_APP + 10)        // batch subtitle translation progress/done
+#define WM_APP_CLIP_DONE (WM_APP + 12)    // A-B clip save done (note string)
 
 // ---- modeless progress windows (v2.0.18) ----
 // BUG (user 2026-12-21 "추출중에 다른거 조작이 안되면 안되지", still
@@ -3492,6 +3501,7 @@ static std::vector<std::wstring> ParsePlaylistFile(const std::wstring& path) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         std::wstring p = Utf8ToWide(line);
+        if (IsUrlPath(p)) { out.push_back(p); continue; }
         if (p.size() < 2 || p[1] != L':')  // relative (incl. \\server kept)
             if (!(p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\'))
                 p = dir + L"\\" + p;
@@ -3797,6 +3807,8 @@ static std::wstring HotkeyHelpText() {
         L"Enter / F / F11 / 더블클릭\t전체화면 켜기/끄기\n"
         L"Esc\t전체화면 끄기\n"
         L"Ctrl+O / O\t파일 열기\n"
+        L"Ctrl+U\tURL 열기\n"
+        L"Esc\t미니 모드 끄기 (전체화면이 아닐 때)\n"
         L"우클릭\t메뉴 (열기/재생/영상/소리/자막/재생목록/스킨)\n"
         L"F1\t이 단축키 목록\n\n"
         L"화면 클릭으로는 일시정지되지 않습니다. 재생/일시정지는 "
@@ -4200,6 +4212,7 @@ enum {
     ID_MENU_SUB_SAVE_SRT = 3309, ID_MENU_SUB_SAVE_AS = 3310,
     ID_MENU_SUB_EDIT = 3311, ID_MENU_WHISPER_FILE = 3390,
     ID_MENU_PROGRESS_SHOW = 3391,
+    ID_MENU_OPEN_URL = 3392, ID_MENU_MINI = 3393, ID_MENU_CLIP_SAVE = 3394,
     ID_MENU_AB_A = 3312, ID_MENU_AB_B, ID_MENU_AB_CLEAR,
     ID_MENU_FRAME_BACK, ID_MENU_FRAME_FWD,
     ID_MENU_SPEED_DOWN, ID_MENU_SPEED_UP, ID_MENU_SPEED_RESET,
@@ -4237,6 +4250,9 @@ static bool g_fullscreen = false;
 static WINDOWPLACEMENT g_savedPlacement{sizeof(WINDOWPLACEMENT)};
 static LONG_PTR g_savedStyle = 0;
 static bool g_barVisible = true;
+static bool g_miniMode = false;  // 미니 모드: bar hidden, bottom hover shows it
+static bool g_miniBarShown = false;
+static bool BarShown() { return g_barVisible && (!g_miniMode || g_miniBarShown); }
 static long long g_lastMouseMs = 0;
 static bool g_seekDragging = false;
 static bool g_menuOpen = false;
@@ -4327,7 +4343,7 @@ static void Layout() {
     GetClientRect(g_main, &rc);
     int w = rc.right, h = rc.bottom;
     auto S = [](int v) { return DpiScale(v, g_dpi); };
-    int barH = g_barVisible ? BarH() : 0;
+    int barH = BarShown() ? BarH() : 0;
     if (g_video) {
         if (g_fullscreen) MoveWindow(g_video, 0, 0, w, h, TRUE);
         else MoveWindow(g_video, 0, 0, w, std::max(0, h - barH), TRUE);
@@ -4368,7 +4384,7 @@ static void Layout() {
     rx += S(84) + S(4);
     if (g_btnUpdate) {
         mv(g_btnUpdate, rx, by, S(36), bh);
-        ShowWindow(g_btnUpdate, (g_barVisible && upd) ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_btnUpdate, (BarShown() && upd) ? SW_SHOW : SW_HIDE);
         if (upd) rx += S(36) + S(4);
     }
     rbtn(g_btnCaption, 44);
@@ -4387,7 +4403,7 @@ static void Layout() {
                  ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
-        if (c) ShowWindow(c, g_barVisible ? SW_SHOW : SW_HIDE);
+        if (c) ShowWindow(c, BarShown() ? SW_SHOW : SW_HIDE);
     }
     // keep controls above the video in fullscreen overlay mode
     if (g_fullscreen && g_barVisible) {
@@ -8516,9 +8532,205 @@ static HMENU BuildRecentMenu() {
     }
     return m;
 }
+static std::wstring CurrentFilePath() {
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    return g_st.hasFile ? g_st.file : std::wstring();
+}
+static void ToggleMiniMode() {
+    if (g_fullscreen) return;
+    g_miniMode = !g_miniMode;
+    g_miniBarShown = false;
+    Layout();
+    SetStatusNote(g_miniMode
+        ? L"미니 모드: 아래쪽에 마우스를 대면 바가 나타납니다 (Esc로 끄기)"
+        : L"미니 모드 끔");
+}
+// A-B 구간 클립 저장 (v2.0.20): re-encode the A-B range to MP4 next
+// to the media file (never overwrites). Runs on a worker thread;
+// completion is a status note, playback is never blocked.
+static bool ExportClipSync(const std::wstring& file, double a, double b,
+                           const std::wstring& out) {
+    std::wstring ffmpeg = ExeDir() + L"\\ffmpeg.exe";
+    if (!FileExists(ffmpeg)) ffmpeg = L"ffmpeg.exe";
+    wchar_t ab[64], bb[64];
+    swprintf(ab, 64, L"%.3f", a);
+    swprintf(bb, 64, L"%.3f", b);
+    std::wstring cmd = L"\"" + ffmpeg +
+        L"\" -hide_banner -loglevel error -nostdin -ss " + ab +
+        L" -to " + bb + L" -i \"" + file +
+        L"\" -c:v libx264 -preset veryfast -crf 18 -c:a aac -b:a 192k"
+        L" -movflags +faststart -y \"" + out + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    si.hStdOutput = nul;
+    si.hStdError = nul;
+    si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                             nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) return false;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 && FileExists(out);
+}
+static std::wstring ClipOutputPath(const std::wstring& file, double a,
+                                   double b) {
+    auto stamp = [](double t) {
+        int sec = (int)t;
+        wchar_t buf[32];
+        swprintf(buf, 32, L"%d%02d%02d", sec / 3600, (sec / 60) % 60,
+                 sec % 60);
+        return std::wstring(buf);
+    };
+    std::wstring base = DirName(file) + L"\\" + StemName(file) +
+                        L"_clip_" + stamp(a) + L"-" + stamp(b);
+    std::wstring out = base + L".mp4";
+    for (int i = 2; FileExists(out) && i < 100; i++)
+        out = base + L" (" + std::to_wstring(i) + L").mp4";
+    return out;
+}
+static std::atomic<bool> g_clipRunning{false};
+static void StartClipSave() {
+    std::wstring file = CurrentFilePath();
+    if (file.empty() || IsUrlPath(file) || g_abA < 0 || g_abB <= g_abA) {
+        SetStatusNote(L"클립 저장: A-B 구간을 먼저 정해주세요 (Ctrl+1, Ctrl+2)");
+        return;
+    }
+    if (g_clipRunning.exchange(true)) {
+        SetStatusNote(L"클립 저장이 이미 진행 중입니다");
+        return;
+    }
+    double a = g_abA, b = g_abB;
+    std::wstring out = ClipOutputPath(file, a, b);
+    SetStatusNote(L"클립 저장 중… " + BaseName(out));
+    std::thread([file, a, b, out]() {
+        bool ok = ExportClipSync(file, a, b, out);
+        g_clipRunning = false;
+        if (g_main) {
+            auto* note = new std::wstring(
+                ok ? L"클립 저장 완료: " + BaseName(out)
+                   : L"클립 저장 실패: " + BaseName(out));
+            PostMessageW(g_main, WM_APP_CLIP_DONE, 0, (LPARAM)note);
+        }
+    }).detach();
+}
+// URL 열기 (v2.0.20): modeless input window, clipboard URL prefilled.
+static HWND g_urlWin = nullptr;
+static LRESULT CALLBACK UrlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == 1 || id == IDOK) {
+            wchar_t buf[4096];
+            GetWindowTextW(GetDlgItem(hwnd, 3), buf, 4096);
+            std::wstring url = buf;
+            while (!url.empty() && iswspace(url.front())) url.erase(0, 1);
+            while (!url.empty() && iswspace(url.back())) url.pop_back();
+            if (IsUrlPath(url)) {
+                DestroyWindow(hwnd);
+                LoadFiles({url});
+                if (g_main) SetForegroundWindow(g_main);
+            } else {
+                SetWindowTextW(GetDlgItem(hwnd, 4),
+                               L"http:// 또는 https:// 로 시작하는 주소를 입력해주세요");
+            }
+            return 0;
+        }
+        if (id == 2 || id == IDCANCEL) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_urlWin == hwnd) g_urlWin = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void OpenUrlDialog() {
+    if (g_urlWin && IsWindow(g_urlWin)) {
+        ShowWindow(g_urlWin, SW_RESTORE);
+        SetForegroundWindow(g_urlWin);
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = UrlProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"EasyPlayerUrl";
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    int dpi = DpiForAnchor(g_main);
+    auto S = [&](int v) { return DpiScale(v, dpi); };
+    RECT mr{};
+    if (g_main) GetWindowRect(g_main, &mr);
+    int w = S(560), h = S(150);
+    int x = mr.left + std::max(0, (int)(mr.right - mr.left - w) / 2);
+    int y = mr.top + S(80);
+    g_urlWin = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerUrl", L"URL 열기",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_urlWin) return;
+    HFONT font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                             DEFAULT_PITCH, L"Malgun Gothic");
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
+                  int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                 S(cx), S(cy), S(cw), S(ch), g_urlWin,
+                                 (HMENU)(INT_PTR)id,
+                                 GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    mk(L"STATIC", L"재생할 스트림 주소 (http/https/rtsp):", 0, 16, 14, 520,
+       20, 0);
+    HWND edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 40, 520, 28,
+                   3);
+    mk(L"STATIC", L"", 0, 16, 74, 360, 20, 4);
+    mk(L"BUTTON", L"열기", BS_DEFPUSHBUTTON, 384, 74, 72, 30, 1);
+    mk(L"BUTTON", L"취소", 0, 464, 74, 72, 30, 2);
+    // Prefill from clipboard when it holds a URL.
+    if (OpenClipboard(g_urlWin)) {
+        HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (data) {
+            const wchar_t* text = (const wchar_t*)GlobalLock(data);
+            if (text && IsUrlPath(text)) SetWindowTextW(edit, text);
+            if (text) GlobalUnlock(data);
+        }
+        CloseClipboard();
+    }
+    ShowWindow(g_urlWin, SW_SHOW);
+    SetForegroundWindow(g_urlWin);
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+}
+
 static HMENU BuildOpenMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN, L"파일 열기\tCtrl+O");
+    AppendMenuW(m, MF_STRING, ID_MENU_OPEN_URL, L"URL 열기…\tCtrl+U");
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER, L"폴더 열기");
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER_REC,
                 L"폴더 열기 (하위 폴더 포함)");
@@ -8569,6 +8781,13 @@ static HMENU BuildAbMenu() {
     AppendMenuW(m, f | (g_abA < 0 ? MF_GRAYED : 0), ID_MENU_AB_B, b.c_str());
     AppendMenuW(m, MF_STRING | (g_abA < 0 ? MF_GRAYED : 0),
                 ID_MENU_AB_CLEAR, L"구간 반복 해제\tCtrl+0");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING |
+                       ((hasFile && g_abA >= 0 && g_abB > g_abA &&
+                         !IsUrlPath(CurrentFilePath()))
+                            ? 0 : MF_GRAYED),
+                ID_MENU_CLIP_SAVE,
+                L"A-B 구간 클립 저장 (MP4, 파일 옆에)");
     return m;
 }
 static HMENU BuildBookmarkMenu() {
@@ -8691,6 +8910,8 @@ static HMENU BuildVideoMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_fullscreen ? MF_CHECKED : 0),
                 ID_MENU_FULL, L"전체화면\tEnter");
+    AppendMenuW(m, MF_STRING | (g_miniMode ? MF_CHECKED : 0),
+                ID_MENU_MINI, L"미니 모드 (아래 바 숨기기)");
     AppendMenuW(m, MF_STRING | (g_set.alwaysOnTop ? MF_CHECKED : 0),
                 ID_MENU_ALWAYS_TOP, L"항상 위에\tT");
     {
@@ -8921,7 +9142,7 @@ static void HandleMenuCommand(int id) {
     if (id >= ID_RECENT_BASE && id < ID_RECENT_BASE + 20) {
         int idx = id - ID_RECENT_BASE;
         if (idx < (int)g_set.recent.size() &&
-            FileExists(g_set.recent[idx]))
+            (FileExists(g_set.recent[idx]) || IsUrlPath(g_set.recent[idx])))
             LoadFiles({g_set.recent[idx]});
         return;
     }
@@ -9125,6 +9346,9 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_AB_A: SetAbPoint(false); break;
     case ID_MENU_AB_B: SetAbPoint(true); break;
     case ID_MENU_AB_CLEAR: ClearAbLoop(); break;
+    case ID_MENU_OPEN_URL: OpenUrlDialog(); break;
+    case ID_MENU_MINI: ToggleMiniMode(); break;
+    case ID_MENU_CLIP_SAVE: StartClipSave(); break;
     case ID_MENU_FRAME_BACK: FrameStep(-1); break;
     case ID_MENU_FRAME_FWD: FrameStep(1); break;
     case ID_MENU_SPEED_DOWN: AdjustRate(-0.1); break;
@@ -10903,6 +11127,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetCursorHidden(false);
             Layout();
         }
+        if (g_miniMode && !g_fullscreen) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            bool nearBottom = GET_Y_LPARAM(lp) >= rc.bottom - BarH();
+            if (nearBottom != g_miniBarShown) {
+                g_miniBarShown = nearBottom;
+                Layout();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
         return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
@@ -10917,7 +11151,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT rc;
         GetClientRect(hwnd, &rc);
         FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        if (g_barVisible) {
+        if (BarShown()) {
             RECT bar = rc;
             bar.top = std::max(0L, rc.bottom - BarH());
             FillRect((HDC)wp, &bar, BarBrush());
@@ -11013,6 +11247,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_statusNoteMs = NowMs();
         }
         RefreshUi();
+        return 0;
+    }
+    case WM_APP_CLIP_DONE: {
+        auto* note = (std::wstring*)lp;
+        if (note) {
+            SetStatusNote(*note);
+            delete note;
+        }
         return 0;
     }
     case WM_APP_UPDATE:
@@ -11179,7 +11421,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'F':
             if (!ctrl && !alt) SetFullscreen(!g_fullscreen);
             return 0;
-        case VK_ESCAPE: if (g_fullscreen) SetFullscreen(false); return 0;
+        case VK_ESCAPE:
+            if (g_fullscreen) SetFullscreen(false);
+            else if (g_miniMode) ToggleMiniMode();
+            return 0;
+        case 'U':
+            if (ctrl && !alt) OpenUrlDialog();
+            return 0;
         case 'O':  // Ctrl+O (menu) and plain O (existing) both open
             if (!alt) OpenDialog();
             return 0;
@@ -11321,7 +11569,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.19", std::wstring(kAppVersion) == L"2.0.19",
+    all &= check("version is 2.0.20", std::wstring(kAppVersion) == L"2.0.20",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13150,6 +13398,36 @@ static int RunSelfTest(const std::wstring& file) {
                      db);
         all &= check("settings+extraction live playback ops", liveOk,
                      liveNote);
+    }
+    {
+        // v2.0.20: URL open units, A-B clip export, mini mode toggle.
+        bool urlOk = IsUrlPath(L"https://example.com/a.mp4") &&
+                     IsUrlPath(L"rtsp://cam/stream") &&
+                     !IsUrlPath(L"D:\\movie.mp4");
+        std::wstring clipOut = L"D:\\tmp\\easyplayer_selftest_clip.mp4";
+        DeleteFileW(clipOut.c_str());
+        bool clipOk = !file.empty() &&
+                      ExportClipSync(file, 1.0, 3.0, clipOut) &&
+                      FileExists(clipOut);
+        long long clipSize = 0;
+        {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(clipOut.c_str(), GetFileExInfoStandard,
+                                     &fad))
+                clipSize = ((long long)fad.nFileSizeHigh << 32) |
+                           fad.nFileSizeLow;
+        }
+        DeleteFileW(clipOut.c_str());
+        bool before = g_miniMode;
+        ToggleMiniMode();
+        bool miniOk = g_miniMode != before;
+        ToggleMiniMode();
+        miniOk = miniOk && g_miniMode == before;
+        char b[256];
+        snprintf(b, sizeof b, "url=%d clip=%d(%lld) mini=%d",
+                 urlOk ? 1 : 0, clipOk ? 1 : 0, clipSize, miniOk ? 1 : 0);
+        all &= check("url open / clip export / mini mode (v2.0.20)",
+                     urlOk && clipOk && clipSize > 10000 && miniOk, b);
     }
     // update check against a fake local manifest
     {
