@@ -116,7 +116,9 @@ versions.json `easyplayer` 항목, GitHub `endingx81/easyplayer` 저장소를 �
   직접 열 때만 정상 창으로 보여주고, 탭을 닫으면 ghost로 되돌린다.
   창 보이기/숨기기 토글은 만들지 않는다. 켜고 끄는 토글은 크롬 실시간 자막 자체다.
 - **동봉 파일**: `EasyPlayer.exe`, `libmpv-2.dll`, `ffmpeg.exe`, `LICENSE-mpv.txt`,
-  `LICENSE-ffmpeg.txt`. libmpv/ffmpeg 모두 GPL 계열이라 라이선스 고지를 함께 배포한다.
+  `LICENSE-ffmpeg.txt`, whisper 일습(`whisper-cli.exe`/`whisper.dll`/`ggml*.dll`
+  + `ggml-vulkan.dll`, v2.0.24부터 GPU 추출용) + `LICENSE-whisper.txt`.
+  libmpv/ffmpeg 모두 GPL 계열이라 라이선스 고지를 함께 배포한다.
 
 ## 핵심 확인 결과 (2026-12-20 사용자 실기)
 - 분리 구조로 자막 버블이 뜨고 잘되는 것을 사용자가 확인했다. 크롬 창을 별도로 띄워
@@ -895,3 +897,51 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (비모달/메뉴/성능/제스처/단축키 포함, 컴퓨터 종료 문구 제거 —
   2026-12-21 지시로 끄지 않음). 체크리스트 완료 항목 반영.
   남은 것은 DVD/블루레이 사용 여부와 실기 확인뿐이다.
+
+### v2.0.24 자막 추출 GPU(Vulkan) + 크롬 최소 볼륨 (2026-12-21)
+- 사용자 지시: "자막 추출에 gpu있으면 gpu 써야지 왜 cpu 쓰냐" +
+  "크롬 음소거를 하면 안나오니까 크롬 음소거를 하지 않고 크롬 소리를
+  줄이면 안되나?"
+- **방식 선택**: 공식 CUDA zip은 b5907 기준 735MB(cuBLAS 동봉)라
+  설치 파일/첫 다운로드 모두 과하다. 대신 whisper.cpp b5907을 공식
+  CPU zip과 같은 플래그(`GGML_BACKEND_DL=ON`, `GGML_CPU_ALL_VARIANTS=ON`,
+  `GGML_NATIVE=OFF`, shared)에 `GGML_VULKAN=ON`만 더해 직접 빌드했다.
+  빌드 도구(Vulkan SDK 1.4.370)는 VM에서 받아 해시 확인 후 PC
+  `D:\tmp\vulkansdk`에 풀어 썼고(시스템 설치 아님, PATH 항목은 정리),
+  런타임은 그래픽 드라이버의 `vulkan-1.dll`만으로 동작한다(CUDA
+  런타임 DLL 불필요, NVIDIA/AMD/Intel 공용). `ggml-vulkan.dll`
+  42,151,936B를 exe 옆에 동봉한다. ggml은 백엔드를 동적 로드하고
+  GPU가 없으면 whisper가 스스로 CPU로 폴백한다(`-ng`는 CPU 강제).
+- **설정/로그**: 설정 > 음성인식·번역 탭 "추출 장치" 자동(GPU 있으면
+  GPU)/GPU(실패하면 CPU 재시도)/CPU만, 기본 자동 (`whisperDevice`).
+  변환 로그에 장치 설정과 실제 사용 장치(GPU 이름 포함)/CPU 폴백
+  사유/완료 경과를 표시한다. GPU 시도가 실패하면 CPU로 한 번
+  재시도한다. CLI는 `--whisper-subtitle ... [auto|gpu|cpu]`.
+- **실측 (RTX 3090, 180초 한국어 음성, 8스레드)**: small GPU 4.26초
+  vs CPU 23.65초(5.6배), large-v3-turbo GPU 3.78초 vs CPU 82.17초
+  (21.7배). 첫 GPU 실행은 셰이더 컴파일로 약 14초 추가(small 첫
+  실행 18.66초). 자막 텍스트는 small 동일(타이밍 20ms 차이만),
+  large-v3-turbo는 GPU가 완전하고 CPU가 두 곳에서 단어를 빠뜨렸다.
+  ggml-vulkan.dll을 뺀 복사본에서 자동 모드가 CPU 폴백 로그와 함께
+  정상 완료하는 것도 확인했다. 하드웨어 디코딩(ffmpeg cuda, 106배속)
+  동시 실행 중에도 large-v3-turbo GPU 전사 4.57초로 충돌 없음.
+  추출 중 재생 조작(일시정지/탐색/배속/파일 교체)은 기존 비모달
+  구조 그대로 selftest에서 통과했다.
+- **크롬 최소 볼륨 실측**: 세션 0 임시 프로필에서 한국어 음성을
+  재생하며 버블 창 WS_VISIBLE 비트(자막 표시 중)를 0.2초 간격
+  150회 폴링했다. 볼륨 1/0.1/0.01/0.001/0.0001 모두 140/150 표시로
+  동일했고, 볼륨 0과 muted=true는 0/150이었다. 버블 창 존재 자체는
+  음소거에서도 생기므로 대리 지표로 못 쓴다(WS_VISIBLE이 지표).
+  UIA 트리에는 자막 텍스트가 노출되지 않았다.
+- **구현**: 크롬은 절대 음소거하지 않는다. 플레이어 소리 모드에서는
+  크롬 볼륨을 0.001(-60dB, 네이티브 소리 아래에서 안 들림)로 고정해
+  자막만 듣게 하고, 크롬 소리 모드에서도 사용자 볼륨 0/음소거 시
+  자막 켜진 동안은 0.001을 하한으로 유지한다. 자막 끄면 네이티브
+  모드 크롬 볼륨은 0. 메뉴/설정 라벨은 "플레이어에서 소리 (크롬은
+  최소 볼륨으로 자막만)". `/state`에 `chromeVolume` 진단 필드 추가.
+- 검증: 빌드 오류·경고 0, selftest 전부 PASS(장치 설정 왕복/-ng
+  명령/GPU 이름 파싱/최소 볼륨 단위 검사 포함). Setup.exe
+  105,828,596B(구 92,853,898B에서 +12,974,698B) + Setup.zip
+  104,855,453B, programs 수동 배포(EasyPlayer만), 라이브 200·크기·
+  해시 일치, 구버전 삭제. 설치·실기 확인(네이티브 소리 모드에서
+  자막 유지와 이중 소리 무음, GPU 추출 체감)은 사용자 몫이다.

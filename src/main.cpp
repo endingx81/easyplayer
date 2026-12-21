@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.23";
+static const wchar_t* kAppVersion = L"2.0.24";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -477,7 +477,7 @@ struct Settings {
     bool muted = false;
     int skipSec = 10;          // 5 / 10 / 30
     bool captionOn = true;     // Chrome live caption on/off (main-bar toggle)
-    int soundOutput = 0;       // 0 chrome audible, 1 native audible (chrome muted)
+    int soundOutput = 0;       // 0 chrome audible, 1 native audible (chrome at caption-minimum volume)
     bool ccOn = true;
     int fileAssoc = -1;        // legacy: -1 never chosen, 0 none, 1 some registered
     // 일반
@@ -522,6 +522,7 @@ struct Settings {
     // 음성인식 자막 생성 (whisper.cpp 로컬 엔진, stage 5)
     std::string whisperModel = "small";  // kWhisperModels id (default small)
     std::string whisperLang = "auto";    // "auto" or whisper code (ko/en/ja/...)
+    std::string whisperDevice = "auto";  // "auto" (GPU if present) / "gpu" / "cpu"
     bool whisperAutoTranslate = false;   // translate generated subs at once
     // 스킨·화면
     std::string theme = "dark";  // kThemes id, saved by name
@@ -632,6 +633,10 @@ static void LoadSettings() {
         g_set.whisperModel != "large-v3-turbo")
         g_set.whisperModel = "small";
     g_set.whisperLang = getS("whisperLang", "auto");
+    g_set.whisperDevice = getS("whisperDevice", "auto");
+    if (g_set.whisperDevice != "auto" && g_set.whisperDevice != "gpu" &&
+        g_set.whisperDevice != "cpu")
+        g_set.whisperDevice = "auto";
     g_set.whisperAutoTranslate = getB("whisperAutoTranslate", false);
     g_set.theme = kThemes[ThemeIndexFromName(getS("theme", "dark"))].id;
     g_themeIndex = ThemeIndexFromName(g_set.theme);  // applied at startup
@@ -730,6 +735,7 @@ static void SaveSettings() {
     s += "translateLang=" + g_set.translateLang + "\n";
     s += "whisperModel=" + g_set.whisperModel + "\n";
     s += "whisperLang=" + g_set.whisperLang + "\n";
+    s += "whisperDevice=" + g_set.whisperDevice + "\n";
     boolean("whisperAutoTranslate", g_set.whisperAutoTranslate);
     s += "theme=" + g_set.theme + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
@@ -990,7 +996,23 @@ static double g_abA = -1, g_abB = -1;
 static double g_pendingStartPos = -1;  // bookmark jump into another file
 static long long g_pendingChromeSyncMs = 0;  // sub-seek chrome resync due
 
-static bool ChromeMuted() { return g_set.soundOutput == 1; }
+// Chrome is never muted (muted media gets no live captions, user
+// 2026-12-21). When native (mpv) is the audible output, Chrome keeps
+// playing at this caption-minimum volume instead: 0.001 = -60dB,
+// inaudible under the native sound, while the caption engine still
+// hears the stream (measured 2026-12-21, see GEMINI.md).
+static const double kChromeCaptionVolume = 0.001;
+static bool ChromeMuted() { return false; }
+static double ChromeAudioVolume() {
+    if (g_set.soundOutput == 1)
+        return g_set.captionOn ? kChromeCaptionVolume : 0.0;
+    double v = g_set.muted ? 0.0 : g_set.volume;
+    // Even at user volume 0 / mute, keep the caption feed alive at
+    // the inaudible minimum while captions are on.
+    if (g_set.captionOn && v < kChromeCaptionVolume)
+        v = kChromeCaptionVolume;
+    return v;
+}
 extern std::atomic<bool> g_pendingStart;  // defined in playback/sync section
 
 // ---------- HTTP server (127.0.0.1, token) ----------
@@ -1333,7 +1355,7 @@ static void HandleConn(SOCKET s) {
             bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
             char j[256];
             snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
-                     pos, paused ? "false" : "true", g_set.muted ? 0.0 : g_set.volume,
+                     pos, paused ? "false" : "true", ChromeAudioVolume(),
                      ChromeMuted() ? "true" : "false", g_rate);
             BroadcastCmd(j);
         }
@@ -1374,13 +1396,14 @@ static void HandleConn(SOCKET s) {
             char b[1024];
             snprintf(b, sizeof b,
                      "{\"hasFile\":%s,\"chromeConnected\":%s,\"chromePos\":%.3f,\"chromePaused\":%s,"
-                     "\"chromeMuted\":%s,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
+                     "\"chromeMuted\":%s,\"chromeVolume\":%.4f,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
                      "\"captionOn\":%s,\"mpvMuted\":%s,"
                      "\"bubbleCount\":%d,\"bubbleAlpha\":%d,\"bubbleEx\":%lld,"
                      "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\",\"chromeVis\":\"%s\"}",
                      g_st.hasFile ? "true" : "false", g_st.chromeConnected ? "true" : "false",
                      g_st.chromePos, g_st.chromePaused ? "true" : "false",
-                     ChromeMuted() ? "true" : "false", g_set.volume, g_st.corrections,
+                     ChromeMuted() ? "true" : "false", ChromeAudioVolume(),
+                     g_set.volume, g_st.corrections,
                      g_mpv.GetDouble("time-pos", 0), g_mpv.GetFlag("pause", false) ? "true" : "false",
                      g_set.captionOn ? "true" : "false",
                      g_mpv.GetFlag("mute", false) ? "true" : "false",
@@ -3247,7 +3270,7 @@ static void SendLoadCmd(double pos, bool playing) {
     char j[256];
     snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
              ChromePosFor(pos), playing ? "true" : "false",
-             g_set.muted ? 0.0 : g_set.volume,
+             ChromeAudioVolume(),
              ChromeMuted() ? "true" : "false", g_rate);
     BroadcastCmd(j);
 }
@@ -4160,8 +4183,8 @@ static void ApplyVolume() {
     g_mpv.SetProp("volume", b);
     g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
     char j[160];
-    snprintf(j, sizeof j, "{\"cmd\":\"volume\",\"volume\":%.3f}",
-             g_set.muted ? 0.0 : g_set.volume);
+    snprintf(j, sizeof j, "{\"cmd\":\"volume\",\"volume\":%.4f}",
+             ChromeAudioVolume());
     BroadcastCmd(j);
     snprintf(j, sizeof j, "{\"cmd\":\"mute\",\"muted\":%s}",
              ChromeMuted() ? "true" : "false");
@@ -4173,6 +4196,7 @@ static void ApplyVolume() {
 // windows created later (first caption, new file, Chrome restart).
 static void ApplyCaptionToggleState(bool prevCaptionOn) {
     (void)prevCaptionOn;
+    ApplyVolume();  // native mode: Chrome volume 0 <-> caption minimum
     int acted = ApplyCaptionBubbleVisibility(true);
     CaptionToggleLog(std::string("caption toggle ") +
                      (g_set.captionOn ? "on: bubble shown" : "off: bubble hidden") +
@@ -6109,7 +6133,7 @@ static bool HasFileNow();  // fwd (menus section)
 // 2026-12-21; <stem>.smi, or <stem>.whisper.smi when <stem>.smi
 // already exists so a user subtitle is never overwritten) and applied
 // immediately. The whisper binaries (whisper-cli.exe + ggml/whisper
-// DLLs, official whisper-bin-x64.zip b5907, CPU build) ship beside
+// DLLs) ship beside
 // EasyPlayer.exe; the model is NOT in the installer and is downloaded
 // on first use to %LOCALAPPDATA%\EasyPlayer\models\ with size+SHA-256
 // verification. Models (2026-12-21, user asked for more choices):
@@ -6121,7 +6145,19 @@ static bool HasFileNow();  // fwd (menus section)
 // user PC (6C/12T, 8 threads): small transcribed clean ko/ja/en TTS
 // samples essentially perfectly with auto-detect p>0.99 at roughly
 // 4-5x realtime; base was also exact on clean speech and ~7x faster
-// than small. GPU (CUDA) builds are not bundled (700MB+), CPU only.
+// than small.
+// GPU (v2.0.24, user: "GPU 있으면 GPU 써야지"): official CUDA zips are
+// 735MB (b5907 win-cuda-12.4) because they bundle cuBLAS, so instead
+// whisper.cpp b5907 was built here with GGML_VULKAN=ON (same flags as
+// the official CPU zip + Vulkan backend DLL). ggml-vulkan.dll
+// (42,151,936B) ships beside the exe; at runtime it only needs the
+// GPU driver's vulkan-1.dll (NVIDIA/AMD/Intel), no CUDA runtime.
+// ggml loads backends dynamically and whisper falls back to CPU when
+// no GPU device is found; -ng forces CPU. Measured on RTX 3090,
+// 180s Korean speech, 8 threads: small GPU 4.26s vs CPU 23.65s,
+// large-v3-turbo GPU 3.78s vs CPU 82.17s (first GPU run adds ~14s
+// shader compile). Subtitle text was identical (small) / complete
+// where CPU dropped words (large-v3-turbo).
 struct WhisperModelSpec {
     const char* id;           // settings value
     const wchar_t* label;     // settings combo label
@@ -6205,7 +6241,7 @@ static bool WhisperModelDownloaded(const WhisperModelSpec& spec) {
 static std::wstring WhisperModelInfoText(const WhisperModelSpec& spec) {
     wchar_t speed[64];
     double realtime = spec.estFactor > 0 ? 1.0 / spec.estFactor : 0;
-    swprintf(speed, 64, L"예상 속도 약 %.1f배속 (CPU)", realtime);
+    swprintf(speed, 64, L"예상 속도 약 %.1f배속 (CPU 기준, GPU면 수 배 빠름)", realtime);
     std::wstring size = spec.size >= 1024LL * 1024 * 1024
         ? std::to_wstring(spec.size / (1024 * 1024)) + L"MB"
         : std::to_wstring(spec.size / (1000 * 1000)) + L"MB";
@@ -6256,6 +6292,35 @@ static bool ParseWhisperSegmentEnd(const std::string& line, double& endSec) {
         return false;
     endSec = h * 3600 + m * 60 + sec;
     return true;
+}
+// whisper backend log lines (v2.0.24 GPU): "whisper_backend_init_gpu:
+// found GPU device 0: Vulkan0 (type: 1, cnt: 0)", "...: no GPU found",
+// "ggml_vulkan: 0 = NVIDIA GeForce RTX 3090 (NVIDIA) | ...".
+static bool ParseWhisperGpuDevice(const std::string& line,
+                                  std::string& name) {
+    size_t p = line.find("ggml_vulkan: 0 = ");
+    if (p == std::string::npos) return false;
+    p += 17;
+    size_t e = line.find(" |", p);
+    name = line.substr(p, e == std::string::npos ? std::string::npos
+                                                 : e - p);
+    return !name.empty();
+}
+static std::wstring WhisperDeviceLabel(const std::string& setting) {
+    if (setting == "gpu") return L"GPU";
+    if (setting == "cpu") return L"CPU";
+    return L"자동 (GPU 있으면 GPU)";
+}
+// Transcription command. useGpu=false adds -ng (force CPU); with GPU
+// allowed, whisper itself falls back to CPU when no GPU is found.
+static std::wstring WhisperTranscribeCommand(
+    const std::wstring& modelPath, const std::wstring& wavPath,
+    const std::string& lang, const std::wstring& srtBase, int threads,
+    bool useGpu) {
+    return QuoteArg(WhisperExePath()) + L" -m " + QuoteArg(modelPath) +
+           L" -f " + QuoteArg(wavPath) + L" -l " + Utf8ToWide(lang) +
+           L" -osrt -of " + QuoteArg(srtBase) + L" -pp -sns -t " +
+           std::to_wstring(threads) + (useGpu ? L"" : L" -ng");
 }
 // <stem>.<ext> next to the media (ext from the subtitle format
 // setting, SMI by default); if that name is taken (existing user
@@ -6527,6 +6592,7 @@ struct WhisperJob {
     double durationSec = 0;     // for progress/estimate; 0 = unknown
     std::string modelId = "small";
     std::string langSetting = "auto";
+    std::string deviceSetting = "auto";  // auto/gpu/cpu (snapshot)
     std::string subFormat = "smi";  // snapshot of g_set.subFileFormat
     std::wstring outputOverride;  // CLI only; empty = naming rule
     int fileGen = 0;
@@ -6539,6 +6605,7 @@ struct WhisperJob {
     std::wstring message;
     std::wstring savedPath;
     std::string detectedLang;
+    std::wstring usedDevice;  // actual device, for log/summary
     int cueCount = 0;
     bool modelDownloaded = false;
 };
@@ -6764,92 +6831,140 @@ static bool RunWhisperJob(WhisperJob& job) {
 
     // 2) Transcribe. Progress from -pp callbacks and segment end times
     // (whichever is further), detected language from the log line.
+    // Device: auto/gpu lets whisper use the Vulkan GPU backend when a
+    // GPU is present (it falls back to CPU itself when none is found);
+    // cpu forces -ng. If a GPU attempt fails outright, retry once on
+    // CPU so extraction still completes (v2.0.24).
     std::string lang = WhisperLangCode(job.langSetting);
     job.detectedLang = lang == "auto" ? "" : lang;
     SYSTEM_INFO sysInfo{};
     GetSystemInfo(&sysInfo);
     int threads = std::clamp((int)sysInfo.dwNumberOfProcessors - 2, 2, 8);
+    bool wantGpu = job.deviceSetting != "cpu";
     WhisperProgress(job, recogFrom,
                     L"파일 처음부터 음성인식 시작… (모델 " +
                         Utf8ToWide(spec.id) + L", 음성 언어 " +
-                        WhisperLangLabel(job.langSetting) + L", CPU " +
-                        std::to_wstring(threads) +
-                        L"스레드, 긴 파일은 오래 걸릴 수 있습니다)");
-    std::wstring cmd = QuoteArg(WhisperExePath()) + L" -m " +
-                       QuoteArg(modelPath) + L" -f " + QuoteArg(wavPath) +
-                       L" -l " + Utf8ToWide(lang) + L" -osrt -of " +
-                       QuoteArg(srtBase) + L" -pp -sns -t " +
-                       std::to_wstring(threads);
-    WhisperLog(job, L"전사 시작: whisper " + Utf8ToWide(spec.id) +
-                        L", 언어 " + WhisperLangLabel(job.langSetting) +
-                        L", CPU " + std::to_wstring(threads) + L"스레드");
+                        WhisperLangLabel(job.langSetting) + L", 장치 " +
+                        WhisperDeviceLabel(job.deviceSetting) +
+                        L", 긴 파일은 오래 걸릴 수 있습니다)");
     long long recogStart = NowMs();
-    int bestPct = 0;
     int segCount = 0;
-    int lastSegLogPct = -10;
-    bool detectedLogged = false;
     std::string tail;
-    int code = RunCaptureProcess(
-        cmd, job.cancel,
-        [&](const std::string& line) {
-            std::string detected;
-            if (ParseWhisperDetectedLang(line, detected)) {
-                job.detectedLang = detected;
-                if (!detectedLogged) {
-                    detectedLogged = true;
-                    WhisperLog(job, L"언어 자동인식 결과: " +
-                                        LangLabelForTarget(
-                                            detected == "zh" ? "zh-CN"
-                                                             : detected) +
-                                        L" (" + Utf8ToWide(detected) +
-                                        L")");
-                }
-            }
-            int pct = -1;
-            if (ParseWhisperProgress(line, pct))
-                bestPct = std::max(bestPct, pct);
-            double endSec = 0;
-            bool isSegment = ParseWhisperSegmentEnd(line, endSec);
-            if (isSegment) {
-                segCount++;
-                if (job.durationSec > 0)
-                    bestPct = std::max(
-                        bestPct, (int)(endSec * 100 / job.durationSec));
-                int segPct = job.durationSec > 0
-                                 ? (int)(endSec * 100 / job.durationSec)
-                                 : segCount;
-                if (segPct >= lastSegLogPct + 10 || segCount == 1) {
-                    lastSegLogPct = segPct;
+    int code = 1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool useGpu = wantGpu && attempt == 0;
+        if (attempt > 0) {
+            DeleteFileW(srtPath.c_str());
+            WhisperLog(job, L"GPU 전사에 실패해 CPU로 다시 시도합니다.");
+        }
+        std::wstring cmd = WhisperTranscribeCommand(
+            modelPath, wavPath, lang, srtBase, threads, useGpu);
+        WhisperLog(job, L"전사 시작: whisper " + Utf8ToWide(spec.id) +
+                            L", 언어 " + WhisperLangLabel(job.langSetting) +
+                            L", 장치 설정 " +
+                            WhisperDeviceLabel(job.deviceSetting) +
+                            (useGpu ? L" (GPU 사용 시도)"
+                                    : L" (CPU " +
+                                          std::to_wstring(threads) +
+                                          L"스레드)"));
+        int bestPct = 0;
+        segCount = 0;
+        int lastSegLogPct = -10;
+        bool detectedLogged = false;
+        bool deviceLogged = false;
+        std::string gpuName;
+        tail.clear();
+        code = RunCaptureProcess(
+            cmd, job.cancel,
+            [&](const std::string& line) {
+                std::string name;
+                if (ParseWhisperGpuDevice(line, name) && gpuName.empty())
+                    gpuName = name;
+                if (!deviceLogged &&
+                    line.find("found GPU device") != std::string::npos) {
+                    deviceLogged = true;
+                    job.usedDevice =
+                        L"GPU" + (gpuName.empty()
+                                      ? std::wstring()
+                                      : L" (" + Utf8ToWide(gpuName) + L")");
+                    WhisperLog(job, L"사용 장치: " + job.usedDevice +
+                                        L" (Vulkan)");
+                } else if (!deviceLogged &&
+                           line.find("no GPU found") !=
+                               std::string::npos) {
+                    deviceLogged = true;
+                    job.usedDevice = L"CPU";
                     WhisperLog(job,
-                               L"전사 진행: 영상 " +
-                                   Utf8ToWide(FmtTime(endSec)) +
-                                   (job.durationSec > 0
-                                        ? L" / " +
-                                              Utf8ToWide(FmtTime(
-                                                  job.durationSec)) +
-                                              L" (" +
-                                              std::to_wstring(
-                                                  std::clamp(segPct, 0,
-                                                             100)) +
-                                              L"%)"
-                                        : std::wstring()) +
-                                   L", 자막 " +
-                                   std::to_wstring(segCount) +
-                                   L"줄 생성됨");
+                               useGpu ? L"사용 장치: CPU (GPU를 찾지 못해 "
+                                        L"자동 폴백, " +
+                                            std::to_wstring(threads) +
+                                            L"스레드)"
+                                      : L"사용 장치: CPU (" +
+                                            std::to_wstring(threads) +
+                                            L"스레드)");
                 }
-            }
-            if (pct >= 0 || endSec > 0) {
-                long long elapsed = (NowMs() - recogStart) / 1000;
-                std::wstring text = L"파일 처음부터 음성인식 중… " +
-                                    std::to_wstring(bestPct) + L"%";
-                if (endSec > 0)
-                    text += L" (영상 " +
-                            Utf8ToWide(FmtTime(endSec)) + L" 지점)";
-                text += L", 경과 " + Utf8ToWide(FmtTime((double)elapsed));
-                phase(recogFrom, 100)(std::clamp(bestPct, 0, 100), text);
-            }
-        },
-        &tail);
+                std::string detected;
+                if (ParseWhisperDetectedLang(line, detected)) {
+                    job.detectedLang = detected;
+                    if (!detectedLogged) {
+                        detectedLogged = true;
+                        WhisperLog(job, L"언어 자동인식 결과: " +
+                                            LangLabelForTarget(
+                                                detected == "zh" ? "zh-CN"
+                                                                 : detected) +
+                                            L" (" + Utf8ToWide(detected) +
+                                            L")");
+                    }
+                }
+                int pct = -1;
+                if (ParseWhisperProgress(line, pct))
+                    bestPct = std::max(bestPct, pct);
+                double endSec = 0;
+                bool isSegment = ParseWhisperSegmentEnd(line, endSec);
+                if (isSegment) {
+                    segCount++;
+                    if (job.durationSec > 0)
+                        bestPct = std::max(
+                            bestPct, (int)(endSec * 100 / job.durationSec));
+                    int segPct = job.durationSec > 0
+                                     ? (int)(endSec * 100 / job.durationSec)
+                                     : segCount;
+                    if (segPct >= lastSegLogPct + 10 || segCount == 1) {
+                        lastSegLogPct = segPct;
+                        WhisperLog(job,
+                                   L"전사 진행: 영상 " +
+                                       Utf8ToWide(FmtTime(endSec)) +
+                                       (job.durationSec > 0
+                                            ? L" / " +
+                                                  Utf8ToWide(FmtTime(
+                                                      job.durationSec)) +
+                                                  L" (" +
+                                                  std::to_wstring(
+                                                      std::clamp(segPct, 0,
+                                                                 100)) +
+                                                  L"%)"
+                                            : std::wstring()) +
+                                       L", 자막 " +
+                                       std::to_wstring(segCount) +
+                                       L"줄 생성됨");
+                    }
+                }
+                if (pct >= 0 || endSec > 0) {
+                    long long elapsed = (NowMs() - recogStart) / 1000;
+                    std::wstring text = L"파일 처음부터 음성인식 중… " +
+                                        std::to_wstring(bestPct) + L"%";
+                    if (endSec > 0)
+                        text += L" (영상 " +
+                                Utf8ToWide(FmtTime(endSec)) + L" 지점)";
+                    text += L", 경과 " + Utf8ToWide(FmtTime((double)elapsed));
+                    phase(recogFrom, 100)(std::clamp(bestPct, 0, 100), text);
+                }
+            },
+            &tail);
+        if (code == -1 || job.cancel) break;
+        if (code == 0 && FileExists(srtPath)) break;
+        if (!useGpu) break;  // CPU attempt failed: no further fallback
+    }
     if (code == -1 || job.cancel) {
         cleanup();
         job.state = 2;
@@ -6866,7 +6981,10 @@ static bool RunWhisperJob(WhisperJob& job) {
         return false;
     }
     WhisperLog(job, L"전사 완료: 자막 " + std::to_wstring(segCount) +
-                        L"줄, 경과 " +
+                        L"줄, 사용 장치 " +
+                        (job.usedDevice.empty() ? std::wstring(L"CPU")
+                                                : job.usedDevice) +
+                        L", 경과 " +
                         Utf8ToWide(FmtTime(
                             (double)(NowMs() - recogStart) / 1000.0)));
 
@@ -7172,6 +7290,7 @@ static void StartWhisperForFiles(HWND owner,
     }
     std::string modelId = g_set.whisperModel;
     std::string langSetting = g_set.whisperLang;
+    std::string deviceSetting = g_set.whisperDevice;
     std::string subFormat = g_set.subFileFormat;
     const WhisperModelSpec& spec = WhisperModelById(modelId);
     bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
@@ -7200,7 +7319,8 @@ static void StartWhisperForFiles(HWND owner,
                L"지금 재생 중인 위치·소리와는 무관하고, 재생/일시정지/"
                L"탐색/파일 교체/설정을 해도 추출은 그대로 진행됩니다.\n"
                L"음성 언어: " +
-               WhisperLangLabel(langSetting) + L" · 모델: " +
+               WhisperLangLabel(langSetting) + L" · 장치: " +
+               WhisperDeviceLabel(deviceSetting) + L" · 모델: " +
                Utf8ToWide(spec.id) + L" · 파일 " +
                std::to_wstring(files.size()) + L"개";
     if (needDownload)
@@ -7265,12 +7385,13 @@ static void StartWhisperForFiles(HWND owner,
     WhisperUiLog(*ui, L"변환 시작: 파일 " +
                           std::to_wstring(files.size()) + L"개, 모델 " +
                           Utf8ToWide(spec.id) + L", 음성 언어 " +
-                          WhisperLangLabel(langSetting));
+                          WhisperLangLabel(langSetting) + L", 장치 " +
+                          WhisperDeviceLabel(deviceSetting));
     for (size_t i = 0; i < files.size(); i++)
         WhisperUiLog(*ui, L"대기 " + std::to_wstring(i + 1) + L"/" +
                               std::to_wstring(files.size()) + L": " +
                               files[i]);
-    ui->worker = std::thread([ui, files, modelId, langSetting, subFormat,
+    ui->worker = std::thread([ui, files, modelId, langSetting, deviceSetting, subFormat,
                               playingPath, playingAudioFfIndex,
                               playingDuration]() {
         auto samePath = [](const std::wstring& a, const std::wstring& b) {
@@ -7288,6 +7409,7 @@ static void StartWhisperForFiles(HWND owner,
             job->mediaPath = files[i];
             job->modelId = modelId;
             job->langSetting = langSetting;
+            job->deviceSetting = deviceSetting;
             job->subFormat = subFormat;
             bool isPlaying = samePath(files[i], playingPath);
             job->audioFfIndex = isPlaying ? playingAudioFfIndex : -1;
@@ -9138,7 +9260,7 @@ static HMENU BuildVideoMenu() {
 static HMENU BuildSoundOutputMenu() {
     static const wchar_t* labels[] = {
         L"크롬에서 소리 (자막이 확실히 들음)",
-        L"플레이어에서 소리 (크롬 음소거)"};
+        L"플레이어에서 소리 (크롬은 최소 볼륨으로 자막만)"};
     HMENU m = CreatePopupMenu();
     for (int i = 0; i < 2; i++)
         AppendMenuW(m, MF_STRING | (g_set.soundOutput == i ? MF_CHECKED : 0),
@@ -9891,7 +10013,7 @@ enum {
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
     SID_WHISPER_GENERATE, SID_SUB_FORMAT,
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
-    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_PICK
+    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_PICK, SID_WHISPER_DEVICE
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -9925,6 +10047,7 @@ struct SetCtls {
     HWND captionToggle = nullptr, translateToggle = nullptr;
     HWND captionLang = nullptr, translateLang = nullptr;
     HWND whisperModel = nullptr, whisperLang = nullptr;
+    HWND whisperDevice = nullptr;
     HWND whisperModelInfo = nullptr;
     HWND whisperAutoTr = nullptr, whisperBtn = nullptr;
     HWND assocVideo[18] = {};
@@ -10100,6 +10223,8 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
                 ? "auto"
                 : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
                       .targetCode;
+        int devSel = CtlSel(g_ctl.whisperDevice, 0);
+        d.whisperDevice = devSel == 1 ? "gpu" : (devSel == 2 ? "cpu" : "auto");
         d.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
     }
     int themeSel = CtlSel(g_ctl.theme, ThemeIndexFromName(d.theme));
@@ -10139,6 +10264,7 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(defaultRate);
     KEEP_LIVE(whisperModel);
     KEEP_LIVE(whisperLang);
+    KEEP_LIVE(whisperDevice);
     KEEP_LIVE(subFileFormat);
     KEEP_LIVE(repeatMode);
     KEEP_LIVE(shuffle);
@@ -10397,7 +10523,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             int y = 44;
             g_ctl.sound = combo(3, L"소리 출력:", y,
                 {L"크롬에서 소리 (자막이 확실히 들음)",
-                 L"플레이어에서 소리 (크롬 음소거)"},
+                 L"플레이어에서 소리 (크롬은 최소 볼륨으로 자막만)"},
                 g_set.soundOutput, SID_SOUND);
             y += 44;
             g_ctl.loudnorm = check(3,
@@ -10417,7 +10543,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_set.channelMix, SID_CHANNEL);
             y += 44;
             note(3, L"양수면 소리가 영상보다 늦게, 음수면 먼저 나옵니다. "
-                    L"크롬 소리와 플레이어 소리 모두에 적용됩니다. "
+                    L"플레이어 소리 모드에서도 크롬은 음소거하지 않고 "
+                    L"안 들리는 최소 볼륨(0.1%)으로 자막만 듣습니다. "
                     L"정규화를 끄면 조용한 파일은 실시간 자막이 못 들을 "
                     L"수 있습니다.", y, 56);
         }
@@ -10488,11 +10615,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             int y = 44;
             g_ctl.captionToggle = check(5, L"크롬 실시간 자막 켜기", y,
                                         g_set.captionOn, SID_CAPTION_TOGGLE);
-            y += 32;
+            y += 28;
             g_ctl.translateToggle = check(5, L"실시간 번역 켜기", y,
                                           g_set.translateOn,
                                           SID_TRANSLATE_TOGGLE);
-            y += 36;
+            y += 32;
             std::vector<const wchar_t*> langs;
             int capSel = 0, trSel = 0;
             for (int i = 0; i < kLangCount; i++) {
@@ -10504,24 +10631,24 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             }
             g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, langs, capSel,
                                       SID_CAPTION_LANG);
-            y += 36;
+            y += 32;
             g_ctl.translateLang = combo(5, L"크롬 자막 번역 대상:", y, langs,
                                         trSel, SID_TRANSLATE_LANG);
-            y += 40;
+            y += 34;
             g_setCaption = button(5, L"크롬 자막 설정 열기", IX, y, 220,
                                   SID_CAPTION);
-            y += 40;
+            y += 36;
             note(5, L"언어를 바꾸면 크롬 설정을 실제로 바꿉니다. 처음 쓰는 "
                     L"언어는 크롬이 언어 팩을 내려받는 동안 자막이 늦게 "
                     L"나올 수 있습니다. 메인 바 '번역' 버튼과 같은 "
                     L"켜기/끄기입니다.", y, 36);
-            y += 44;
+            y += 40;
             // 음성인식 자막 생성 (whisper.cpp, stage 5)
             note(5, L"영상 자막 추출: 파일 처음부터 끝까지 인식합니다. "
                     L"재생 위치와 무관하고 음성 언어 기본값은 자동인식"
                     L"입니다 (위 크롬 자막 언어와 별개).",
                  y, 36);
-            y += 50;
+            y += 44;
             {
                 // Downloaded models are marked in the list itself.
                 static std::wstring modelLabels[kWhisperModelCount];
@@ -10542,7 +10669,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     WhisperModelInfoText(kWhisperModels[modelSel]).c_str(),
                     0, IX, y + 36, IW, 34, 0);
             }
-            y += 76;
+            y += 70;
             {
                 std::vector<const wchar_t*> wlangs;
                 wlangs.push_back(L"자동인식 (기본값)");
@@ -10557,7 +10684,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_ctl.whisperLang = combo(5, L"추출 음성 언어:", y, wlangs,
                                           langSel, SID_WHISPER_LANG);
             }
-            y += 36;
+            y += 34;
+            g_ctl.whisperDevice = combo(5, L"추출 장치:", y,
+                {L"자동 (GPU 있으면 GPU, 없으면 CPU)",
+                 L"GPU (실패하면 CPU로 재시도)", L"CPU만"},
+                g_set.whisperDevice == "gpu" ? 1
+                    : (g_set.whisperDevice == "cpu" ? 2 : 0),
+                SID_WHISPER_DEVICE);
+            y += 34;
             g_ctl.whisperAutoTr = check(
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
                 g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
@@ -11813,7 +11947,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.23", std::wstring(kAppVersion) == L"2.0.23",
+    all &= check("version is 2.0.24", std::wstring(kAppVersion) == L"2.0.24",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -12277,9 +12411,25 @@ static int RunSelfTest(const std::wstring& file) {
             WhisperLangCode("zh-CN") == "zh" &&
             WhisperLangCode("xx") == "auto" &&
             Settings().whisperLang == "auto" &&  // default: auto-recognize
+            Settings().whisperDevice == "auto" &&  // default: GPU if present
+            WhisperTranscribeCommand(L"m.bin", L"a.wav", "auto", L"out",
+                                     8, true)
+                    .find(L" -ng") == std::wstring::npos &&
+            WhisperTranscribeCommand(L"m.bin", L"a.wav", "auto", L"out",
+                                     8, false)
+                    .find(L" -ng") != std::wstring::npos &&
             WhisperLangLabel("auto").find(L"자동인식") !=
                 std::wstring::npos &&
             WhisperLangLabel("ja") == L"일본어";
+        {
+            std::string gpuName;
+            modelOk = modelOk &&
+                ParseWhisperGpuDevice(
+                    "ggml_vulkan: 0 = NVIDIA GeForce RTX 3090 (NVIDIA) | uma: 0",
+                    gpuName) &&
+                gpuName == "NVIDIA GeForce RTX 3090 (NVIDIA)" &&
+                !ParseWhisperGpuDevice("no GPU found", gpuName);
+        }
         // Whole-file extraction command: no -ss/-t (playback position
         // must not matter), selected track mapped, 16kHz mono.
         {
@@ -12367,6 +12517,7 @@ static int RunSelfTest(const std::wstring& file) {
         // settings roundtrip for the whisper fields
         g_set.whisperModel = "large-v3-turbo";
         g_set.whisperLang = "ja";
+        g_set.whisperDevice = "gpu";
         g_set.whisperAutoTranslate = true;
         g_set.subFileFormat = "srt";
         SaveSettings();
@@ -12374,6 +12525,7 @@ static int RunSelfTest(const std::wstring& file) {
         LoadSettings();
         bool settingsOk = g_set.whisperModel == "large-v3-turbo" &&
                           g_set.whisperLang == "ja" &&
+                          g_set.whisperDevice == "gpu" &&
                           g_set.whisperAutoTranslate &&
                           g_set.subFileFormat == "srt";
         g_set = Settings();
@@ -13228,6 +13380,24 @@ static int RunSelfTest(const std::wstring& file) {
         all &= check("caption pref stays on when toggle off", prefArmed);
         all &= check("sound routing independent of caption toggle",
                      mutedOff && mutedOn);
+        // Chrome never muted; native mode keeps caption-minimum volume.
+        {
+            Settings keep = g_set;
+            g_set.soundOutput = 1; g_set.captionOn = true;
+            g_set.muted = true; g_set.volume = 0.8;
+            bool nativeMin = !ChromeMuted() &&
+                std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
+            g_set.captionOn = false;
+            bool nativeOff = ChromeAudioVolume() == 0.0;
+            g_set.soundOutput = 0; g_set.captionOn = true;
+            bool chromeFloor =
+                std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
+            g_set.muted = false;
+            bool chromeVol = std::fabs(ChromeAudioVolume() - 0.8) < 1e-9;
+            g_set = keep;
+            all &= check("chrome caption-minimum volume (never muted)",
+                         nativeMin && nativeOff && chromeFloor && chromeVol);
+        }
         // Bubble identification + hide/show on a fake bubble window
         // (measured identity: Chrome_WidgetWin_1, title 실시간 자막,
         // same process as the ghost window, topmost, no caption).
@@ -13328,6 +13498,8 @@ static int RunSelfTest(const std::wstring& file) {
                 g_ctl.whisperLang &&
                 SendMessageW(g_ctl.whisperLang, CB_GETCOUNT, 0, 0) ==
                     kLangCount + 1 &&
+                g_ctl.whisperDevice &&
+                SendMessageW(g_ctl.whisperDevice, CB_GETCOUNT, 0, 0) == 3 &&
                 g_ctl.whisperAutoTr != nullptr &&
                 g_ctl.whisperBtn != nullptr &&
                 g_ctl.whisperModelInfo != nullptr &&
@@ -13862,7 +14034,7 @@ static int RunTranslateSubtitleCli(const std::wstring& input,
 }
 
 // Headless whisper subtitle generation (verification / scripting):
-//   EasyPlayer.exe --whisper-subtitle <media> [output.smi] [lang] [model]
+//   EasyPlayer.exe --whisper-subtitle <media> [output.smi] [lang] [model] [auto|gpu|cpu]
 // Lang defaults to the saved setting ("auto" = detect), model to the
 // saved model; the model is downloaded on first use exactly like the
 // GUI path. Output defaults to the naming rule in the saved subtitle
@@ -13883,12 +14055,14 @@ static double ProbeDurationSec(const std::wstring& mediaPath) {
 static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
                                  const std::wstring& output,
                                  const std::string& langArg,
-                                 const std::string& modelArg) {
+                                 const std::string& modelArg,
+                                 const std::string& deviceArg = "") {
     WhisperJob job;
     job.mediaPath = mediaPath;
     job.outputOverride = output;
     job.langSetting = langArg.empty() ? g_set.whisperLang : langArg;
     job.modelId = modelArg.empty() ? g_set.whisperModel : modelArg;
+    job.deviceSetting = deviceArg.empty() ? g_set.whisperDevice : deviceArg;
     job.subFormat = g_set.subFileFormat;
     job.durationSec = ProbeDurationSec(mediaPath);
     ConsoleLine(L"음성인식 자막 생성 시작: " + mediaPath + L" (모델 " +
@@ -14204,7 +14378,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
             while (i + 1 < argc && translateArgs.size() < 4)
                 translateArgs.push_back(argv[++i]);
         } else if (a == L"--whisper-subtitle") {
-            while (i + 1 < argc && whisperArgs.size() < 4)
+            while (i + 1 < argc && whisperArgs.size() < 5)
                 whisperArgs.push_back(argv[++i]);
         } else if (a == L"--batch-translate-subtitles") {
             while (i + 1 < argc) batchArgs.push_back(argv[++i]);
@@ -14224,7 +14398,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
             whisperArgs[0],
             whisperArgs.size() > 1 ? whisperArgs[1] : L"",
             whisperArgs.size() > 2 ? WideToUtf8(whisperArgs[2]) : "",
-            whisperArgs.size() > 3 ? WideToUtf8(whisperArgs[3]) : "");
+            whisperArgs.size() > 3 ? WideToUtf8(whisperArgs[3]) : "",
+            whisperArgs.size() > 4 ? WideToUtf8(whisperArgs[4]) : "");
     if (!batchArgs.empty()) return RunBatchTranslateCli(batchArgs);
     if (saveArgs.size() >= 2)
         return RunSaveSubtitleCli(
