@@ -1237,3 +1237,46 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   소스에서 수집해 미빌드 버전까지 올릴 위험이 있어 쓰지 않음), 카드
   v2.0.30·versions.json 해시/크기 일치, 라이브 200·크기 일치, 구버전
   서버 파일 삭제(없는 경로는 index 폴백 HTML이 응답함). 설치는 하지 않았다.
+
+### v2.0.31 아이콘 세트 4종 교체 (2026-12-21)
+- 사용자 지시: "아이콘 디자인 니가 그린게 너무 구려 남이 그린거 찾아서
+  적용해" + "스킵도 버려야지" + "스킨에도 여러개 추가해줘 다른 아이콘
+  세트로". Muse가 직접 그린 벡터 아이콘(<< >> 스킵 포함)을 전부 버리고
+  오픈소스 아이콘 세트 4종을 공식 SVG 그대로 적용했다. 모양을 로컬에서
+  다시 그리거나 손대지 말 것.
+- **세트 4종** (전부 상업적 사용·재배포 가능, 고지 전문은 설치 폴더
+  `LICENSE-icons.txt`, 설정 > 정보에도 요약):
+  - Lucide (ISC, Feather 유래 글리프는 MIT) commit 800d7ece — 기본값.
+    folder-open/play/pause/rewind/fast-forward/gauge/audio-lines/
+    captions/languages/list-video/volume-2/volume-x/download/
+    maximize/settings.
+  - Tabler (MIT) commit 73028c74, outline. player-skip-back/forward,
+    waveform, subtitles, language, playlist 등.
+  - Fluent UI System Icons (MIT, Microsoft) commit acc9fdaa, 24px
+    regular. closed_caption, translate, text_bullet_list_ltr 등.
+  - Phosphor (MIT) regular. closed-captioning, playlist,
+    speaker-high/slash, corners-out, gear 등.
+- **결합 방식**: 색상 테마(스킨 6종)와 아이콘 세트를 따로 고른다.
+  설정 > 스킨·화면의 "아이콘 세트" 콤보(테마와 같은 미리보기/취소
+  복원/확인 저장 계약)와 우클릭 > 스킨 > 아이콘 세트 하위 메뉴(즉시
+  적용+저장). 설정 키 `iconSet` (lucide/tabler/fluent/phosphor).
+- **렌더링**: SVG 경로 데이터를 임베드해 GDI+ 안티앨리어싱으로 그린다
+  (스트로크 세트는 24 그리드·선 굵기 2·라운드 캡/조인, 필 세트는
+  경로 채우기). DPI별 선명, 호버/눌림/비활성/토글 색상은 스킨 전경색
+  그대로. 속도(gauge)/CC/번역 버튼은 아이콘+글자 조합으로 넓혔다
+  (68/64/64). 재생목록 현재 곡 마커도 같은 세트 재생 아이콘.
+  메뉴는 텍스트+체크 방식이라 메뉴 아이콘은 없고, 창/트레이/앱
+  아이콘은 Lucide monitor-play 기반 새 아이콘(16/24px는 단순화한
+  play+자막 바)으로 교체했다.
+- **검증**: 빌드 오류·경고 0, selftest 59개 전부 PASS(신규: 4세트×
+  15글리프×DPI 96/144/192 잉크 박스, 메뉴 전환 즉시 적용+저장,
+  설정 콤보 미리보기/취소/확인 저장·복원, iconSet 라운드트립).
+  캡처: `D:\tmp\easyplayer_icon_sets.bmp`(4세트×15, 다크/라이트),
+  `D:\tmp\easyplayer_design_bar_set_<세트>.bmp`(세트별 메인 바),
+  스킨 6종 `D:\tmp\easyplayer_design_bar_<스킨>.bmp`. 캡처를 눈으로
+  확인해 SVG 호(arc) 각도 계산 오류(Tabler 볼륨/게이지, Phosphor
+  기어/번역 깨짐)를 잡아 고쳤다. 실제 화면 확인은 사용자 몫.
+- 배포: Setup.exe 106,721,496B + Setup.zip 105,748,550B(dist 2개만),
+  programs 수동 배포(EasyPlayer만), 카드 v2.0.31·아이콘 이미지 교체·
+  versions.json 해시/크기 일치, 라이브 200·크기 일치, 구버전 서버
+  파일 삭제. 설치는 하지 않았다.
