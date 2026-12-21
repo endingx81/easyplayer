@@ -18,6 +18,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
+#include <sddl.h>    // ConvertSidToStringSidW (UserChoice hash)
+#include <bcrypt.h>  // MD5 for the UserChoice hash
 #include <winhttp.h>
 #include <algorithm>
 #include <atomic>
@@ -46,6 +48,8 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
 
 // GDI+ lifetime for the Lucide icon renderer (v2.0.31). Constructed
 // in wWinMain before the GUI/selftest paths; no GDI+ object outlives
@@ -63,7 +67,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.35";
+static const wchar_t* kAppVersion = L"2.0.36";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -1559,6 +1563,9 @@ struct Settings {
     int subFontSize = 55;      // mpv sub-font-size
     int subPos = 100;          // mpv sub-pos (100 = bottom)
     int subColor = 0;          // index into kSubColors
+    bool subBackOn = false;    // subtitle background box (v2.0.36)
+    int subBackColor = 0;      // index into kSubBackColors
+    int subBackOpacity = 60;   // background opacity percent 0..100
     int subDelayMs = 0;        // mpv sub-delay
     std::string subTranslateSource = "auto";  // subtitle file translation source ("auto" or lang code)
     std::string subFileFormat = "smi";  // generated/translated subtitle file: "smi" (default, user) / "srt"
@@ -1668,6 +1675,9 @@ static void LoadSettings() {
     g_set.subFontSize = std::clamp(getI("subFontSize", 55), 20, 100);
     g_set.subPos = std::clamp(getI("subPos", 100), 50, 110);
     g_set.subColor = std::clamp(getI("subColor", 0), 0, 3);
+    g_set.subBackOn = getB("subBackOn", false);
+    g_set.subBackColor = std::clamp(getI("subBackColor", 0), 0, 3);
+    g_set.subBackOpacity = std::clamp(getI("subBackOpacity", 60), 0, 100);
     g_set.subDelayMs = std::clamp(getI("subDelayMs", 0), -kSubDelayLimitMs,
                                   kSubDelayLimitMs);
     g_set.subTranslateSource = getS("subTranslateSource", "auto");
@@ -1783,6 +1793,9 @@ static void SaveSettings() {
     integer("subFontSize", g_set.subFontSize);
     integer("subPos", g_set.subPos);
     integer("subColor", g_set.subColor);
+    boolean("subBackOn", g_set.subBackOn);
+    integer("subBackColor", g_set.subBackColor);
+    integer("subBackOpacity", g_set.subBackOpacity);
     integer("subDelayMs", g_set.subDelayMs);
     s += "subTranslateSource=" + g_set.subTranslateSource + "\n";
     s += "subFileFormat=" + g_set.subFileFormat + "\n";
@@ -1857,6 +1870,29 @@ static const SubColorOption kSubColors[] = {
     {L"하늘색", "#7FD4FF"},
     {L"초록색", "#7DFF8A"},
 };
+// Subtitle background box colors (v2.0.36, user request). mpv takes
+// sub-border-style=background-box plus sub-back-color as #AARRGGBB;
+// the alpha byte comes from the opacity setting.
+struct SubBackColorOption {
+    const wchar_t* label;
+    const char* rgb;  // RRGGBB
+};
+static const SubBackColorOption kSubBackColors[] = {
+    {L"검정", "000000"},
+    {L"흰색", "FFFFFF"},
+    {L"회색", "333333"},
+    {L"파랑", "0B3D91"},
+};
+static const int kSubBackColorCount =
+    (int)(sizeof(kSubBackColors) / sizeof(kSubBackColors[0]));
+static std::string SubBackColorValue(int colorIdx, int opacityPct) {
+    int idx = std::clamp(colorIdx, 0, kSubBackColorCount - 1);
+    int alpha = (int)std::lround(
+        std::clamp(opacityPct, 0, 100) * 255.0 / 100.0);
+    char b[16];
+    snprintf(b, sizeof b, "#%02X%s", alpha, kSubBackColors[idx].rgb);
+    return b;
+}
 
 // File types offered in the association tabs (also used to detect
 // audio-only playback for the music display).
@@ -4046,11 +4082,31 @@ static bool EnsureChromeForCaptions() {
 // Never registered during install or on first launch. easyinstall calls
 // "<exe> --register" during install; that is a no-op. Registration
 // happens only when the user checks extensions in the 동영상/음악 파일
-// 연결 settings tabs and presses 확인. Only EasyPlayer's own ProgIDs
-// (EasyPlayer.Video / EasyPlayer.Audio) and their OpenWithProgids entries
-// are written/removed; the user's default program (UserChoice) and other
-// programs' entries are never touched. Checked state in settings is read
-// back from the registry, so it always shows the real registration.
+// 연결 settings tabs and presses 확인/적용.
+//
+// Windows 11 method (v2.0.36, user request; same approach as the
+// user's EasyZip/EasyPic): OpenWithProgids alone only puts the app
+// in the "연결 프로그램" list -- it never becomes the default, which
+// is why the old registration "did not connect". A checked
+// extension now gets the full Windows 11 registration:
+//   1. ProgID (EasyPlayer.Video / EasyPlayer.Audio) with
+//      FriendlyTypeName/EditFlags/DefaultIcon/shell open command.
+//   2. Capabilities (Software\EasyPlayer\Capabilities\
+//      FileAssociations) + RegisteredApplications, so the app
+//      appears in 설정 > 기본 앱 (deep link
+//      ms-settings:defaultapps?registeredAppUser=EasyPlayer).
+//   3. UserChoice ProgId + matching Hash under Explorer\FileExts,
+//      so Windows accepts EasyPlayer as the actual default at
+//      once. The hash algorithm is the reverse-engineered
+//      Windows 10/11 one documented by Mozilla
+//      (WindowsUserChoice.cpp) / PS-SFTA / SetUserFTA, ported
+//      from EasyZip's UserChoiceHash: MD5 over the lowercase
+//      UTF-16 string ext+SID+ProgId+key-write-time(minute)+
+//      "User Choice set via Windows User Experience {D18B6DD5-…}",
+//      scrambled by two 32-bit mixers, XORed, Base64.
+// Unchecking removes only EasyPlayer's own entries; a UserChoice
+// pointing at another program is never touched (it is only
+// deleted when it points at EasyPlayer, so Windows falls back).
 static const wchar_t* kVideoProgId = L"EasyPlayer.Video";
 static const wchar_t* kAudioProgId = L"EasyPlayer.Audio";
 static void RegSetString(const std::wstring& key, const wchar_t* name,
@@ -4062,6 +4118,38 @@ static void RegSetString(const std::wstring& key, const wchar_t* name,
                        (DWORD)((val.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(h);
     }
+}
+static void RegSetDword(const std::wstring& key, const wchar_t* name,
+                        DWORD val) {
+    HKEY h = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &h, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(h, name, 0, REG_DWORD, (const BYTE*)&val,
+                       sizeof(DWORD));
+        RegCloseKey(h);
+    }
+}
+static void RegDeleteValueIn(const std::wstring& key, const wchar_t* name) {
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_SET_VALUE,
+                      &h) == ERROR_SUCCESS) {
+        RegDeleteValueW(h, name);
+        RegCloseKey(h);
+    }
+}
+static bool ReadRegString(const std::wstring& key, const wchar_t* name,
+                          std::wstring& out) {
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, KEY_READ, &h) !=
+        ERROR_SUCCESS)
+        return false;
+    wchar_t buf[512] = {};
+    DWORD sz = sizeof buf;
+    LONG r = RegQueryValueExW(h, name, nullptr, nullptr, (BYTE*)buf, &sz);
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS) return false;
+    out = buf;
+    return true;
 }
 static bool IsAssocRegistered(const wchar_t* ext, const wchar_t* progId) {
     HKEY h = nullptr;
@@ -4075,21 +4163,307 @@ static bool IsAssocRegistered(const wchar_t* ext, const wchar_t* progId) {
     RegCloseKey(h);
     return r == ERROR_SUCCESS;
 }
+
+// --- UserChoice hash (EasyZip port; see section comment) ---
+static std::wstring GetCurrentUserSid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return L"";
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
+        CloseHandle(token);
+        return L"";
+    }
+    std::vector<unsigned char> bytes(size);
+    if (!GetTokenInformation(token, TokenUser, bytes.data(), size, &size)) {
+        CloseHandle(token);
+        return L"";
+    }
+    CloseHandle(token);
+    wchar_t* rawSid = nullptr;
+    if (!ConvertSidToStringSidW(
+            reinterpret_cast<PTOKEN_USER>(bytes.data())->User.Sid, &rawSid))
+        return L"";
+    std::wstring sid(rawSid);
+    LocalFree(rawSid);
+    return sid;
+}
+static bool CngMd5(const unsigned char* data, ULONG len, DWORD out[4]) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr,
+                                    0) < 0)
+        return false;
+    bool ok = false;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+        if (BCryptHashData(hash, const_cast<unsigned char*>(data), len,
+                           0) >= 0 &&
+            BCryptFinishHash(hash, reinterpret_cast<unsigned char*>(out),
+                             16, 0) >= 0)
+            ok = true;
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+static std::wstring GenerateUserChoiceHash(const std::wstring& ext,
+                                           const std::wstring& sid,
+                                           const std::wstring& progId,
+                                           SYSTEMTIME timestamp) {
+    timestamp.wSecond = 0;  // Windows truncates to the minute
+    timestamp.wMilliseconds = 0;
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&timestamp, &ft)) return L"";
+    static const wchar_t userExperience[] =
+        L"User Choice set via Windows User Experience "
+        L"{D18B6DD5-6124-4341-9318-804003BAFA0B}";
+    wchar_t buffer[1024];
+    int len = _snwprintf_s(buffer, _countof(buffer), _TRUNCATE,
+                           L"%s%s%s%08lx%08lx%s", ext.c_str(), sid.c_str(),
+                           progId.c_str(), ft.dwHighDateTime,
+                           ft.dwLowDateTime, userExperience);
+    if (len < 0) return L"";
+    std::wstring input(buffer, (size_t)len);
+    CharLowerW(const_cast<wchar_t*>(input.c_str()));
+    const unsigned char* bytes =
+        reinterpret_cast<const unsigned char*>(input.c_str());
+    int byteCount = (int)((input.length() + 1) * sizeof(wchar_t));
+    int blockCount = byteCount / (int)(sizeof(DWORD) * 2);
+    if (blockCount == 0) return L"";
+    DWORD md5[4] = {};
+    if (!CngMd5(bytes, (ULONG)byteCount, md5)) return L"";
+    const DWORD c0s[2][5] = {
+        {md5[0] | 1, 0xCF98B111u, 0x87085B9Fu, 0x12CEB96Du, 0x257E1D83u},
+        {md5[1] | 1, 0xA27416F5u, 0xD38396FFu, 0x7C932B89u, 0xBFA49F69u}};
+    const DWORD c1s[2][5] = {
+        {md5[0] | 1, 0xEF0569FBu, 0x689B6B9Fu, 0x79F8A395u, 0xC3EFEA97u},
+        {md5[1] | 1, 0xC31713DBu, 0xDDCD1F0Fu, 0x59C3AF2Du, 0x35BD1EC9u}};
+    auto wordSwap = [](DWORD v) { return (v >> 16) | (v << 16); };
+    DWORD h0 = 0, h1 = 0, h0Acc = 0, h1Acc = 0;
+    for (int i = 0; i < blockCount; i++) {
+        for (int j = 0; j < 2; j++) {
+            DWORD in = 0;
+            memcpy(&in, &bytes[(i * 2 + j) * sizeof(DWORD)], sizeof(DWORD));
+            h0 += in;
+            h0 *= c0s[j][0];
+            h0 = wordSwap(h0) * c0s[j][1];
+            h0 = wordSwap(h0) * c0s[j][2];
+            h0 = wordSwap(h0) * c0s[j][3];
+            h0 = wordSwap(h0) * c0s[j][4];
+            h0Acc += h0;
+            h1 += in;
+            h1 = wordSwap(h1) * c1s[j][1] + h1 * c1s[j][0];
+            h1 = (h1 >> 16) * c1s[j][2] + h1 * c1s[j][3];
+            h1 = wordSwap(h1) * c1s[j][4] + h1;
+            h1Acc += h1;
+        }
+    }
+    DWORD hash[2] = {h0 ^ h1, h0Acc ^ h1Acc};
+    DWORD base64Len = 0;
+    if (!CryptBinaryToStringW(reinterpret_cast<const unsigned char*>(hash),
+                              sizeof(hash),
+                              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              nullptr, &base64Len))
+        return L"";
+    std::vector<wchar_t> base64(base64Len);
+    if (!CryptBinaryToStringW(reinterpret_cast<const unsigned char*>(hash),
+                              sizeof(hash),
+                              CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              base64.data(), &base64Len))
+        return L"";
+    return std::wstring(base64.data());
+}
+static std::wstring UserChoiceKeyPath(const wchar_t* ext) {
+    return std::wstring(
+               L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+               L"\\FileExts\\") +
+           ext + L"\\UserChoice";
+}
+static bool IsUserChoiceHashValid(const wchar_t* ext,
+                                  const std::wstring& sid) {
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, UserChoiceKeyPath(ext).c_str(), 0,
+                      KEY_READ, &h) != ERROR_SUCCESS)
+        return false;
+    FILETIME lastWrite{};
+    bool ok = RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, &lastWrite) == ERROR_SUCCESS;
+    RegCloseKey(h);
+    std::wstring progId, storedHash;
+    if (!ok || !ReadRegString(UserChoiceKeyPath(ext), L"ProgId", progId) ||
+        !ReadRegString(UserChoiceKeyPath(ext), L"Hash", storedHash) ||
+        progId.empty() || storedHash.empty())
+        return false;
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&lastWrite, &st)) return false;
+    std::wstring computed = GenerateUserChoiceHash(ext, sid, progId, st);
+    return !computed.empty() &&
+           CompareStringOrdinal(computed.c_str(), -1, storedHash.c_str(),
+                                -1, FALSE) == CSTR_EQUAL;
+}
+// True when Windows really treats EasyPlayer as the default for
+// this extension (UserChoice ProgId is ours and its Hash verifies).
+static bool IsAssocDefault(const wchar_t* ext, const wchar_t* progId) {
+    std::wstring current;
+    if (!ReadRegString(UserChoiceKeyPath(ext), L"ProgId", current) ||
+        current != progId)
+        return false;
+    std::wstring sid = GetCurrentUserSid();
+    return !sid.empty() && IsUserChoiceHashValid(ext, sid);
+}
+static bool SetUserChoice(const wchar_t* ext, const wchar_t* progId) {
+    std::wstring sid = GetCurrentUserSid();
+    if (sid.empty()) return false;
+    std::wstring keyPath = UserChoiceKeyPath(ext);
+    // The UserChoice key denies Set Value to the user, so delete
+    // and recreate it (the Firefox/Chrome/EasyZip approach).
+    // Retry when a minute boundary is crossed while writing.
+    for (int attempt = 0; attempt < 5; attempt++) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, keyPath.c_str());
+        HKEY h = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr,
+                            0, KEY_WRITE | KEY_READ, nullptr, &h,
+                            nullptr) != ERROR_SUCCESS)
+            return false;
+        bool ok = RegSetValueExW(
+                      h, L"ProgId", 0, REG_SZ, (const BYTE*)progId,
+                      (DWORD)((wcslen(progId) + 1) * sizeof(wchar_t))) ==
+                  ERROR_SUCCESS;
+        FILETIME lastWrite{};
+        if (ok)
+            ok = RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr,
+                                  &lastWrite) == ERROR_SUCCESS;
+        SYSTEMTIME st{};
+        std::wstring hash;
+        if (ok && FileTimeToSystemTime(&lastWrite, &st))
+            hash = GenerateUserChoiceHash(ext, sid, progId, st);
+        if (ok && !hash.empty())
+            ok = RegSetValueExW(
+                     h, L"Hash", 0, REG_SZ, (const BYTE*)hash.c_str(),
+                     (DWORD)((hash.size() + 1) * sizeof(wchar_t))) ==
+                 ERROR_SUCCESS;
+        else
+            ok = false;
+        RegCloseKey(h);
+        if (ok && IsUserChoiceHashValid(ext, sid)) return true;
+    }
+    return false;
+}
+static void DeleteUserChoiceIfOurs(const wchar_t* ext,
+                                   const wchar_t* progId) {
+    auto ours = [&](const std::wstring& p) {
+        return p == progId || p == kVideoProgId || p == kAudioProgId;
+    };
+    std::wstring base =
+        std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion"
+                     L"\\Explorer\\FileExts\\") +
+        ext;
+    std::wstring current;
+    if (ReadRegString(base + L"\\UserChoice", L"ProgId", current) &&
+        ours(current))
+        RegDeleteTreeW(HKEY_CURRENT_USER, (base + L"\\UserChoice").c_str());
+    // Windows 11 24H2+ also keeps UserChoiceLatest.
+    current.clear();
+    if ((ReadRegString(base + L"\\UserChoiceLatest\\ProgId", L"ProgId",
+                       current) ||
+         ReadRegString(base + L"\\UserChoiceLatest\\ProgId", nullptr,
+                       current)) &&
+        ours(current))
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+                       (base + L"\\UserChoiceLatest").c_str());
+}
+
 static void WriteProgId(const wchar_t* progId, const wchar_t* friendly) {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" \"%1\"";
+    std::wstring icon = L"\"" + std::wstring(exe) + L"\",0";
     std::wstring base = std::wstring(L"Software\\Classes\\") + progId;
     RegSetString(base, nullptr, friendly);
-    RegSetString(base + L"\\DefaultIcon", nullptr, std::wstring(exe) + L",0");
+    RegSetString(base, L"FriendlyTypeName", friendly);
+    RegSetDword(base, L"EditFlags", 0x00010000);  // FTA_OpenIsSafe
+    RegSetString(base + L"\\DefaultIcon", nullptr, icon);
+    RegSetString(base + L"\\shell\\open", nullptr, L"열기(&O)");
+    RegSetString(base + L"\\shell\\open", L"Icon", icon);
     RegSetString(base + L"\\shell\\open\\command", nullptr, cmd);
-    RegSetString(L"Software\\Classes\\Applications\\EasyPlayer.exe\\shell\\open\\command",
-                 nullptr, cmd);
-    RegSetString(L"Software\\Classes\\Applications\\EasyPlayer.exe",
-                 L"FriendlyAppName", L"EasyPlayer");
+    std::wstring app = L"Software\\Classes\\Applications\\EasyPlayer.exe";
+    RegSetString(app, L"FriendlyAppName", L"EasyPlayer");
+    RegSetString(app + L"\\DefaultIcon", nullptr, icon);
+    RegSetString(app + L"\\shell\\open\\command", nullptr, cmd);
 }
-// Apply one category: checked[i] for exts[i]. Adds/removes only our own
-// OpenWithProgids value per extension. Returns how many are registered.
+// Capabilities + RegisteredApplications + App Paths shell. Only
+// kept while at least one extension is registered; the per-
+// extension FileAssociations values are written by the callers.
+static void RefreshRegisteredApplication() {
+    HKEY h = nullptr;
+    DWORD values = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                      0, KEY_READ, &h) == ERROR_SUCCESS) {
+        RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr, nullptr,
+                         nullptr, &values, nullptr, nullptr, nullptr,
+                         nullptr);
+        RegCloseKey(h);
+    }
+    if (values > 0) {
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cap = L"Software\\EasyPlayer\\Capabilities";
+        RegSetString(cap, L"ApplicationName", L"EasyPlayer");
+        RegSetString(cap, L"ApplicationDescription",
+                     L"EasyPlayer 미디어 플레이어");
+        RegSetString(cap, L"ApplicationIcon",
+                     L"\"" + std::wstring(exe) + L"\",0");
+        RegSetString(L"Software\\RegisteredApplications", L"EasyPlayer",
+                     cap);
+        std::wstring appPaths =
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths"
+            L"\\EasyPlayer.exe";
+        RegSetString(appPaths, nullptr, exe);
+        RegSetString(appPaths, L"Path", ExeDir());
+    } else {
+        RegDeleteValueIn(L"Software\\RegisteredApplications",
+                         L"EasyPlayer");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\EasyPlayer");
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+                       L"Software\\Microsoft\\Windows\\CurrentVersion"
+                       L"\\App Paths\\EasyPlayer.exe");
+    }
+}
+// Write Capabilities FileAssociations for the checked extensions
+// (used by 확인/적용 via ApplyAssocCategory and by the Windows
+// 기본 앱 설정 button so the app appears on that page). Does not
+// change any default by itself.
+static void RegisterAssocCapabilities(const bool* videoChecked,
+                                      const bool* audioChecked) {
+    auto apply = [](const wchar_t* const* exts, int count,
+                    const bool* checked, const wchar_t* progId) {
+        for (int i = 0; i < count; i++) {
+            if (checked[i]) {
+                WriteProgId(progId,
+                            progId == kVideoProgId ? L"EasyPlayer 동영상"
+                                                   : L"EasyPlayer 음악");
+                RegSetString(
+                    L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                    exts[i], progId);
+            } else {
+                RegDeleteValueIn(
+                    L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                    exts[i]);
+            }
+        }
+    };
+    apply(kVideoExts, kVideoExtCount, videoChecked, kVideoProgId);
+    apply(kAudioExts, kAudioExtCount, audioChecked, kAudioProgId);
+    RefreshRegisteredApplication();
+}
+// Apply one category: checked[i] for exts[i]. Checked extensions
+// become EasyPlayer defaults (UserChoice + Hash); unchecked ones
+// lose only EasyPlayer's own entries. Returns how many checked.
 static int ApplyAssocCategory(const wchar_t* const* exts, int count,
                               const bool* checked, const wchar_t* progId,
                               const wchar_t* friendly) {
@@ -4097,43 +4471,67 @@ static int ApplyAssocCategory(const wchar_t* const* exts, int count,
     for (int i = 0; i < count; i++) if (checked[i]) registered++;
     if (registered > 0) WriteProgId(progId, friendly);
     for (int i = 0; i < count; i++) {
-        std::wstring key = std::wstring(L"Software\\Classes\\") + exts[i] +
-                           L"\\OpenWithProgids";
+        std::wstring classesKey =
+            std::wstring(L"Software\\Classes\\") + exts[i];
+        std::wstring fileExtsKey =
+            std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion"
+                         L"\\Explorer\\FileExts\\") +
+            exts[i];
         if (checked[i]) {
-            RegSetString(key, progId, L"");
-            // SupportedTypes makes EasyPlayer appear in "연결 프로그램"
-            // for this extension.
-            RegSetString(L"Software\\Classes\\Applications\\EasyPlayer.exe\\SupportedTypes",
-                         exts[i], L"");
-        } else {
+            RegSetString(classesKey + L"\\OpenWithProgids", progId, L"");
+            // Explorer FileExts OpenWithProgids (REG_NONE, EasyZip).
             HKEY h = nullptr;
-            if (RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0,
-                              KEY_SET_VALUE, &h) == ERROR_SUCCESS) {
-                RegDeleteValueW(h, progId);
+            if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                                (fileExtsKey + L"\\OpenWithProgids").c_str(),
+                                0, nullptr, 0, KEY_SET_VALUE, nullptr, &h,
+                                nullptr) == ERROR_SUCCESS) {
+                RegSetValueExW(h, progId, 0, REG_NONE, nullptr, 0);
                 RegCloseKey(h);
             }
-            // Only drop SupportedTypes when the other category does not
-            // claim the same extension (video/audio lists are disjoint,
-            // so this is just belt-and-braces for future lists).
+            RegSetString(classesKey + L"\\OpenWithList\\EasyPlayer.exe",
+                         nullptr, L"");
+            RegSetString(L"Software\\Classes\\Applications\\EasyPlayer.exe"
+                         L"\\SupportedTypes",
+                         exts[i], L"");
+            RegSetString(
+                L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                exts[i], progId);
+            // The actual Windows 11 default.
+            SetUserChoice(exts[i], progId);
+        } else {
+            RegDeleteValueIn(classesKey + L"\\OpenWithProgids", progId);
+            RegDeleteValueIn(fileExtsKey + L"\\OpenWithProgids", progId);
+            RegDeleteTreeW(HKEY_CURRENT_USER,
+                           (classesKey + L"\\OpenWithList\\EasyPlayer.exe")
+                               .c_str());
             const wchar_t* other = (progId == kVideoProgId) ? kAudioProgId
                                                             : kVideoProgId;
-            if (!IsAssocRegistered(exts[i], other)) {
-                HKEY h2 = nullptr;
-                if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                        L"Software\\Classes\\Applications\\EasyPlayer.exe\\SupportedTypes",
-                        0, KEY_SET_VALUE, &h2) == ERROR_SUCCESS) {
-                    RegDeleteValueW(h2, exts[i]);
-                    RegCloseKey(h2);
-                }
-            }
+            if (!IsAssocRegistered(exts[i], other) &&
+                !IsAssocDefault(exts[i], other))
+                RegDeleteValueIn(L"Software\\Classes\\Applications"
+                                 L"\\EasyPlayer.exe\\SupportedTypes",
+                                 exts[i]);
+            // Only drop the Capabilities entry when it points at
+            // this category's ProgID (the other category may own
+            // the same extension in future lists).
+            std::wstring capProgId;
+            if (ReadRegString(
+                    L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                    exts[i], capProgId) &&
+                capProgId == progId)
+                RegDeleteValueIn(
+                    L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                    exts[i]);
+            DeleteUserChoiceIfOurs(exts[i], progId);
         }
     }
     if (registered == 0)
         RegDeleteTreeW(HKEY_CURRENT_USER,
                        (std::wstring(L"Software\\Classes\\") + progId).c_str());
+    RefreshRegisteredApplication();
     return registered;
 }
-// Settings 확인: apply both tabs at once.
+// Settings 확인/적용: apply both tabs at once.
 static void ApplyFileAssocSelection(const bool* videoChecked,
                                     const bool* audioChecked) {
     int v = ApplyAssocCategory(kVideoExts, kVideoExtCount, videoChecked,
@@ -4148,24 +4546,40 @@ static void ApplyFileAssocSelection(const bool* videoChecked,
 }
 static int CountAssocRegistered() {
     int n = 0;
-    for (auto e : kVideoExts) if (IsAssocRegistered(e, kVideoProgId)) n++;
-    for (auto e : kAudioExts) if (IsAssocRegistered(e, kAudioProgId)) n++;
-    // Legacy v2.0.x registered audio extensions under the Video ProgID.
-    for (auto e : kAudioExts) if (IsAssocRegistered(e, kVideoProgId)) n++;
+    for (auto e : kVideoExts)
+        if (IsAssocRegistered(e, kVideoProgId) ||
+            IsAssocDefault(e, kVideoProgId))
+            n++;
+    for (auto e : kAudioExts)
+        if (IsAssocRegistered(e, kAudioProgId) ||
+            IsAssocDefault(e, kAudioProgId) ||
+            // Legacy v2.0.x registered audio under the Video ProgID.
+            IsAssocRegistered(e, kVideoProgId) ||
+            IsAssocDefault(e, kVideoProgId))
+            n++;
     return n;
 }
-// Startup: never add or remove registrations. Only refresh our ProgID
-// command/icon to the current exe path when the user already registered
+// Startup: never add or remove registrations and never change a
+// default. Only refresh our ProgID command/icon and Capabilities
+// to the current exe path when the user already registered
 // something (the install folder may have moved in an update).
 static void RefreshFileAssocOnStartup() {
-    bool anyVideo = false, anyAudio = false;
-    for (auto e : kVideoExts) anyVideo |= IsAssocRegistered(e, kVideoProgId);
-    for (auto e : kAudioExts) anyAudio |= IsAssocRegistered(e, kAudioProgId);
-    // Legacy audio-under-Video entries count as video ProgID usage; the
-    // settings tabs show them checked and 확인 migrates them.
-    for (auto e : kAudioExts) anyVideo |= IsAssocRegistered(e, kVideoProgId);
-    if (anyVideo) WriteProgId(kVideoProgId, L"EasyPlayer 동영상");
-    if (anyAudio) WriteProgId(kAudioProgId, L"EasyPlayer 음악");
+    bool videoChecked[18] = {};
+    bool audioChecked[10] = {};
+    bool any = false;
+    for (int i = 0; i < kVideoExtCount; i++) {
+        videoChecked[i] = IsAssocRegistered(kVideoExts[i], kVideoProgId) ||
+                          IsAssocDefault(kVideoExts[i], kVideoProgId);
+        any |= videoChecked[i];
+    }
+    for (int i = 0; i < kAudioExtCount; i++) {
+        audioChecked[i] = IsAssocRegistered(kAudioExts[i], kAudioProgId) ||
+                          IsAssocDefault(kAudioExts[i], kAudioProgId) ||
+                          IsAssocRegistered(kAudioExts[i], kVideoProgId) ||
+                          IsAssocDefault(kAudioExts[i], kVideoProgId);
+        any |= audioChecked[i];
+    }
+    if (any) RegisterAssocCapabilities(videoChecked, audioChecked);
 }
 // --unregister (uninstall): remove only our own entries, all of them.
 static void UnregisterFileAssoc() {
@@ -4177,19 +4591,16 @@ static void UnregisterFileAssoc() {
                        L"EasyPlayer 음악");
     // Legacy: audio extensions under the Video ProgID.
     for (auto e : kAudioExts) {
-        HKEY h = nullptr;
-        std::wstring key = std::wstring(L"Software\\Classes\\") + e +
-                           L"\\OpenWithProgids";
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, key.c_str(), 0,
-                          KEY_SET_VALUE, &h) == ERROR_SUCCESS) {
-            RegDeleteValueW(h, kVideoProgId);
-            RegCloseKey(h);
-        }
+        RegDeleteValueIn(std::wstring(L"Software\\Classes\\") + e +
+                             L"\\OpenWithProgids",
+                         kVideoProgId);
+        DeleteUserChoiceIfOurs(e, kVideoProgId);
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\EasyPlayer.Video");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\EasyPlayer.Audio");
     RegDeleteTreeW(HKEY_CURRENT_USER,
                    L"Software\\Classes\\Applications\\EasyPlayer.exe");
+    RefreshRegisteredApplication();
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
@@ -4469,7 +4880,16 @@ static void ApplyMpvSettings() {
     g_mpv.SetProp("sub-font-size", b);
     snprintf(b, sizeof b, "%d", g_set.subPos);
     g_mpv.SetProp("sub-pos", b);
-    g_mpv.SetProp("sub-color", kSubColors[g_set.subColor].hex);
+    g_mpv.SetProp("sub-color",
+                  kSubColors[std::clamp(g_set.subColor, 0, 3)].hex);
+    // Subtitle background box (v2.0.36): background-box draws the
+    // back color behind the glyphs; off keeps the classic outline.
+    g_mpv.SetProp("sub-border-style",
+                  g_set.subBackOn ? "background-box"
+                                  : "outline-and-shadow");
+    g_mpv.SetProp("sub-back-color",
+                  SubBackColorValue(g_set.subBackColor,
+                                    g_set.subBackOpacity));
     snprintf(b, sizeof b, "%.3f", g_set.subDelayMs / 1000.0);
     g_mpv.SetProp("sub-delay", b);
     // 오디오 지연 (네이티브 소리; 크롬 쪽은 ChromePosFor/동기화가 맞춤)
@@ -5715,6 +6135,27 @@ static bool g_miniMode = false;  // 미니 모드: bar hidden, bottom hover show
 static bool g_miniBarShown = false;
 static bool BarShown() { return g_barVisible && (!g_miniMode || g_miniBarShown); }
 static long long g_lastMouseMs = 0;
+// Last cursor position that counted as activity (v2.0.36). The
+// fullscreen auto-hide used to trust WM_MOUSEMOVE timestamps
+// alone; a synthetic WM_MOUSEMOVE (window shown/hidden/moved
+// under a stationary cursor, overlay transitions) reset the
+// idle timer and could re-show the bar forever, which is how
+// the user saw the bar never disappear. Activity now means the
+// cursor actually moved, polled in the timer as well as on
+// WM_MOUSEMOVE, so synthetic messages cannot keep the bar up.
+static POINT g_lastMousePos{-10000, -10000};
+static bool CursorMovedEnough(POINT a, POINT b) {
+    return std::abs(a.x - b.x) > 2 || std::abs(a.y - b.y) > 2;
+}
+static bool NoteMouseActivity() {
+    POINT pt;
+    if (!GetCursorPos(&pt)) return false;
+    if (!CursorMovedEnough(pt, g_lastMousePos)) return false;
+    g_lastMousePos = pt;
+    g_lastMouseMs = NowMs();
+    return true;
+}
+static HWND g_barBg = nullptr;  // opaque bar background (v2.0.36)
 static bool g_seekDragging = false;
 static bool g_menuOpen = false;
 static bool g_settingsOpen = false;
@@ -5774,6 +6215,9 @@ static void ApplyTheme(int index) {
                                 RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
         }
     }
+    if (g_barBg)
+        RedrawWindow(g_barBg, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     if (g_playlistWnd)
         RedrawWindow(g_playlistWnd, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
@@ -5805,6 +6249,66 @@ static void SetCursorHidden(bool hide) {
     if (hide == g_cursorHidden) return;
     g_cursorHidden = hide;
     ShowCursor(hide ? FALSE : TRUE);
+}
+
+// Opaque menu-bar background (v2.0.36, user: "메뉴바가 배경이
+// 투명하면 어떡하냐"). The bar has no window of its own -- the
+// controls are main-window children and the background was only
+// painted in the main window's WM_ERASEBKGND. In fullscreen the
+// video child covers the whole client area (the bar overlays
+// it), so that paint was hidden under the video and the gaps
+// between controls showed the video through (measured: bar-row
+// gap pixels were the red test video, not the skin color).
+// This child window sits above the video and below the
+// controls, filled with the skin bar color in both windowed
+// and fullscreen modes. HTTRANSPARENT keeps clicks/wheel/
+// double-click on bar gaps going to the video/main as before.
+static LRESULT CALLBACK BarBgProc(HWND hwnd, UINT msg, WPARAM wp,
+                                  LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, BarBrush());
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, BarBrush());
+        const ThemePalette& t = Theme();
+        HBRUSH line = CreateSolidBrush(MixColor(t.barBg, t.barText, 0.20));
+        RECT sep{rc.left, rc.top, rc.right, rc.top + 1};
+        FillRect(dc, &sep, line);
+        if (g_barDividerX[1] > 0) {
+            int top = DpiScale(40, g_dpi);
+            RECT div{g_barDividerX[1], top, g_barDividerX[1] + 1,
+                     top + DpiScale(24, g_dpi)};
+            FillRect(dc, &div, line);
+        }
+        DeleteObject(line);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void EnsureBarBgClass(HINSTANCE inst) {
+    static bool registered = false;
+    if (registered) return;
+    registered = true;
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = BarBgProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"EasyPlayerBarBg";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&wc) &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        registered = false;
 }
 
 static bool UpdateButtonVisible() {
@@ -6408,6 +6912,8 @@ static void Layout() {
     struct Move { HWND c; int x, y, cw, ch; };
     std::vector<Move> moves;
     if (g_video) moves.push_back({g_video, 0, 0, w, videoH});
+    if (g_barBg)
+        moves.push_back({g_barBg, 0, std::max(0, h - BarH()), w, BarH()});
     int y = h - barH;
     auto mv = [&](HWND c, int x, int cy, int cw, int ch) {
         if (c) moves.push_back({c, x, y + cy, cw, ch});
@@ -6502,6 +7008,16 @@ static void Layout() {
         }
     }
     RestoreOverlayLayoutSync(w, videoH);
+    if (g_barBg) {
+        ShowWindow(g_barBg, BarShown() ? SW_SHOW : SW_HIDE);
+        if (BarShown()) {
+            // Above the video (fullscreen overlay), below the
+            // music label and the bar controls raised after it.
+            SetWindowPos(g_barBg, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            InvalidateRect(g_barBg, nullptr, FALSE);
+        }
+    }
     if (g_musicLabel)
         SetWindowPos(g_musicLabel, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -6514,8 +7030,9 @@ static void Layout() {
         HWND c = GetDlgItem(g_main, id);
         if (c) ShowWindow(c, BarShown() ? SW_SHOW : SW_HIDE);
     }
-    // keep controls above the video in fullscreen overlay mode
-    if (g_fullscreen && g_barVisible) {
+    // Keep controls above the video (fullscreen overlay) and
+    // above the opaque bar background in both modes.
+    if (BarShown()) {
         for (int id : ids) {
             HWND c = GetDlgItem(g_main, id);
             if (c) SetWindowPos(c, HWND_TOP, 0, 0, 0, 0,
@@ -6559,6 +7076,7 @@ static void SetFullscreen(bool on) {
                      mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
         g_lastMouseMs = NowMs();
+        GetCursorPos(&g_lastMousePos);
         g_playlistWasOpen = g_playlistWnd && IsWindowVisible(g_playlistWnd);
         if (g_playlistWasOpen) ShowWindow(g_playlistWnd, SW_HIDE);
     } else {
@@ -12500,6 +13018,7 @@ static void ShowPopupMenu(HMENU menu, int x, int y) {
     DestroyMenu(menu);
     g_menuOpen = false;
     g_lastMouseMs = NowMs();
+    GetCursorPos(&g_lastMousePos);
     HWND fgBefore = GetForegroundWindow();
     if (cmd) HandleMenuCommand(cmd);
     // v2.0.27 root cause (user: editor opens then gets pushed behind
@@ -12829,7 +13348,9 @@ enum {
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
     SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_DEVICE,
     SID_HOTKEY_LIST, SID_HOTKEY_CHANGE, SID_HOTKEY_RESET,
-    SID_ICONSET, SID_AUDIO_DEVICE
+    SID_ICONSET, SID_AUDIO_DEVICE,
+    SID_APPLY, SID_SUB_BACK_ON, SID_SUB_BACK_COLOR, SID_SUB_BACK_OPACITY,
+    SID_ASSOC_SETTINGS
 };
 static const int kSettingsHotkeyTab = 9;
 static const int kSettingsInfoTab = 10;
@@ -12862,6 +13383,8 @@ struct SetCtls {
     HWND subSize = nullptr, subSizeVal = nullptr;
     HWND subPos = nullptr, subPosVal = nullptr;
     HWND subColor = nullptr, subDelay = nullptr, subDelayVal = nullptr;
+    HWND subBackOn = nullptr, subBackColor = nullptr;
+    HWND subBackOpacity = nullptr, subBackOpacityVal = nullptr;
     HWND subTrSource = nullptr, subTranslateBtn = nullptr;
     HWND subFormat = nullptr;
     HWND captionToggle = nullptr, translateToggle = nullptr;
@@ -13007,6 +13530,7 @@ static void UpdateSliderLabels() {
     setVal(g_ctl.subSizeVal, g_ctl.subSize, L"");
     setVal(g_ctl.subPosVal, g_ctl.subPos, L"");
     setVal(g_ctl.subDelayVal, g_ctl.subDelay, L" ms");
+    setVal(g_ctl.subBackOpacityVal, g_ctl.subBackOpacity, L" %");
 }
 static bool CtlChecked(HWND c) {
     return c && SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -13061,6 +13585,9 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.subFontSize = CtlSlider(g_ctl.subSize, d.subFontSize);
     d.subPos = CtlSlider(g_ctl.subPos, d.subPos);
     d.subColor = CtlSel(g_ctl.subColor, d.subColor);
+    d.subBackOn = CtlChecked(g_ctl.subBackOn);
+    d.subBackColor = CtlSel(g_ctl.subBackColor, d.subBackColor);
+    d.subBackOpacity = CtlSlider(g_ctl.subBackOpacity, d.subBackOpacity);
     d.subDelayMs = CtlSlider(g_ctl.subDelay, d.subDelayMs);
     {
         int srcSel = CtlSel(g_ctl.subTrSource, 0);
@@ -13147,6 +13674,9 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(audioDevice);
     KEEP_LIVE(audioDeviceLabel);
     KEEP_LIVE(barAutoHide);
+    KEEP_LIVE(subBackOn);
+    KEEP_LIVE(subBackColor);
+    KEEP_LIVE(subBackOpacity);
     KEEP_LIVE(keyMute);
     KEEP_LIVE(keyTop);
     KEEP_LIVE(keyBookmark);
@@ -13214,6 +13744,28 @@ static void ApplySettingsDraft(const Settings& draft,
     if (g_main) RefreshUi();
 }
 
+// Live preview of the subtitle style controls (v2.0.36): size,
+// position, color and the background box apply to mpv as soon as
+// they change, like the theme preview. Nothing is saved until
+// 확인/적용; 취소/X reverts by re-applying the saved settings.
+static void PreviewSubtitleStyle() {
+    if (!g_mpv.h) return;
+    char b[64];
+    snprintf(b, sizeof b, "%d", CtlSlider(g_ctl.subSize, g_set.subFontSize));
+    g_mpv.SetProp("sub-font-size", b);
+    snprintf(b, sizeof b, "%d", CtlSlider(g_ctl.subPos, g_set.subPos));
+    g_mpv.SetProp("sub-pos", b);
+    int colorSel = std::clamp(CtlSel(g_ctl.subColor, g_set.subColor), 0, 3);
+    g_mpv.SetProp("sub-color", kSubColors[colorSel].hex);
+    g_mpv.SetProp("sub-border-style",
+                  CtlChecked(g_ctl.subBackOn) ? "background-box"
+                                              : "outline-and-shadow");
+    g_mpv.SetProp("sub-back-color",
+                  SubBackColorValue(
+                      CtlSel(g_ctl.subBackColor, g_set.subBackColor),
+                      CtlSlider(g_ctl.subBackOpacity,
+                                g_set.subBackOpacity)));
+}
 static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CTLCOLORLISTBOX:
@@ -13307,7 +13859,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                       x, y, w, 32, id);
         };
 
-        // left tab list + 확인/취소 (always visible, tab = -1)
+        // left tab list + 확인/적용/취소 (always visible, tab = -1).
+        // 확인 applies and closes, 적용 applies and keeps the
+        // window open, 취소 discards (v2.0.36 user request).
         g_setTabList = CreateWindowExW(
             0, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY |
@@ -13319,7 +13873,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SendMessageW(g_setTabList, LB_ADDSTRING, 0,
                          (LPARAM)kSettingsTabs[i]);
         mk(-1, L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           584, 516, 88, 36, SID_OK);
+           488, 516, 88, 36, SID_OK);
+        mk(-1, L"BUTTON", L"적용", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
+           584, 516, 88, 36, SID_APPLY);
         mk(-1, L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
            680, 516, 88, 36, SID_CANCEL);
 
@@ -13491,11 +14047,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         {
             int y = 44;
             g_ctl.cc = check(4, L"내장 자막 켜기 (CC)", y, g_set.ccOn, SID_CC);
-            y += 32;
+            y += 28;
             g_ctl.subAuto = check(4,
                 L"같은 이름 자막 파일 자동 로드 (movie.smi)",
                 y, g_set.subAutoLoad, SID_SUB_AUTO);
-            y += 36;
+            y += 32;
             g_ctl.subSize = slider(4, L"자막 글자 크기:", y, 20, 100,
                                    g_set.subFontSize, SID_SUB_SIZE,
                                    g_ctl.subSizeVal);
@@ -13507,25 +14063,38 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             for (auto& c : kSubColors) colors.push_back(c.label);
             g_ctl.subColor = combo(4, L"자막 색:", y, colors, g_set.subColor,
                                    SID_SUB_COLOR);
-            y += 40;
+            y += 36;
             // Range grows past ±5s only when the editor align set a
             // larger offset, so fine dragging stays usable (v2.0.27).
             int delayRange = 5000;
             while (delayRange < std::abs(g_set.subDelayMs) &&
                    delayRange < kSubDelayLimitMs)
                 delayRange += 5000;
-            g_ctl.subDelay = slider(4, L"자막 지연:", y, -delayRange,
+            g_ctl.subDelay = slider(4, L"자막 지연 (+늦게):", y, -delayRange,
                                     delayRange, g_set.subDelayMs,
                                     SID_SUB_DELAY, g_ctl.subDelayVal);
-            y += 40;
-            note(4, L"양수면 자막이 늦게, 음수면 먼저 나옵니다. 이미지 "
-                    L"자막(PGS/VobSub)은 크기/색이 적용되지 않을 수 "
-                    L"있습니다.", y, 36);
-            y += 44;
+            y += 36;
+            // Subtitle background box (v2.0.36, user request):
+            // on/off, color and opacity, previewed live on the
+            // playing video; saved on 확인/적용.
+            g_ctl.subBackOn = check(4, L"자막 뒷배경 켜기", y,
+                                    g_set.subBackOn, SID_SUB_BACK_ON);
+            y += 28;
+            std::vector<const wchar_t*> backColors;
+            for (auto& c : kSubBackColors) backColors.push_back(c.label);
+            g_ctl.subBackColor = combo(4, L"뒷배경 색:", y, backColors,
+                                       g_set.subBackColor,
+                                       SID_SUB_BACK_COLOR);
+            y += 36;
+            g_ctl.subBackOpacity = slider(4, L"뒷배경 불투명도:", y, 0, 100,
+                                          g_set.subBackOpacity,
+                                          SID_SUB_BACK_OPACITY,
+                                          g_ctl.subBackOpacityVal);
+            y += 36;
             g_ctl.subFormat = combo(4, L"자막 파일 형식:", y,
                 {L"SMI (기본)", L"SRT"},
                 g_set.subFileFormat == "srt" ? 1 : 0, SID_SUB_FORMAT);
-            y += 40;
+            y += 36;
             {
                 std::vector<const wchar_t*> srcs;
                 srcs.push_back(L"자동 감지");
@@ -13539,21 +14108,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 g_ctl.subTrSource = combo(4, L"자막 번역 원본 언어:", y,
                                           srcs, srcSel, SID_SUB_TR_SOURCE);
             }
-            y += 40;
+            y += 36;
             g_ctl.subTranslateBtn = button(
                 4,
                 (L"현재 자막 " + LangLabelForTarget(g_set.translateLang) +
                  L"로 번역")
                     .c_str(),
                 IX, y, 260, SID_SUB_TRANSLATE);
-            y += 40;
-            note(4, L"음성인식 생성·자막 번역·수정 저장은 위 형식으로 "
-                    L"영상 파일 옆에 파일이름.smi처럼 저장됩니다 "
-                    L"(언어 접미사 없음). 같은 이름 파일이 있으면 "
-                    L"덮어쓸지/다른 이름으로 저장할지 묻습니다. 번역 "
-                    L"대상 언어는 음성인식·번역 탭 설정을 따르고, "
-                    L"이미지 자막(PGS/VobSub)은 번역할 수 없습니다.",
-                 y, 56);
+            y += 36;
+            note(4, L"크기·위치·색·뒷배경은 바꾸는 즉시 미리보기로 "
+                    L"적용되고, 확인/적용을 눌러야 저장됩니다. 이미지 "
+                    L"자막(PGS/VobSub)은 적용되지 않을 수 있습니다.",
+                 y - 4, 40);
         }
         // ---- 5 음성인식·번역 ----
         group(5);
@@ -13652,13 +14218,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             group(tab);
             int y = 44;
             note(tab, cat == 0
-                ? L"체크하고 확인을 누른 확장자만 연결 프로그램 목록에 "
-                  L"EasyPlayer를 등록합니다. 기본 프로그램은 바꾸지 "
-                  L"않습니다. 체크를 풀고 확인하면 등록만 제거됩니다."
-                : L"체크하고 확인을 누른 확장자만 연결 프로그램 목록에 "
-                  L"EasyPlayer를 등록합니다. 기본 프로그램은 바꾸지 "
-                  L"않습니다. 음악 파일은 재생 화면에 파일명과 곡 정보가 "
-                  L"표시됩니다.", y, 56);
+                ? L"체크하고 확인/적용을 누른 확장자는 EasyPlayer가 "
+                  L"기본 프로그램으로 연결됩니다 (Windows 11 방식: "
+                  L"Capabilities 등록 + UserChoice 해시). 체크를 풀고 "
+                  L"확인/적용하면 연결이 해제됩니다."
+                : L"체크하고 확인/적용을 누른 확장자는 EasyPlayer가 "
+                  L"기본 프로그램으로 연결됩니다 (Windows 11 방식: "
+                  L"Capabilities 등록 + UserChoice 해시). 음악 파일은 "
+                  L"재생 화면에 파일명과 곡 정보가 표시됩니다.", y, 56);
             y += 64;
             button(tab, L"전체 선택", IX, y, 130,
                    cat == 0 ? SID_ASSOC_VIDEO_ALL : SID_ASSOC_AUDIO_ALL);
@@ -13677,14 +14244,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                       : SID_ASSOC_AUDIO_BASE) + i);
                 // Current registration state from the registry (legacy
                 // audio-under-Video entries also count as registered).
-                bool on = IsAssocRegistered(exts[i], progId) ||
+                bool on = IsAssocDefault(exts[i], progId) ||
+                          IsAssocRegistered(exts[i], progId) ||
                           (cat == 1 &&
-                           IsAssocRegistered(exts[i], kVideoProgId));
+                           (IsAssocDefault(exts[i], kVideoProgId) ||
+                            IsAssocRegistered(exts[i], kVideoProgId)));
                 SendMessageW(c, BM_SETCHECK,
                              on ? BST_CHECKED : BST_UNCHECKED, 0);
                 if (cat == 0) g_ctl.assocVideo[i] = c;
                 else g_ctl.assocAudio[i] = c;
             }
+            button(tab, L"Windows 기본 앱 설정 열기", IX, 364, 260,
+                   SID_ASSOC_SETTINGS);
         }
         // ---- 8 스킨·화면 ----
         group(8);
@@ -13804,6 +14375,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     case WM_HSCROLL:
         UpdateSliderLabels();
+        if ((HWND)lp == g_ctl.subSize || (HWND)lp == g_ctl.subPos ||
+            (HWND)lp == g_ctl.subBackOpacity)
+            PreviewSubtitleStyle();
         return 0;
     case WM_APP_CAPTION_DONE: {
         g_captionOpening = false;
@@ -14006,6 +14580,53 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             StartUpdateCheck();
         } else if (id == SID_UPDATE_INSTALL) {
             StartUpdateInstall();
+        } else if (id == SID_SUB_BACK_ON ||
+                   (id == SID_SUB_COLOR && HIWORD(wp) == CBN_SELCHANGE) ||
+                   (id == SID_SUB_BACK_COLOR &&
+                    HIWORD(wp) == CBN_SELCHANGE)) {
+            PreviewSubtitleStyle();
+        } else if (id == SID_ASSOC_SETTINGS) {
+            // Windows 11 default-apps page for EasyPlayer
+            // (easyzip/easypic deep link). Capabilities for the
+            // extensions checked right now are written first so
+            // the app shows up there; defaults (UserChoice) are
+            // only changed by 확인/적용 or by the user on that page.
+            bool videoChecked[18] = {};
+            bool audioChecked[10] = {};
+            for (int i = 0; i < kVideoExtCount; i++)
+                videoChecked[i] = CtlChecked(g_ctl.assocVideo[i]);
+            for (int i = 0; i < kAudioExtCount; i++)
+                audioChecked[i] = CtlChecked(g_ctl.assocAudio[i]);
+            RegisterAssocCapabilities(videoChecked, audioChecked);
+            HINSTANCE r = ShellExecuteW(
+                hwnd, L"open",
+                L"ms-settings:defaultapps?registeredAppUser=EasyPlayer",
+                nullptr, nullptr, SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32)
+                ShellExecuteW(hwnd, L"open", L"ms-settings:defaultapps",
+                              nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (id == SID_APPLY) {
+            // 적용: same apply path as 확인, window stays open.
+            Settings draft;
+            bool videoChecked[18] = {};
+            bool audioChecked[10] = {};
+            CollectSettingsDraft(draft, videoChecked, audioChecked);
+            ApplySettingsDraft(draft, videoChecked, audioChecked,
+                               g_clearRecentPending);
+            g_clearRecentPending = false;
+            g_setDraft = g_set;  // cancel now reverts to applied
+            InitHotkeyDraft();
+            for (int i = 0; i < kVideoExtCount; i++)
+                SendMessageW(g_ctl.assocVideo[i], BM_SETCHECK,
+                             (IsAssocDefault(kVideoExts[i], kVideoProgId) ||
+                              IsAssocRegistered(kVideoExts[i], kVideoProgId))
+                                 ? BST_CHECKED : BST_UNCHECKED, 0);
+            for (int i = 0; i < kAudioExtCount; i++)
+                SendMessageW(g_ctl.assocAudio[i], BM_SETCHECK,
+                             (IsAssocDefault(kAudioExts[i], kAudioProgId) ||
+                              IsAssocRegistered(kAudioExts[i], kAudioProgId))
+                                 ? BST_CHECKED : BST_UNCHECKED, 0);
+            SetStatusNote(L"설정을 적용했습니다");
         } else if (id == SID_OK || id == IDOK) {
             Settings draft;
             bool videoChecked[18] = {};
@@ -14016,8 +14637,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DestroyWindow(hwnd);
         } else if (id == SID_CANCEL || id == IDCANCEL) {
             ApplyTheme(ThemeIndexFromName(g_setDraft.theme));  // undo preview
-        ApplyIconSet(IconSetIndexFromName(g_setDraft.iconSet));
             ApplyIconSet(IconSetIndexFromName(g_setDraft.iconSet));
+            ApplyMpvSettings();  // undo subtitle style preview
             DestroyWindow(hwnd);
         }
         return 0;
@@ -14025,6 +14646,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CLOSE:
         ApplyTheme(ThemeIndexFromName(g_setDraft.theme));  // undo preview
         ApplyIconSet(IconSetIndexFromName(g_setDraft.iconSet));
+        ApplyMpvSettings();  // undo subtitle style preview
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -14643,6 +15265,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                       WS_CLIPSIBLINGS | SS_BLACKRECT |
                                       SS_NOTIFY,
                                   0, 0, 100, 100, hwnd, nullptr, inst, nullptr);
+        EnsureBarBgClass(inst);
+        g_barBg = CreateWindowExW(0, L"EasyPlayerBarBg", L"",
+                                  WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
+                                  hwnd, nullptr, inst, nullptr);
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                     WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                     0, 0, 0, 0, hwnd, nullptr, inst,
@@ -14803,6 +15429,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (tick % 2 == 0) EnsureChromeGhost();
         if (tick % 10 == 0) CheckAudioDeviceHotplug();  // 5s (v2.0.32)
         RefreshUi();
+        // Actual cursor movement (not synthetic WM_MOUSEMOVE)
+        // counts as activity and brings the bar back (v2.0.36).
+        if (NoteMouseActivity() && g_fullscreen && !g_barVisible) {
+            g_barVisible = true;
+            SetCursorHidden(false);
+            Layout();
+        }
         if (g_fullscreen && g_set.barAutoHide && g_barVisible &&
             !g_menuOpen && !g_settingsOpen &&
             !g_mpv.GetFlag("pause", false) && NowMs() - g_lastMouseMs > 2500) {
@@ -14817,8 +15450,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEMOVE:
-        g_lastMouseMs = NowMs();
-        if (g_fullscreen && !g_barVisible) {
+        if (NoteMouseActivity() && g_fullscreen && !g_barVisible) {
             g_barVisible = true;
             SetCursorHidden(false);
             Layout();
@@ -15307,7 +15939,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.35", std::wstring(kAppVersion) == L"2.0.35",
+    all &= check("version is 2.0.36", std::wstring(kAppVersion) == L"2.0.36",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -15325,6 +15957,8 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.audioDeviceLabel = L"테스트 스피커";
         g_set.loudnorm = false; g_set.audioDelayMs = 300;
         g_set.subAutoLoad = false; g_set.subFontSize = 70; g_set.subPos = 90;
+        g_set.subBackOn = true; g_set.subBackColor = 3;
+        g_set.subBackOpacity = 45;
         g_set.subColor = 1; g_set.subDelayMs = 250;
         g_set.subTranslateSource = "ja";
         g_set.subFileFormat = "srt";
@@ -15362,6 +15996,8 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.audioDelayMs == 300 && !g_set.subAutoLoad &&
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
+                     g_set.subBackOn && g_set.subBackColor == 3 &&
+                     g_set.subBackOpacity == 45 &&
                      g_set.subTranslateSource == "ja" &&
                      g_set.subFileFormat == "srt" &&
                      Settings().subFileFormat == "smi" &&
@@ -15714,8 +16350,11 @@ static int RunSelfTest(const std::wstring& file) {
         g_set = Settings();
         SaveSettings();
     }
-    // file association with a temporary extension: register -> verify ->
-    // unregister, restoring the original state. UserChoice untouched.
+    // File association with temporary extensions (v2.0.36 Windows
+    // 11 method): register -> ProgID/OpenWithProgids/Capabilities
+    // + UserChoice default with valid Hash -> unregister removes
+    // all of it, restoring the original state. The real .mp4
+    // UserChoice is never touched.
     {
         auto readUserChoice = []() {
             HKEY h = nullptr;
@@ -15749,27 +16388,53 @@ static int RunSelfTest(const std::wstring& file) {
         bool off[] = {false, false};
         ApplyAssocCategory(exts, 2, on, L"EasyPlayer.Test",
                            L"EasyPlayer 테스트");
+        std::wstring capVal;
         bool registered = IsAssocRegistered(L".eptestvideo",
                                             L"EasyPlayer.Test") &&
                           IsAssocRegistered(L".eptestmusic",
                                             L"EasyPlayer.Test") &&
                           keyExists(L"Software\\Classes\\EasyPlayer.Test"
-                                    L"\\shell\\open\\command");
+                                    L"\\shell\\open\\command") &&
+                          IsAssocDefault(L".eptestvideo",
+                                         L"EasyPlayer.Test") &&
+                          IsAssocDefault(L".eptestmusic",
+                                         L"EasyPlayer.Test") &&
+                          ReadRegString(
+                              L"Software\\EasyPlayer\\Capabilities"
+                              L"\\FileAssociations",
+                              L".eptestvideo", capVal) &&
+                          capVal == L"EasyPlayer.Test" &&
+                          keyExists(L"Software\\RegisteredApplications");
         ApplyAssocCategory(exts, 2, off, L"EasyPlayer.Test",
                            L"EasyPlayer 테스트");
+        std::wstring capValAfter;
         bool removed = !IsAssocRegistered(L".eptestvideo",
                                           L"EasyPlayer.Test") &&
+                       !IsAssocDefault(L".eptestvideo",
+                                       L"EasyPlayer.Test") &&
+                       !ReadRegString(
+                           L"Software\\EasyPlayer\\Capabilities"
+                           L"\\FileAssociations",
+                           L".eptestvideo", capValAfter) &&
                        !keyExists(L"Software\\Classes\\EasyPlayer.Test");
         if (!extKeyExisted) {
             RegDeleteTreeW(HKEY_CURRENT_USER,
                            L"Software\\Classes\\.eptestvideo");
             RegDeleteTreeW(HKEY_CURRENT_USER,
                            L"Software\\Classes\\.eptestmusic");
+            RegDeleteTreeW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+                L"\\FileExts\\.eptestvideo");
+            RegDeleteTreeW(
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+                L"\\FileExts\\.eptestmusic");
         }
         if (!appKeyExisted && CountAssocRegistered() == 0)
             RegDeleteTreeW(HKEY_CURRENT_USER,
                            L"Software\\Classes\\Applications\\EasyPlayer.exe");
-        all &= check("file assoc register/unregister (temp ext)",
+        all &= check("file assoc Win11 default register/unregister (temp ext)",
                      registered && removed &&
                      readUserChoice() == userChoiceBefore,
                      "userChoice=" + WideToUtf8(userChoiceBefore));
@@ -16463,6 +17128,8 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.aspectMode = 1; g_set.rotation = 90;
         g_set.brightness = 20; g_set.contrast = -10; g_set.saturation = 15;
         g_set.subFontSize = 70; g_set.subPos = 90; g_set.subColor = 1;
+        g_set.subBackOn = true; g_set.subBackColor = 0;
+        g_set.subBackOpacity = 60;
         g_set.subDelayMs = 250; g_set.audioDelayMs = 300;
         ApplyMpvSettings();
         std::string aspect = g_mpv.GetString("video-aspect-override");
@@ -16496,6 +17163,23 @@ static int RunSelfTest(const std::wstring& file) {
         ApplyMpvSettings();
         all &= check("mpv aspect fill (keepaspect off)",
                      !g_mpv.GetFlag("keepaspect", true));
+        {
+            // Subtitle background box (v2.0.36): on -> background-box
+            // + #99 000000 (60% opacity black); off -> outline.
+            std::string borderStyle = g_mpv.GetString("sub-border-style");
+            std::string backColor = g_mpv.GetString("sub-back-color");
+            bool backOnOk =
+                borderStyle.find("background-box") != std::string::npos &&
+                backColor.find("000000") != std::string::npos;
+            g_set.subBackOn = false;
+            ApplyMpvSettings();
+            std::string borderOff = g_mpv.GetString("sub-border-style");
+            all &= check("mpv subtitle background box on/off (v2.0.36)",
+                         backOnOk &&
+                             borderOff.find("outline") != std::string::npos,
+                         "style=" + borderStyle + " back=" + backColor +
+                             " off=" + borderOff);
+        }
         g_set = Settings();
         ApplyMpvSettings();
     }
@@ -18675,6 +19359,7 @@ static int RunSelfTest(const std::wstring& file) {
             RegisterClassW(&wc);
         }
         HWND prevMain2 = g_main, prevVideo = g_video;
+        HWND prevBarBg = g_barBg;
         HWND prevBtns[] = {g_btnPlay, g_btnSpeed, g_btnCc, g_btnMute,
                            g_btnUpdate, g_btnCaption, g_seek, g_vol,
                            g_status, g_time, g_musicLabel, g_tooltip};
@@ -18737,6 +19422,58 @@ static int RunSelfTest(const std::wstring& file) {
             resizeOk = measure("fullscreen", true) && resizeOk;
             SetFullscreen(false);
             resizeOk = measure("fs-restore", false) && resizeOk;
+            // Opaque bar background + position-based auto-hide
+            // activity (v2.0.36): barBg is a visible bottom strip
+            // in windowed and fullscreen, hides with the bar, and
+            // only real cursor movement counts as activity.
+            // (WS_VISIBLE style, not IsWindowVisible: main2's
+            // ancestor chain is not visible in session 0.)
+            {
+                RECT client{}, br{};
+                GetClientRect(main2, &client);
+                if (g_barBg) GetWindowRect(g_barBg, &br);
+                int barStage = 0;
+                bool barBgOk = g_barBg && (GetWindowLongPtrW(g_barBg, GWL_STYLE) & WS_VISIBLE) &&
+                               br.right - br.left == client.right &&
+                               br.bottom - br.top == BarH();
+                if (barBgOk) barStage |= 1;
+                SetFullscreen(true);
+                GetClientRect(main2, &client);
+                if (g_barBg) GetWindowRect(g_barBg, &br);
+                if (g_barBg && (GetWindowLongPtrW(g_barBg, GWL_STYLE) & WS_VISIBLE) &&
+                    br.right - br.left == client.right &&
+                    br.bottom - br.top == BarH())
+                    barStage |= 2;
+                barBgOk = barBgOk && (barStage & 2);
+                g_barVisible = false;
+                Layout();
+                if (g_barBg && !(GetWindowLongPtrW(g_barBg, GWL_STYLE) & WS_VISIBLE)) barStage |= 4;
+                barBgOk = barBgOk && (barStage & 4);
+                g_barVisible = true;
+                Layout();
+                if (g_barBg && (GetWindowLongPtrW(g_barBg, GWL_STYLE) & WS_VISIBLE)) barStage |= 8;
+                barBgOk = barBgOk && (barStage & 8);
+                SetFullscreen(false);
+                bool cursorOk =
+                    !CursorMovedEnough(POINT{100, 100}, POINT{100, 100}) &&
+                    !CursorMovedEnough(POINT{100, 100}, POINT{102, 101}) &&
+                    CursorMovedEnough(POINT{100, 100}, POINT{103, 100}) &&
+                    CursorMovedEnough(POINT{100, 100}, POINT{100, 90});
+                char bb[256];
+                snprintf(bb, sizeof bb,
+                         "barBg=%d stage=%d cursor=%d bg=%p vis=%d rect=%ldx%ld "
+                         "client=%ldx%ld barH=%d mainVis=%d bgStyle=%llx barVis=%d mini=%d; ",
+                         barBgOk ? 1 : 0, barStage, cursorOk ? 1 : 0,
+                         (void*)g_barBg,
+                         g_barBg && (GetWindowLongPtrW(g_barBg, GWL_STYLE) & WS_VISIBLE) ? 1 : 0,
+                         br.right - br.left, br.bottom - br.top,
+                         client.right, client.bottom, BarH(),
+                         IsWindowVisible(main2) ? 1 : 0,
+                         (unsigned long long)(g_barBg ? GetWindowLongPtrW(g_barBg, GWL_STYLE) : 0),
+                         g_barVisible ? 1 : 0, g_miniMode ? 1 : 0);
+                resizeDetail += bb;
+                resizeOk = resizeOk && barBgOk && cursorOk;
+            }
             resizeOk = resizeOk && g_dwmTransitionsDisabled;
             // v2.0.33 restore overlay: letterbox math matches
             // mpv's own rounding (measured screenshot bboxes),
@@ -19000,6 +19737,7 @@ static int RunSelfTest(const std::wstring& file) {
         }
         g_main = prevMain2;
         g_video = prevVideo;
+        g_barBg = prevBarBg;
         g_btnPlay = prevBtns[0]; g_btnSpeed = prevBtns[1];
         g_btnCc = prevBtns[2]; g_btnMute = prevBtns[3];
         g_btnUpdate = prevBtns[4]; g_btnCaption = prevBtns[5];

@@ -1454,3 +1454,75 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (Enter/Esc/F/F11/더블클릭, 2.4:1+자막, 4K 포함).
   최대화/복구도 1627→1626, 1044→1043 유지. 설치·실기
   확인은 사용자 몫.
+
+### v2.0.36 전체화면 바 자동숨김+바 배경 불투명, 자막 뒷배경, 설정 적용 버튼, Win11 파일 연결 (2026-12-21)
+- 사용자 지시: "전체화면에서 메뉴바가 사라지지 않아. 메뉴바가
+  배경이 투명하면 어떡하냐 디자인이 그지되자나" + "설정 자막에서
+  자막 뒷배경 설정도 만들어줘 / 설정에 적용버튼도 넣어줘 / 파일
+  연결 부분에 윈도우 11부터 생긴 기능적용해야지 이런식이면
+  연결안되자나 / easyzip, easypic에서 활용한 방법 넣어줘".
+- **바 배경 투명 원인 (확정)**: 바 전용 창이 없고 버튼/슬라이더만
+  메인 창 자식 컨트롤이라 바 배경은 메인 창 WM_ERASEBKGND에서만
+  그려졌다. 전체화면에서는 영상 자식이 클라이언트 전체 높이를
+  차지해 그 칠이 영상 아래 깔리고, 버튼 사이 틈으로 영상이
+  비쳤다. 빨간 테스트 영상 실측: 바 틈 픽셀 (1280,1030) 등
+  255,24,0 (영상색), 상태줄/슬라이더 자체 배경만 27,30,36.
+- **바 배경 수정**: 불투명 자식 창 `EasyPlayerBarBg` 추가.
+  Layout에서 바 영역 전체 크기로 배치, 영상 위·컨트롤 아래
+  z-order, 스킨 barBg 단색+상단 구분선+그룹 divider 그림,
+  WM_NCHITTEST=HTTRANSPARENT라 바 틈 클릭/휠/더블클릭/우클릭은
+  기존처럼 영상/메인으로 전달. 일반/전체화면 모두 적용.
+- **자동숨김**: 기존은 WM_MOUSEMOVE 타임스탬프만 믿어, 창
+  표시/숨김/이동 등으로 정지한 커서 아래 창이 바뀔 때 생기는
+  합성 WM_MOUSEMOVE에 idle 타이머가 리셋될 수 있는 구조였다
+  (v2.0.35 재현 실행에서 정지 4초에도 버튼 12/13 표시; 디버그
+  계측에서는 커서 정지 구간 idle 정상 증가 확인 — 합성 메시지
+  발생원은 특정 못 했으므로 확정 원인으로 과장하지 말 것).
+  실제 커서 위치가 2px 초과로 바뀐 경우에만 활동으로 인정하고,
+  500ms 타이머에서도 커서 이동을 폴링한다. 바 위 hover 유지,
+  일시정지 유지, 메뉴/설정창 열림 유지 규칙은 그대로. 커서가
+  바 영역에 남아 있으면 숨지 않는 것이 규칙상 정상.
+- **자막 뒷배경**: 설정 자막 탭에 켜기/색(검정·흰색·회색·파랑)/
+  불투명도(0~100%, 기본 꺼짐·검정·60%) 추가. mpv
+  `sub-border-style=background-box` + `sub-back-color=#AARRGGBB`,
+  끄면 outline-and-shadow. 크기/위치/색/뒷배경 변경은 즉시
+  미리보기, 취소/X는 저장값으로 되돌림. 저장 키 subBackOn/
+  subBackColor/subBackOpacity.
+- **설정 적용 버튼**: 확인(적용+닫기)/적용(적용하고 창 유지)/
+  취소. 적용 후 draft를 적용값으로 다시 잡아 이후 취소가 적용
+  전으로 되돌리지 않게 하고, 파일 연결 체크는 실제 레지스트리
+  상태로 갱신.
+- **파일 연결 Win11 방식 (easyzip/easypic 방식 이식)**: 기존은
+  OpenWithProgids 등록만 해 실제 기본 프로그램이 안 됐다.
+  ProgID(FriendlyTypeName/EditFlags/DefaultIcon/shell open),
+  Applications SupportedTypes, Capabilities
+  (HKCU\Software\EasyPlayer\Capabilities + FileAssociations),
+  RegisteredApplications, App Paths 등록 + 체크한 확장자는
+  UserChoice ProgId+Hash(easyzip UserChoiceHash 알고리즘 이식,
+  BCrypt MD5, 분 경계 재시도)를 써서 실제 기본 프로그램으로
+  연결. 체크 해제 시 EasyPlayer 소유 항목만 제거(UserChoice/
+  UserChoiceLatest도 소유일 때만, 다른 프로그램 것은 안 건드림).
+  설정에 "Windows 기본 앱 설정 열기" 버튼
+  (ms-settings:defaultapps?registeredAppUser=EasyPlayer).
+  **설치/첫 실행 자동 등록 금지 규칙 유지** — 시작 시에는 이미
+  등록된 경우 경로 갱신만, --register는 no-op, --unregister는
+  Capabilities/RegisteredApplications/App Paths까지 정리.
+  구버전 체크만 돼 있던 확장자는 확인/적용 시 실제 기본 연결로
+  마이그레이션된다.
+- **검증**: 빌드 오류·경고 0, selftest 65개 PASS(신규: Win11
+  파일 연결 임시 확장자 등록/해제+실제 .mp4 UserChoice 무변경,
+  자막 뒷배경 background-box/#99000000/해제). 사용자 세션
+  하네스(빨간 영상+같은 이름 SMI): 전체화면 바 표시→정지 4초
+  버튼 0/13+바 배경 숨김→이동 시 표시→바 hover 4초 유지→
+  일시정지 4초 유지→재개 후 정지 시 숨김. 바 틈 픽셀 dark
+  27,30,36 / light 243,245,248 / blue 18,40,66 (각 스킨 barBg와
+  일치, 영상 안 비침). 자막 뒷배경 박스 캡처 확인(빨간 영상 위
+  60% 검정 박스 102,9,0). 설정 자막 탭/파일 연결 탭 캡처,
+  적용 클릭 후 창 유지 확인. settings.ini 복원 확인.
+- 배포: Setup.exe 106,750,910B + Setup.zip 105,776,761B
+  (dist 2개만), programs 수동 배포(EasyPlayer만 — 공용
+  deploy_programs.ps1 DryRun에서 EasyDownload v1.8.52까지
+  같이 올라가는 것을 확인해 수동으로 분리), 카드 v2.0.36·
+  versions.json 해시/크기 일치, 라이브 200·크기 일치, 구버전
+  서버 파일 삭제. 설치·실기 확인은 사용자 몫 (특히 파일 연결
+  체크 후 실제 기본 프로그램 연결 여부).
