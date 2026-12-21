@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.20";
+static const wchar_t* kAppVersion = L"2.0.21";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -5058,6 +5058,7 @@ struct SubTranslateJob {
     std::string trackLangHint;  // mapped source code or ""
     int fileGen = 0;
     std::atomic<bool> cancel{false};
+    bool keepChromeAlive = false;  // batch: reuse headless Chrome next file
     std::function<void(int, const std::wstring&)> progress;  // percent, text
     // output
     int state = 0;  // 0 running, 1 done, 2 cancelled, 3 error, 4 already-target
@@ -5258,10 +5259,16 @@ static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
     }
     // The headless instance is ours alone: close it when the job ends
     // (language packs persist in its profile for the next job).
+    // Batch translation keeps the headless Chrome alive between
+    // files (v2.0.21): relaunching + pack checks cost ~15s per file
+    // measured, translation itself is under a second for 20 cues.
     struct HeadlessCloser {
         int port;
-        ~HeadlessCloser() { CloseHeadlessTranslateChrome(port); }
-    } headlessCloser{port};
+        bool keepAlive;
+        ~HeadlessCloser() {
+            if (!keepAlive) CloseHeadlessTranslateChrome(port);
+        }
+    } headlessCloser{port, job.keepChromeAlive};
     std::string targetId = FindTranslateTarget(port);
     if (targetId.empty()) {
         job.message = L"크롬 번역 페이지를 열지 못했습니다.";
@@ -5307,9 +5314,11 @@ static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
         std::string js =
             "(()=>{window.__epDet={state:'working',progress:0};"
             "(async()=>{try{"
-            "const d=await LanguageDetector.create({monitor(m){"
+            "if(!window.__epDetector){"
+            "window.__epDetector=await LanguageDetector.create({monitor(m){"
             "m.addEventListener('downloadprogress',e=>{"
-            "window.__epDet.progress=e.loaded;});}});"
+            "window.__epDet.progress=e.loaded;});}});}"
+            "const d=window.__epDetector;"
             "const r=await d.detect(" +
             std::string("\"") + JsonEscape(sample) + "\"" +
             ");const top=r&&r[0]?r[0]:{};"
@@ -5361,8 +5370,10 @@ static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
     {
         std::string js =
             "(()=>{window.__epTr={state:'working',progress:0};"
-            "window.__epTranslator=null;"
             "(async()=>{try{"
+            "if(window.__epTranslator&&window.__epTranslatorKey==='" +
+            SanitizeLangCode(source, "en") + "->" + target +
+            "'){window.__epTr={state:'done',progress:1};return;}"
             "const avail=await Translator.availability({sourceLanguage:'" +
             SanitizeLangCode(source, "en") + "',targetLanguage:'" + target +
             "'});"
@@ -5373,6 +5384,8 @@ static bool RunSubTranslateJobOnce(SubTranslateJob& job) {
             "',monitor(m){m.addEventListener('downloadprogress',e=>{"
             "window.__epTr.progress=e.loaded;});}});"
             "window.__epTranslator=t;"
+            "window.__epTranslatorKey='" +
+            SanitizeLangCode(source, "en") + "->" + target + "';"
             "window.__epTr={state:'done',progress:1};"
             "}catch(e){window.__epTr={state:'error',"
             "error:e.name+': '+e.message};}})();return 'started';})()";
@@ -7802,6 +7815,7 @@ static std::vector<BatchItemResult> RunBatchTranslate(
             continue;
         }
         SubTranslateJob job;
+        job.keepChromeAlive = i + 1 < total;
         job.cues = cues;
         job.mediaPath = files[i];
         job.target = target;
@@ -9420,7 +9434,8 @@ static void ShowContextMenu(int x, int y) {
 static HWND g_playlistList = nullptr;
 static int g_dockSide = 0;  // 0 detached, 1 right, 2 left
 static bool g_playlistRefreshing = false;
-static const int PLAYLIST_W = 280;
+static const int PLAYLIST_W = 280;  // at 96 DPI
+static int PlaylistW() { return DpiScale(PLAYLIST_W, g_dpi); }
 
 static void RefreshPlaylistUi() {
     if (!g_playlistList) return;
@@ -9444,19 +9459,19 @@ static void DockPlaylistToMain() {
     GetMonitorInfoW(mon, &mi);
     int side = g_dockSide;
     if (side == 0) side = 1;
-    int x = (side == 1) ? mr.right : mr.left - PLAYLIST_W;
-    if (side == 1 && x + PLAYLIST_W > mi.rcWork.right &&
-        mr.left - PLAYLIST_W >= mi.rcWork.left) {
+    int x = (side == 1) ? mr.right : mr.left - PlaylistW();
+    if (side == 1 && x + PlaylistW() > mi.rcWork.right &&
+        mr.left - PlaylistW() >= mi.rcWork.left) {
         side = 2;
-        x = mr.left - PLAYLIST_W;
+        x = mr.left - PlaylistW();
     } else if (side == 2 && x < mi.rcWork.left &&
-               mr.right + PLAYLIST_W <= mi.rcWork.right) {
+               mr.right + PlaylistW() <= mi.rcWork.right) {
         side = 1;
         x = mr.right;
     }
-    x = std::clamp(x, (int)mi.rcWork.left, (int)mi.rcWork.right - PLAYLIST_W);
+    x = std::clamp(x, (int)mi.rcWork.left, (int)mi.rcWork.right - PlaylistW());
     g_dockSide = side;
-    SetWindowPos(g_playlistWnd, nullptr, x, mr.top, PLAYLIST_W,
+    SetWindowPos(g_playlistWnd, nullptr, x, mr.top, PlaylistW(),
                  mr.bottom - mr.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -9631,7 +9646,7 @@ static void TogglePlaylistWindow() {
         g_playlistWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"EasyPlayerPlaylist",
             L"재생목록 - EasyPlayer",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            0, 0, PLAYLIST_W, 480, g_main, nullptr, inst, nullptr);
+            0, 0, PlaylistW(), DpiScale(480, g_dpi), g_main, nullptr, inst, nullptr);
         if (!g_playlistWnd) return;
         g_dockSide = 1;
         DockPlaylistToMain();
@@ -11569,7 +11584,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.20", std::wstring(kAppVersion) == L"2.0.20",
+    all &= check("version is 2.0.21", std::wstring(kAppVersion) == L"2.0.21",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
