@@ -40,7 +40,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.27";
+static const wchar_t* kAppVersion = L"2.0.28";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -4161,7 +4161,7 @@ static std::wstring HotkeyHelpText() {
         L"Ctrl+U\tURL 열기\n"
         L"Esc\t미니 모드 끄기 (전체화면이 아닐 때)\n"
         L"우클릭\t메뉴 (열기/재생/영상/소리/자막/재생목록/스킨)\n"
-        L"F1\t이 단축키 목록\n\n"
+        L"F1\t설정창 단축키 탭 (목록/바꾸기)\n\n"
         L"화면 클릭으로는 일시정지되지 않습니다. 재생/일시정지는 "
         L"스페이스바와 재생 버튼만 됩니다.";
 }
@@ -4230,7 +4230,7 @@ static std::wstring FileInfoText() {
     if (!title.empty()) s += L"제목: " + Utf8ToWide(title) + L"\n";
     return s;
 }
-// Modeless text window (단축키 목록/파일 정보): unowned, minimizable,
+// Modeless text window (파일 정보): unowned, minimizable,
 // copyable, never disables the player. One window per title; asking
 // again updates the text and brings it forward.
 struct TextWindow {
@@ -4238,7 +4238,7 @@ struct TextWindow {
     HWND edit = nullptr;
     HFONT font = nullptr;
 };
-static TextWindow g_hotkeyWin, g_fileInfoWin;
+static TextWindow g_fileInfoWin;
 static LRESULT CALLBACK TextWindowProc(HWND hwnd, UINT msg, WPARAM wp,
                                        LPARAM lp) {
     TextWindow* tw =
@@ -4318,6 +4318,11 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
 }
 // Remappable letter hotkeys (v2.0.23): 음소거/항상 위에/북마크/
 // 전체화면/파일 열기. Duplicates and fixed keys (Z/X/U) are rejected.
+// v2.0.28 (user: "단축키 설정창은 설정창에 있어야지"): there is no
+// separate hotkey window anymore. Changing keys lives in the
+// settings window's 단축키 tab (see SettingsProc tab 9); F1 and any
+// other entry point open that tab. Edits there are a draft applied
+// on 확인 and discarded on 취소, like every other settings tab.
 static int* HotkeyPtr(int action) {
     switch (action) {
     case 0: return &g_set.keyMute;
@@ -4333,153 +4338,45 @@ static const wchar_t* HotkeyActionName(int action) {
                                      L"전체화면", L"파일 열기"};
     return (action >= 0 && action < 5) ? names[action] : L"";
 }
-static bool TrySetHotkey(int action, int key) {
+static bool TrySetHotkeyValue(int* keys, int action, int key) {
+    if (!keys || action < 0 || action >= 5) return false;
     if (key < 'A' || key > 'Z') return false;
     if (key == 'Z' || key == 'X' || key == 'U') return false;  // fixed
     for (int i = 0; i < 5; i++)
-        if (i != action && *HotkeyPtr(i) == key) return false;
+        if (i != action && keys[i] == key) return false;
+    keys[action] = key;
+    return true;
+}
+static bool TrySetHotkey(int action, int key) {
+    int keys[5];
+    for (int i = 0; i < 5; i++) keys[i] = *HotkeyPtr(i);
+    if (!TrySetHotkeyValue(keys, action, key)) return false;
     *HotkeyPtr(action) = key;
     return true;
 }
-static HWND g_hotkeyEditWin = nullptr;
+static void OpenSettingsDialog(int initialTab = 0);  // fwd (settings, below)
+// Settings 단축키 tab draft (initialised from g_set when the
+// settings window opens; 확인 copies it into the applied settings).
+static int g_hotkeyDraft[5] = {'M', 'T', 'B', 'F', 'O'};
 static int g_hotkeyCapture = -1;  // action waiting for a key press
-static void RefreshHotkeyEditList(HWND hwnd) {
-    HWND list = GetDlgItem(hwnd, 1);
+static void InitHotkeyDraft() {
+    for (int i = 0; i < 5; i++) g_hotkeyDraft[i] = *HotkeyPtr(i);
+    g_hotkeyCapture = -1;
+}
+static void RefreshHotkeyDraftList(HWND list) {
     if (!list) return;
+    int sel = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     for (int i = 0; i < 5; i++) {
         std::wstring label = std::wstring(HotkeyActionName(i)) + L"\t" +
-                             std::wstring(1, (wchar_t)*HotkeyPtr(i));
+                             std::wstring(1, (wchar_t)g_hotkeyDraft[i]);
         SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
+    SendMessageW(list, LB_SETCURSEL, sel >= 0 && sel < 5 ? sel : 0, 0);
 }
-static LRESULT CALLBACK HotkeyEditProc(HWND hwnd, UINT msg, WPARAM wp,
-                                       LPARAM lp) {
-    switch (msg) {
-    case WM_COMMAND: {
-        int id = LOWORD(wp);
-        if (id == 2) {  // 바꾸기: capture next letter key
-            int sel = (int)SendMessageW(GetDlgItem(hwnd, 1), LB_GETCURSEL,
-                                        0, 0);
-            if (sel >= 0 && sel < 5) {
-                g_hotkeyCapture = sel;
-                SetWindowTextW(GetDlgItem(hwnd, 4),
-                               (std::wstring(HotkeyActionName(sel)) +
-                                L": 새 키를 눌러주세요 (A-Z)")
-                                   .c_str());
-                SetFocus(hwnd);
-            }
-            return 0;
-        }
-        if (id == 3) {  // 초기화
-            g_set.keyMute = 'M'; g_set.keyTop = 'T';
-            g_set.keyBookmark = 'B'; g_set.keyFull = 'F';
-            g_set.keyOpen = 'O';
-            SaveSettings();
-            RefreshHotkeyEditList(hwnd);
-            SetWindowTextW(GetDlgItem(hwnd, 4), L"기본값으로 되돌렸습니다");
-            return 0;
-        }
-        if (id == IDCANCEL) { DestroyWindow(hwnd); return 0; }
-        break;
-    }
-    case WM_KEYDOWN: {
-        if (g_hotkeyCapture >= 0) {
-            int action = g_hotkeyCapture;
-            g_hotkeyCapture = -1;
-            if (wp == VK_ESCAPE) {
-                SetWindowTextW(GetDlgItem(hwnd, 4), L"취소했습니다");
-            } else if (TrySetHotkey(action, (int)wp)) {
-                SaveSettings();
-                RefreshHotkeyEditList(hwnd);
-                SetWindowTextW(
-                    GetDlgItem(hwnd, 4),
-                    (std::wstring(HotkeyActionName(action)) + L" = " +
-                     std::wstring(1, (wchar_t)wp) + L" 로 바꿨습니다")
-                        .c_str());
-            } else {
-                SetWindowTextW(GetDlgItem(hwnd, 4),
-                               L"쓸 수 없는 키입니다 (중복이거나 고정 키 Z/X/U)");
-            }
-            return 0;
-        }
-        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
-        break;
-    }
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        if (g_hotkeyEditWin == hwnd) g_hotkeyEditWin = nullptr;
-        g_hotkeyCapture = -1;
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-static void OpenHotkeyEdit() {
-    if (g_hotkeyEditWin && IsWindow(g_hotkeyEditWin)) {
-        ShowWindow(g_hotkeyEditWin, SW_RESTORE);
-        SetForegroundWindow(g_hotkeyEditWin);
-        return;
-    }
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = HotkeyEditProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"EasyPlayerHotkeys";
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        RegisterClassW(&wc);
-        registered = true;
-    }
-    int dpi = DpiForAnchor(g_main);
-    auto S = [&](int v) { return DpiScale(v, dpi); };
-    RECT mr{};
-    if (g_main) GetWindowRect(g_main, &mr);
-    int w = S(380), h = S(300);
-    int x = mr.left + std::max(0, (int)(mr.right - mr.left - w) / 2);
-    int y = mr.top + S(80);
-    g_hotkeyEditWin = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerHotkeys", L"단축키 바꾸기",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h,
-        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!g_hotkeyEditWin) return;
-    HFONT font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                             DEFAULT_PITCH, L"Malgun Gothic");
-    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
-                  int cx, int cy, int cw, int ch, int id) {
-        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
-                                 S(cx), S(cy), S(cw), S(ch),
-                                 g_hotkeyEditWin, (HMENU)(INT_PTR)id,
-                                 GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-        return c;
-    };
-    mk(L"STATIC", L"바꿀 항목을 고르고 [키 바꾸기]를 누른 뒤 새 키를 누르세요.",
-       0, 16, 12, 348, 36, 0);
-    mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 16, 52, 348,
-       130, 1);
-    {
-        static int tabs[] = {180};
-        SendMessageW(GetDlgItem(g_hotkeyEditWin, 1), LB_SETTABSTOPS, 1,
-                     (LPARAM)tabs);
-    }
-    mk(L"BUTTON", L"키 바꾸기", BS_DEFPUSHBUTTON, 16, 194, 100, 30, 2);
-    mk(L"BUTTON", L"기본값으로", 0, 124, 194, 100, 30, 3);
-    mk(L"BUTTON", L"닫기", 0, 264, 194, 100, 30, IDCANCEL);
-    mk(L"STATIC", L"Space/방향키/Z/X/Ctrl+U 등은 고정입니다.", 0, 16, 234,
-       348, 20, 4);
-    RefreshHotkeyEditList(g_hotkeyEditWin);
-    SendMessageW(GetDlgItem(g_hotkeyEditWin, 1), LB_SETCURSEL, 0, 0);
-    ShowWindow(g_hotkeyEditWin, SW_SHOW);
-    SetForegroundWindow(g_hotkeyEditWin);
-}
-
 static void ShowHotkeys() {
-    ShowModelessText(g_hotkeyWin, L"EasyPlayer 단축키", HotkeyHelpText());
+    // 단축키 tab of the settings window (v2.0.28); no separate window.
+    OpenSettingsDialog(9);
 }
 static void ShowFileInfo() {
     ShowModelessText(g_fileInfoWin, L"파일 정보", FileInfoText());
@@ -4782,7 +4679,6 @@ static int BarH() { return DpiScale(BAR_H, g_dpi); }
 static HFONT g_font = nullptr;
 static HFONT g_iconFont = nullptr;
 
-static void OpenSettingsDialog(int initialTab = 0);  // fwd
 static void OpenCaptionSettingsUi(HWND owner);  // fwd
 static void TogglePlaylistWindow();     // fwd
 static void DockPlaylistToMain();       // fwd
@@ -5017,7 +4913,8 @@ static void OpenSubtitleDialog() {
 // ---------- subtitle file translation (stage 4, v2.0.8) ----------
 // Translates the selected text subtitle (embedded track or external
 // file) with Chrome's built-in Translator API and saves the result as
-// translated subtitle naming (see TranslatedSubPath below)
+// saved as <파일이름>.smi next to the media (no language suffix,
+// v2.0.28; see DefaultSubtitlePath/ResolveSubtitleSavePath below)
 // file, then selects it. Measured 2026-12-21 on this PC (Chrome 159,
 // temp profile, http://127.0.0.1 page = secure context):
 //  - Translator/LanguageDetector exist; availability en->ko/ja->ko is
@@ -5540,27 +5437,63 @@ static std::vector<std::wstring> CollectSubtitleFiles(
     return out;
 }
 
-// <media>.<target>.<ext> next to the media (ext from the subtitle
-// format setting, SMI by default). An existing file is never
-// overwritten: if that name is the source subtitle or already taken,
-// <media>.<target>.translated.<ext> is used instead (a stale
-// .translated file from an earlier run is replaced).
-static std::wstring TranslatedSubPath(const std::wstring& mediaPath,
-                                      const std::string& target,
-                                      const std::wstring& sourceSubPath,
-                                      const std::string& format = "") {
-    std::string suffix = target;
-    for (auto& c : suffix) c = (char)tolower((unsigned char)c);
+// Default subtitle save name (v2.0.28, user: "자막을 저장하면,
+// 파일이름.smi 이런식으로 저장되어야지. 왜 한국어라고 ko가 붙냐"):
+// <파일이름>.<ext> next to the media/source file, ext from the
+// subtitle format setting (SMI by default). NO language suffix
+// (.ko.smi), NO avoidance suffix (.translated/.whisper) is ever
+// added by us. When that name is already taken the user is asked
+// (ResolveSubtitleSavePath): overwrite it, save under a different
+// name they pick, or cancel. The same rule covers extraction,
+// translation (single/batch), and edited-subtitle saving.
+static std::wstring DefaultSubtitlePath(const std::wstring& mediaPath,
+                                        const std::string& format = "") {
     std::wstring ext =
         SubFormatExt(format.empty() ? g_set.subFileFormat : format);
-    std::wstring out = DirName(mediaPath) + L"\\" + StemName(mediaPath) +
-                       L"." + Utf8ToWide(suffix) + ext;
-    bool sameAsSource = !sourceSubPath.empty() &&
-                        _wcsicmp(out.c_str(), sourceSubPath.c_str()) == 0;
-    if (sameAsSource || FileExists(out))
-        out = DirName(mediaPath) + L"\\" + StemName(mediaPath) + L"." +
-              Utf8ToWide(suffix) + L".translated" + ext;
-    return out;
+    return DirName(mediaPath) + L"\\" + StemName(mediaPath) + ext;
+}
+// Kept name for the translation call sites; target/source no longer
+// affect the name (no .ko, no .translated avoidance, v2.0.28).
+static std::wstring TranslatedSubPath(const std::wstring& mediaPath,
+                                      const std::string& /*target*/,
+                                      const std::wstring& /*sourceSubPath*/,
+                                      const std::string& format = "") {
+    return DefaultSubtitlePath(mediaPath, format);
+}
+static bool PickSaveSubtitlePath(HWND owner,
+                                 const std::wstring& defaultName,
+                                 std::wstring& outPath,
+                                 const std::wstring& initialDir = L"");
+// Decide the actual save path for a default name, on the UI thread
+// BEFORE a long job starts. No existing file: the default name as
+// is. Existing file (or forceAsk for a name another queued file
+// will also save to): ask — 예 = overwrite that exact name,
+// 아니오 = pick a different name in the save dialog, 취소 = do not
+// save (for a queue, that file only is skipped). Returns false on
+// cancel. In selftest no modal is shown and an existing file is
+// never overwritten (returns false), so tests can assert the
+// no-silent-overwrite half; the dialog itself is user-verified.
+static bool ResolveSubtitleSavePath(HWND owner,
+                                    const std::wstring& defaultPath,
+                                    std::wstring& outPath,
+                                    bool forceAsk = false) {
+    outPath = defaultPath;
+    if (!forceAsk && !FileExists(defaultPath)) return true;
+    if (g_selfTest) return false;
+    std::wstring msg =
+        L"저장할 자막 파일이 이미 있습니다.\n" + defaultPath +
+        L"\n\n예: 이 파일을 덮어쓰기\n"
+        L"아니오: 다른 이름으로 저장 (이름 고르기)\n"
+        L"취소: 저장하지 않음 (여러 파일이면 이 파일만 건너뜀)";
+    int r = MessageBoxW(owner ? owner : g_main, msg.c_str(),
+                        L"EasyPlayer — 자막 저장",
+                        MB_YESNOCANCEL | MB_ICONQUESTION |
+                            MB_DEFBUTTON3);
+    if (r == IDYES) return true;
+    if (r == IDNO)
+        return PickSaveSubtitlePath(owner, BaseName(defaultPath),
+                                    outPath, DirName(defaultPath));
+    return false;
 }
 
 // ---- Chrome Translator API session over CDP ----
@@ -6153,9 +6086,10 @@ static LRESULT CALLBACK SubTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
 // a moment; the progress dialog is already up by then in the caller
 // flow below, so this runs inside the worker instead). Returns "" on
 // success or an 안내 message.
-static std::wstring PrepareSubTranslateJob(SubTranslateJob& job,
-                                           const Track& track,
-                                           const std::wstring& mediaPath) {
+static std::wstring PrepareSubTranslateJob(
+    SubTranslateJob& job, const Track& track,
+    const std::wstring& mediaPath,
+    const std::wstring& chosenOutputPath = L"") {
     job.mediaPath = mediaPath;
     job.target = g_set.translateLang;
     job.sourceSetting = g_set.subTranslateSource;
@@ -6193,7 +6127,10 @@ static std::wstring PrepareSubTranslateJob(SubTranslateJob& job,
     if (cues.empty())
         return L"자막에서 번역할 텍스트를 찾지 못했습니다.";
     job.cues = cues;
-    job.outputPath = TranslatedSubPath(mediaPath, job.target, sourceSubPath);
+    // Chosen on the UI thread before the job (overwrite ask, v2.0.28).
+    job.outputPath = chosenOutputPath.empty()
+                         ? DefaultSubtitlePath(mediaPath)
+                         : chosenOutputPath;
     return L"";
 }
 struct SubTranslateResult {
@@ -6385,11 +6322,20 @@ static void StartSubtitleTranslation(HWND owner) {
              L"텍스트 자막 트랙을 선택해주세요.");
         return;
     }
+    // Default name is <파일이름>.smi (no .ko); ask first when taken.
+    std::wstring outputPath;
+    if (!ResolveSubtitleSavePath(owner, DefaultSubtitlePath(mediaPath),
+                                 outputPath)) {
+        tell(L"자막 번역을 취소했습니다 (기존 파일 유지): " +
+             DefaultSubtitlePath(mediaPath));
+        return;
+    }
     StartSubTranslateDialog(
         owner,
         L"자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역",
-        [track, mediaPath](SubTranslateJob& job) {
-            return PrepareSubTranslateJob(job, track, mediaPath);
+        [track, mediaPath, outputPath](SubTranslateJob& job) {
+            return PrepareSubTranslateJob(job, track, mediaPath,
+                                          outputPath);
         });
 }
 // Translate a generated subtitle file (.smi/.srt, stage 5) into the saved
@@ -6404,10 +6350,21 @@ static void StartSubtitleTranslationFromFile(HWND owner,
         return;
     }
     int fileGen = g_fileGen;
+    // Same naming rule: <파일이름>.smi; when the generated file
+    // itself has that name, ask overwrite / other name / cancel
+    // before translating (never a .ko/.translated suffix).
+    std::wstring outputPath;
+    if (!ResolveSubtitleSavePath(owner, DefaultSubtitlePath(mediaPath),
+                                 outputPath)) {
+        SetStatusNote(L"생성 자막 번역을 취소했습니다 (기존 파일 유지): " +
+                      DefaultSubtitlePath(mediaPath));
+        return;
+    }
     StartSubTranslateDialog(
         owner,
         L"생성 자막 " + LangLabelForTarget(g_set.translateLang) + L"로 번역",
-        [srtPath, mediaPath, sourceLang, fileGen](SubTranslateJob& job) {
+        [srtPath, mediaPath, sourceLang, fileGen,
+         outputPath](SubTranslateJob& job) {
             job.mediaPath = mediaPath;
             job.target = g_set.translateLang;
             job.sourceSetting = sourceLang.empty() ? "auto" : sourceLang;
@@ -6425,8 +6382,7 @@ static void StartSubtitleTranslationFromFile(HWND owner,
             if (job.cues.empty())
                 return std::wstring(L"생성 자막에서 번역할 텍스트를 "
                                     L"찾지 못했습니다.");
-            job.outputPath =
-                TranslatedSubPath(mediaPath, job.target, srtPath);
+            job.outputPath = outputPath;
             return std::wstring();
         });
 }
@@ -6438,8 +6394,8 @@ static bool HasFileNow();  // fwd (menus section)
 // audio track is extracted to 16kHz mono WAV with the bundled ffmpeg,
 // whisper-cli.exe transcribes it, the result is saved next to the
 // media file in the chosen subtitle format (SMI by default, user
-// 2026-12-21; <stem>.smi, or <stem>.whisper.smi when <stem>.smi
-// already exists so a user subtitle is never overwritten) and applied
+// 2026-12-21; <파일이름>.smi, and when that name already exists the
+// user is asked overwrite / other name / cancel, v2.0.28) and applied
 // immediately. The whisper binaries (whisper-cli.exe + ggml/whisper
 // DLLs) ship beside
 // EasyPlayer.exe; the model is NOT in the installer and is downloaded
@@ -6837,19 +6793,12 @@ static CueFilterStats FilterWhisperCues(std::vector<SubCue>& cues,
     cues = kept;
     return st;
 }
-// <stem>.<ext> next to the media (ext from the subtitle format
-// setting, SMI by default); if that name is taken (existing user
-// subtitle) use <stem>.whisper.<ext> instead of overwriting it. A
-// stale .whisper file from an earlier generation is replaced.
+// <파일이름>.<ext> next to the media (v2.0.28 naming rule; no
+// .whisper avoidance suffix). The GUI resolves collisions with
+// ResolveSubtitleSavePath before the run starts.
 static std::wstring WhisperOutputPath(const std::wstring& mediaPath,
                                       const std::string& format = "") {
-    std::wstring ext =
-        SubFormatExt(format.empty() ? g_set.subFileFormat : format);
-    std::wstring plain =
-        DirName(mediaPath) + L"\\" + StemName(mediaPath) + ext;
-    if (!FileExists(plain)) return plain;
-    return DirName(mediaPath) + L"\\" + StemName(mediaPath) +
-           L".whisper" + ext;
+    return DefaultSubtitlePath(mediaPath, format);
 }
 static bool Sha256FileHex(const std::wstring& path, std::string& hexOut,
                           const std::atomic<bool>* cancel = nullptr) {
@@ -7638,7 +7587,7 @@ static bool RunWhisperJob(WhisperJob& job) {
         // subtitle under AppData instead of losing the work.
         std::wstring dir = AppDataDir() + L"\\generated";
         SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-        outPath = dir + L"\\" + StemName(job.mediaPath) + L".whisper" +
+        outPath = dir + L"\\" + StemName(job.mediaPath) +
                   SubFormatExt(job.subFormat);
         fellBack = true;
         if (!writeOut(outPath)) {
@@ -8041,6 +7990,32 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
     std::string langSetting = g_set.whisperLang;
     std::string deviceSetting = g_set.whisperDevice;
     std::string subFormat = g_set.subFileFormat;
+    // Save-name rule (v2.0.28): <파일이름>.smi next to each file, no
+    // suffix. Resolve every output on the UI thread before the long
+    // run: an existing name asks overwrite / other name / skip this
+    // file (also when two queued files would save to the same name).
+    std::vector<std::wstring> outputs;
+    {
+        std::vector<std::wstring> keptFiles;
+        for (auto& f : files) {
+            std::wstring def = WhisperOutputPath(f, subFormat);
+            bool planned = false;
+            for (auto& o : outputs)
+                if (_wcsicmp(o.c_str(), def.c_str()) == 0) planned = true;
+            std::wstring chosen;
+            if (!ResolveSubtitleSavePath(ui->dlg, def, chosen, planned)) {
+                WhisperUiLog(*ui, L"건너뜀 (기존 파일 유지): " + def);
+                continue;
+            }
+            keptFiles.push_back(f);
+            outputs.push_back(chosen);
+        }
+        files = keptFiles;
+        if (files.empty()) {
+            SetStatusNote(L"자막 추출을 취소했습니다 (기존 파일 유지)");
+            return;
+        }
+    }
     const WhisperModelSpec& spec = WhisperModelById(modelId);
     bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
     // Reset per-run state; the window and its log survive reruns.
@@ -8095,7 +8070,7 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
         WhisperUiLog(*ui, L"대기 " + std::to_wstring(i + 1) + L"/" +
                               std::to_wstring(files.size()) + L": " +
                               files[i]);
-    ui->worker = std::thread([ui, files, modelId, langSetting, deviceSetting, subFormat,
+    ui->worker = std::thread([ui, files, outputs, modelId, langSetting, deviceSetting, subFormat,
                               playingPath, playingAudioFfIndex,
                               playingDuration]() {
         auto samePath = [](const std::wstring& a, const std::wstring& b) {
@@ -8115,6 +8090,7 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             job->langSetting = langSetting;
             job->deviceSetting = deviceSetting;
             job->subFormat = subFormat;
+            job->outputOverride = outputs[i];
             bool isPlaying = samePath(files[i], playingPath);
             job->audioFfIndex = isPlaying ? playingAudioFfIndex : -1;
             job->durationSec = isPlaying ? playingDuration
@@ -8587,17 +8563,15 @@ static void SubSaveMenuState(std::wstring& label, bool& enabled) {
     }
     enabled = true;
 }
-static bool ConfirmOverwriteFile(HWND owner, const std::wstring& path) {
-    if (!FileExists(path)) return true;
-    if (g_selfTest) return false;  // never overwrite from a test
-    std::wstring msg = L"이미 있는 파일입니다. 덮어쓸까요?\n" + path;
-    return MessageBoxW(owner ? owner : g_main, msg.c_str(), L"EasyPlayer",
-                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
-}
-// Save-as dialog (SMI first = default format). Returns false on cancel.
+// Save-as dialog (SMI first = default format). The default name is
+// <파일이름>.smi and the dialog opens in that file's folder, so the
+// user can keep the name or type any other name (v2.0.28).
+// OFN_OVERWRITEPROMPT asks again if the chosen name exists.
+// Returns false on cancel.
 static bool PickSaveSubtitlePath(HWND owner,
                                  const std::wstring& defaultName,
-                                 std::wstring& outPath) {
+                                 std::wstring& outPath,
+                                 const std::wstring& initialDir) {
     std::vector<wchar_t> buf(4096, L'\0');
     wcsncpy_s(buf.data(), buf.size(), defaultName.c_str(), _TRUNCATE);
     OPENFILENAMEW ofn{};
@@ -8606,6 +8580,7 @@ static bool PickSaveSubtitlePath(HWND owner,
     ofn.lpstrFilter = L"SMI 자막 (*.smi)\0*.smi\0SRT 자막 (*.srt)\0*.srt\0";
     ofn.lpstrFile = buf.data();
     ofn.nMaxFile = (DWORD)buf.size();
+    ofn.lpstrInitialDir = initialDir.empty() ? nullptr : initialDir.c_str();
     ofn.lpstrDefExt = L"smi";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
     if (!GetSaveFileNameW(&ofn)) return false;
@@ -8628,8 +8603,12 @@ static void ApplySavedSubtitle(const std::wstring& path, bool delayBaked) {
     if (g_main) RefreshUi();
 }
 // Shared save path for the menu items and the editor. format is
-// "smi"/"srt" for a direct save next to the source/media, or "" for
-// 다른 이름으로 저장 (save dialog). Returns true when a file was saved.
+// "smi"/"srt" for a direct save, or "" for 다른 이름으로 저장 (save
+// dialog). Default name is always <영상 파일이름>.smi/.srt next to
+// the media file (v2.0.28) — even when the source subtitle was
+// movie.en.srt, no .en/.ko suffix is carried over. An existing
+// target asks overwrite / other name / cancel. Returns true when a
+// file was saved.
 static bool DoSaveEditedSubtitle(HWND owner,
                                  const std::vector<SubCue>& cues,
                                  const std::wstring& sourcePath,
@@ -8639,19 +8618,19 @@ static bool DoSaveEditedSubtitle(HWND owner,
                                  long long delayMs,
                                  std::wstring& savedPath) {
     HWND anchor = owner ? owner : g_main;
-    std::wstring base = !sourcePath.empty() ? sourcePath : mediaPath;
+    (void)sourcePath;  // naming follows the media file, not the source
+    std::wstring base = !mediaPath.empty() ? mediaPath : sourcePath;
     std::wstring target;
     if (format.empty()) {
-        std::wstring defName = StemName(base) +
-                               SubFormatExt(g_set.subFileFormat);
-        if (!PickSaveSubtitlePath(anchor, defName, target))
+        std::wstring defPath = DefaultSubtitlePath(base);
+        if (!PickSaveSubtitlePath(anchor, BaseName(defPath), target,
+                                  DirName(defPath)))
             return false;  // cancelled: not an error
     } else {
-        target = DirName(base) + L"\\" + StemName(base) +
-                 SubFormatExt(format);
-        if (!ConfirmOverwriteFile(anchor, target)) {
+        std::wstring defPath = DefaultSubtitlePath(base, format);
+        if (!ResolveSubtitleSavePath(anchor, defPath, target)) {
             SetStatusNote(L"자막 저장을 취소했습니다 (기존 파일 유지): " +
-                          target);
+                          defPath);
             return false;
         }
     }
@@ -8704,7 +8683,7 @@ static void SaveEditedSubtitle(HWND owner, const std::string& format) {
 }
 
 // ---- subtitle editor (자막 편집기: 줄 수정 + 싱크 조절 + 저장) ----
-// v2.0.27 (user): top-level menu item, window opens in front of the
+// Menu: inside 자막 submenu / CC menu (v2.0.28). Window opens in front of the
 // video (until the user clicks the video to raise it), double-click
 // a cue to seek the video there, sync buttons apply to the playing
 // subtitle immediately (mpv sub-delay), and one button aligns the
@@ -9151,18 +9130,23 @@ struct BatchItemResult {
     std::wstring input;
     std::wstring output;   // saved path when state == 1
     std::wstring message;  // skip/fail reason
-    int state = 3;         // 1 done, 4 already target (skip), 3 fail, 2 cancel
+    int state = 3;  // 1 done, 4 already target, 5 overwrite skipped,
+                    // 3 fail, 2 cancel
 };
 // Translate every file in order with the same job as the single-file
-// translation. Output naming keeps the no-overwrite rule
-// (<stem>.<target>.smi, or .<target>.translated.smi when taken);
-// already-target files are skipped (state 4), failures are reported
-// per file and never stop the rest of the batch.
+// translation. Output name is <파일이름>.smi next to each source
+// (v2.0.28, no .ko/.translated suffix). The GUI resolves each
+// output beforehand (overwrite / other name / skip, empty entry =
+// skipped); with no resolved outputs (CLI) an already-existing
+// default name is skipped instead of silently overwritten.
+// Already-target files are skipped (state 4), failures are
+// reported per file and never stop the rest of the batch.
 static std::vector<BatchItemResult> RunBatchTranslate(
     const std::vector<std::wstring>& files, const std::string& target,
     const std::string& sourceSetting, const std::string& format,
     std::atomic<bool>& cancel,
-    const std::function<void(int, const std::wstring&)>& progress) {
+    const std::function<void(int, const std::wstring&)>& progress,
+    const std::vector<std::wstring>& outputs = {}) {
     std::vector<BatchItemResult> results;
     int total = (int)files.size();
     for (int i = 0; i < total; i++) {
@@ -9182,6 +9166,17 @@ static std::vector<BatchItemResult> RunBatchTranslate(
                               std::to_wstring(total) + L" · " +
                               BaseName(files[i]) + L"\n" + text);
         };
+        std::wstring chosenOutput =
+            i < (int)outputs.size() ? outputs[i]
+                                    : DefaultSubtitlePath(files[i], format);
+        if (chosenOutput.empty() ||
+            (outputs.empty() && FileExists(chosenOutput))) {
+            r.state = 5;
+            r.message = L"기존 파일이 있어 건너뜀: " +
+                        DefaultSubtitlePath(files[i], format);
+            results.push_back(r);
+            continue;
+        }
         report(0, L"자막 파일 읽는 중…");
         std::vector<SubCue> cues = LoadSubtitleFileCues(files[i]);
         if (cues.empty()) {
@@ -9196,8 +9191,7 @@ static std::vector<BatchItemResult> RunBatchTranslate(
         job.mediaPath = files[i];
         job.target = target;
         job.sourceSetting = sourceSetting;
-        job.outputPath = TranslatedSubPath(files[i], target, files[i],
-                                           format);
+        job.outputPath = chosenOutput;
         int lastPct = 0;
         job.progress = [&](int pct, const std::wstring& text) {
             if (cancel) job.cancel = true;
@@ -9314,13 +9308,28 @@ static void StartBatchTranslate(HWND owner,
         std::wstring ask =
             L"자막 " + std::to_wstring(files.size()) + L"개를 " +
             targetLabel + L"로 일괄 번역할까요?\n"
-            L"결과는 각 파일 옆에 <이름>." +
-            Utf8ToWide(BaseLangCode(g_set.translateLang)) + ext +
-            L" 로 저장되고, 이미 있는 파일은 덮어쓰지 않습니다.\n"
+            L"결과는 각 파일 옆에 <파일이름>" + ext +
+            L" 로 저장됩니다. 같은 이름 파일이 있으면 파일마다 "
+            L"덮어쓸지/다른 이름으로 저장할지 묻습니다.\n"
             L"이미 " + targetLabel + L"인 파일은 건너뜁니다.";
         if (MessageBoxW(anchor, ask.c_str(), L"EasyPlayer",
                         MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
+    }
+    // Resolve every output name up front (UI thread): existing
+    // <파일이름>.smi asks overwrite / other name / skip this file.
+    std::vector<std::wstring> outputs;
+    for (auto& f : files) {
+        std::wstring def = DefaultSubtitlePath(f, g_set.subFileFormat);
+        bool planned = false;
+        for (auto& o : outputs)
+            if (!o.empty() && _wcsicmp(o.c_str(), def.c_str()) == 0)
+                planned = true;
+        std::wstring chosen;
+        if (ResolveSubtitleSavePath(anchor, def, chosen, planned))
+            outputs.push_back(chosen);
+        else
+            outputs.push_back(L"");  // skipped, reported in summary
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
@@ -9387,7 +9396,7 @@ static void StartBatchTranslate(HWND owner,
     std::string sourceSetting = g_set.subTranslateSource;
     std::string format = g_set.subFileFormat;
     g_subTranslating = true;
-    ui->worker = std::thread([ui, target, sourceSetting, format]() {
+    ui->worker = std::thread([ui, target, sourceSetting, format, outputs]() {
         ui->results = RunBatchTranslate(
             ui->files, target, sourceSetting, format, ui->cancel,
             [ui](int pct, const std::wstring& text) {
@@ -9397,7 +9406,8 @@ static void StartBatchTranslate(HWND owner,
                     ui->text = text;
                 }
                 if (ui->dlg) PostMessageW(ui->dlg, WM_APP_BATCH, 0, 0);
-            });
+            },
+            outputs);
         {
             std::lock_guard<std::mutex> lk(ui->mu);
             ui->finished = true;
@@ -9421,7 +9431,7 @@ static void FinishBatchUi(BatchTranslateUi& ui) {
     int lines = 0;
     for (auto& r : ui.results) {
         if (r.state == 1) done++;
-        else if (r.state == 4) skipped++;
+        else if (r.state == 4 || r.state == 5) skipped++;
         else if (r.state == 2) cancelled = true;
         else failed++;
         if (lines < 12) {
@@ -9431,6 +9441,9 @@ static void FinishBatchUi(BatchTranslateUi& ui) {
                           BaseName(r.output);
             else if (r.state == 4)
                 detail += L"건너뜀 (이미 " + ui.targetLabel + L"): " +
+                          BaseName(r.input);
+            else if (r.state == 5)
+                detail += L"건너뜀 (기존 파일 유지): " +
                           BaseName(r.input);
             else if (r.state == 2)
                 detail += L"취소: " + BaseName(r.input);
@@ -9776,15 +9789,13 @@ static HMENU BuildSubSaveMenu() {
     return m;
 }
 // Shared 자막 도구 items for the CC menu and the right-click 자막 menu:
-// file open (탐색기), folder in Explorer, translate, batch translate,
-// 영상 자막 추출 (single item, v2.0.26), 수정된 자막 저장 (submenu).
-// editorItem (v2.0.27, user): the subtitle editor is a TOP-LEVEL item,
-// never buried in a submenu. The CC menu gets it directly here; the
-// right-click menu gets it at its own top level (BuildContextMenu),
-// so the 자막 submenu does not duplicate it.
-static void AppendSubtitleTools(HMENU m, bool editorItem = false) {
-    if (editorItem)
-        AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집기…");
+// 자막 편집기, file open (탐색기), folder in Explorer, translate,
+// batch translate, 영상 자막 추출 (single item, v2.0.26), 수정된
+// 자막 저장 (submenu). v2.0.28 (user correction: "자막편집기는
+// 자막항목 안에 있어야지"): the editor lives INSIDE the 자막
+// submenu / CC (자막) menu, never as a top-level context item.
+static void AppendSubtitleTools(HMENU m) {
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집기…");
     // While extraction runs, the single 영상 자막 추출 item below
     // reopens its window, so only translation needs this item.
     if (g_subTranslating) {
@@ -9848,7 +9859,7 @@ static HMENU BuildSubMenu() {
     }
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendSubtitleTools(m, true);  // 자막 편집기 direct item (v2.0.27)
+    AppendSubtitleTools(m);  // 자막 편집기 inside the CC/자막 menu
     return m;
 }
 static HMENU BuildRecentMenu() {
@@ -10447,16 +10458,15 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlayMenu(), L"재생");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildVideoMenu(), L"영상");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundMenu(), L"소리");
+    // 자막 편집기 is inside the 자막 submenu (v2.0.28), not top-level.
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildCaptionMenu(), L"자막");
-    // Top-level item (v2.0.27, user): not inside the 자막 submenu.
-    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집기…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlaylistMenu(), L"재생목록");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSkinMenu(), L"스킨");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_FILE_INFO, L"파일 정보");
-    AppendMenuW(m, MF_STRING, ID_MENU_HOTKEYS, L"단축키 목록\tF1");
-    AppendMenuW(m, MF_STRING, ID_MENU_HOTKEY_EDIT, L"단축키 바꾸기…");
-    AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
+    // No separate 단축키 menu/window (v2.0.28): 단축키 목록/바꾸기는
+    // 설정창 단축키 탭 (F1 opens it).
+    AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…\tF1");
     AppendMenuW(m, MF_STRING, ID_MENU_INFO, L"정보");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_EXIT, L"종료");
@@ -10656,7 +10666,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_PLAYLIST: TogglePlaylistWindow(); break;
     case ID_MENU_FULL: SetFullscreen(!g_fullscreen); break;
     case ID_MENU_SETTINGS: OpenSettingsDialog(); break;
-    case ID_MENU_INFO: OpenSettingsDialog(9); break;  // 정보 tab
+    case ID_MENU_INFO: OpenSettingsDialog(10); break;  // 정보 tab
     case ID_MENU_EXIT:
         if (g_main) PostMessageW(g_main, WM_CLOSE, 0, 0);
         break;
@@ -10695,8 +10705,6 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_AUDIO_DELAY_DOWN: AdjustAudioDelay(-100); break;
     case ID_MENU_AUDIO_DELAY_UP: AdjustAudioDelay(100); break;
     case ID_MENU_AUDIO_DELAY_RESET: AdjustAudioDelay(-g_set.audioDelayMs); break;
-    case ID_MENU_HOTKEYS: ShowHotkeys(); break;
-    case ID_MENU_HOTKEY_EDIT: OpenHotkeyEdit(); break;
     case ID_MENU_FLIP_H:
         g_set.flipH = !g_set.flipH;
         SaveSettings(); ApplyMpvSettings();
@@ -10992,7 +11000,9 @@ static void TogglePlaylistWindow() {
 
 // ---------- settings dialog (left tab list, confirm applies) ----------
 // PotPlayer-style tabs: 일반/재생/영상/소리/자막/음성인식·번역/
-// 동영상 파일 연결/음악 파일 연결/스킨·화면/정보. Every control here is
+// 동영상 파일 연결/음악 파일 연결/스킨·화면/단축키/정보 (단축키 tab
+// v2.0.28, user: hotkey settings belong in the settings window).
+// Every control here is
 // wired to a real setting; nothing is decorative. All controls are
 // created once and shown/hidden per tab, so values survive tab switches.
 // 확인 collects every tab and applies; 취소/X discards everything
@@ -11020,12 +11030,16 @@ enum {
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
     SID_WHISPER_GENERATE, SID_SUB_FORMAT,
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
-    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_DEVICE
+    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_DEVICE,
+    SID_HOTKEY_LIST, SID_HOTKEY_CHANGE, SID_HOTKEY_RESET
 };
+static const int kSettingsHotkeyTab = 9;
+static const int kSettingsInfoTab = 10;
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
-    L"동영상 파일 연결", L"음악 파일 연결", L"스킨·화면", L"정보"};
-static const int kSettingsTabCount = 10;
+    L"동영상 파일 연결", L"음악 파일 연결", L"스킨·화면", L"단축키",
+    L"정보"};
+static const int kSettingsTabCount = 11;
 static HWND g_settingsWnd = nullptr;
 static HWND g_setTabList = nullptr;
 static std::vector<std::pair<HWND, int>> g_setTabControls;
@@ -11060,6 +11074,7 @@ struct SetCtls {
     HWND assocVideo[18] = {};
     HWND assocAudio[10] = {};
     HWND theme = nullptr, barAutoHide = nullptr, alwaysTop = nullptr;
+    HWND hotkeyList = nullptr, hotkeyStatus = nullptr;
 };
 static SetCtls g_ctl;
 static HWND g_setCaption = nullptr;        // 자막 설정 열기 button
@@ -11234,6 +11249,12 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
         d.theme = kThemes[themeSel].id;
     d.barAutoHide = CtlChecked(g_ctl.barAutoHide);
     d.alwaysOnTop = CtlChecked(g_ctl.alwaysTop);
+    // 단축키 tab draft (v2.0.28): applied on 확인, discarded on 취소.
+    d.keyMute = g_hotkeyDraft[0];
+    d.keyTop = g_hotkeyDraft[1];
+    d.keyBookmark = g_hotkeyDraft[2];
+    d.keyFull = g_hotkeyDraft[3];
+    d.keyOpen = g_hotkeyDraft[4];
     for (int i = 0; i < kVideoExtCount; i++)
         videoChecked[i] = CtlChecked(g_ctl.assocVideo[i]);
     for (int i = 0; i < kAudioExtCount; i++)
@@ -11272,6 +11293,11 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(shuffle);
     KEEP_LIVE(alwaysOnTop);
     KEEP_LIVE(barAutoHide);
+    KEEP_LIVE(keyMute);
+    KEEP_LIVE(keyTop);
+    KEEP_LIVE(keyBookmark);
+    KEEP_LIVE(keyFull);
+    KEEP_LIVE(keyOpen);
 #undef KEEP_LIVE
     d.lastFile = old.lastFile;
     d.lastPos = old.lastPos;
@@ -11331,6 +11357,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CREATE: {
         g_settingsWnd = hwnd;
         g_setDraft = g_set;
+        InitHotkeyDraft();  // 단축키 tab draft (v2.0.28)
         g_clearRecentPending = false;
         g_ctl = SetCtls();
         g_setTabControls.clear();
@@ -11557,7 +11584,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.cc = check(4, L"내장 자막 켜기 (CC)", y, g_set.ccOn, SID_CC);
             y += 32;
             g_ctl.subAuto = check(4,
-                L"같은 이름 자막 파일 자동 로드 (movie.smi, movie.ko.smi)",
+                L"같은 이름 자막 파일 자동 로드 (movie.smi)",
                 y, g_set.subAutoLoad, SID_SUB_AUTO);
             y += 36;
             g_ctl.subSize = slider(4, L"자막 글자 크기:", y, 20, 100,
@@ -11611,11 +11638,13 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     .c_str(),
                 IX, y, 260, SID_SUB_TRANSLATE);
             y += 40;
-            note(4, L"음성인식 생성과 자막 번역 결과는 위 형식으로 영상 "
-                    L"파일 옆에 저장됩니다 (번역은 .ko.smi처럼). 기존 "
-                    L"자막 파일은 덮어쓰지 않습니다. 번역 대상 언어는 "
-                    L"음성인식·번역 탭 설정을 따르고, 이미지 자막"
-                    L"(PGS/VobSub)은 번역할 수 없습니다.", y, 56);
+            note(4, L"음성인식 생성·자막 번역·수정 저장은 위 형식으로 "
+                    L"영상 파일 옆에 파일이름.smi처럼 저장됩니다 "
+                    L"(언어 접미사 없음). 같은 이름 파일이 있으면 "
+                    L"덮어쓸지/다른 이름으로 저장할지 묻습니다. 번역 "
+                    L"대상 언어는 음성인식·번역 탭 설정을 따르고, "
+                    L"이미지 자막(PGS/VobSub)은 번역할 수 없습니다.",
+                 y, 56);
         }
         // ---- 5 음성인식·번역 ----
         group(5);
@@ -11770,19 +11799,57 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.alwaysTop = check(8, L"창 항상 위에 표시", y,
                                     g_set.alwaysOnTop, SID_ALWAYS_TOP);
         }
-        // ---- 9 정보 ----
+        // ---- 9 단축키 (v2.0.28: 설정창 안에) ----
         group(9);
         {
             int y = 44;
-            mk(9, L"STATIC",
+            note(9, L"바꿀 항목을 고르고 [키 바꾸기]를 누른 뒤 새 키(A-Z)를 "
+                    L"누르세요. 확인을 눌러야 적용되고, 취소하면 원래 "
+                    L"단축키로 돌아갑니다. F1을 누르면 이 탭이 열립니다.",
+                 y, 40);
+            y += 46;
+            g_ctl.hotkeyList = mk(
+                9, L"LISTBOX", L"",
+                WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY |
+                    LBS_NOINTEGRALHEIGHT,
+                IX, y, IW, 132, SID_HOTKEY_LIST);
+            {
+                static int tabs[] = {220};
+                SendMessageW(g_ctl.hotkeyList, LB_SETTABSTOPS, 1,
+                             (LPARAM)tabs);
+            }
+            RefreshHotkeyDraftList(g_ctl.hotkeyList);
+            y += 142;
+            button(9, L"키 바꾸기", IX, y, 140, SID_HOTKEY_CHANGE);
+            button(9, L"기본값으로", IX + 152, y, 140, SID_HOTKEY_RESET);
+            y += 40;
+            g_ctl.hotkeyStatus = mk(
+                9, L"STATIC",
+                L"Space/방향키/Z/X/Ctrl+U 등은 고정입니다.", 0, IX, y,
+                IW, 22, 0);
+            y += 30;
+            note(9, L"고정 단축키: Space 재생/일시정지 · ←/→ 탐색 · "
+                    L"Shift+←/→ 이전/다음 대사 · ,/. 한 프레임 · "
+                    L"[/] 배속 · PgUp/PgDn 챕터 · Ctrl+1/2/0 구간 반복 · "
+                    L"Z/X 자막 지연 · Shift+Z/X 오디오 지연 · "
+                    L"Enter/F11/더블클릭 전체화면 · Esc 전체화면 끄기 · "
+                    L"Ctrl+O 파일 열기 · Ctrl+U URL 열기 · 마우스 휠 볼륨 · "
+                    L"우클릭 메뉴. 화면 클릭으로는 일시정지되지 않습니다.",
+                 y, 92);
+        }
+        // ---- 10 정보 ----
+        group(10);
+        {
+            int y = 44;
+            mk(10, L"STATIC",
                (std::wstring(L"EasyPlayer v") + kAppVersion).c_str(),
                0, IX, y, IW, 24, 0);
             y += 30;
-            note(9, L"영상은 네이티브(libmpv)로 변환 없이 재생하고, 음성만 "
+            note(10, L"영상은 네이티브(libmpv)로 변환 없이 재생하고, 음성만 "
                     L"숨겨진 크롬 창에서 재생해 실시간 자막·번역 버블을 "
                     L"받는 미디어 플레이어입니다.", y, 40);
             y += 48;
-            HWND lic = mk(9, L"EDIT",
+            HWND lic = mk(10, L"EDIT",
                 L"라이선스 고지\r\n"
                 L"libmpv와 ffmpeg는 GPL 계열 라이선스로 배포됩니다. "
                 L"자세한 내용은 설치 폴더의 LICENSE-mpv.txt와 "
@@ -11794,14 +11861,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 IX, y, IW, 92, 0);
             (void)lic;
             y += 108;
-            button(9, L"programs 페이지 열기", IX, y, 200, SID_PROGRAMS_LINK);
-            button(9, L"라이선스 파일 열기", IX + 212, y, 200,
+            button(10, L"programs 페이지 열기", IX, y, 200, SID_PROGRAMS_LINK);
+            button(10, L"라이선스 파일 열기", IX + 212, y, 200,
                    SID_LICENSE_OPEN);
             y += 48;
-            g_setUpdateStatus = mk(9, L"STATIC", L"", 0, IX, y, IW, 22, 0);
+            g_setUpdateStatus = mk(10, L"STATIC", L"", 0, IX, y, IW, 22, 0);
             y += 30;
-            button(9, L"업데이트 확인", IX, y, 150, SID_UPDATE_CHECK);
-            g_setUpdateInstall = button(9, L"업데이트", IX + 162, y, 190,
+            button(10, L"업데이트 확인", IX, y, 150, SID_UPDATE_CHECK);
+            g_setUpdateInstall = button(10, L"업데이트", IX + 162, y, 190,
                                         SID_UPDATE_INSTALL);
         }
 
@@ -11829,8 +11896,45 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                           L"눌러주세요.");
         return 0;
     }
+    case WM_KEYDOWN: {
+        // 단축키 tab key capture (v2.0.28).
+        if (g_hotkeyCapture >= 0) {
+            int action = g_hotkeyCapture;
+            g_hotkeyCapture = -1;
+            if (wp == VK_ESCAPE) {
+                if (g_ctl.hotkeyStatus)
+                    SetWindowTextW(g_ctl.hotkeyStatus,
+                                   L"키 바꾸기를 취소했습니다");
+            } else if (TrySetHotkeyValue(g_hotkeyDraft, action,
+                                         (int)wp)) {
+                RefreshHotkeyDraftList(g_ctl.hotkeyList);
+                if (g_ctl.hotkeyStatus)
+                    SetWindowTextW(
+                        g_ctl.hotkeyStatus,
+                        (std::wstring(HotkeyActionName(action)) + L" = " +
+                         std::wstring(1, (wchar_t)wp) +
+                         L" (확인을 눌러야 적용됩니다)")
+                            .c_str());
+            } else if (g_ctl.hotkeyStatus) {
+                SetWindowTextW(g_ctl.hotkeyStatus,
+                               L"쓸 수 없는 키입니다 (중복이거나 고정 키 "
+                               L"Z/X/U)");
+            }
+            return 0;
+        }
+        break;
+    }
     case WM_COMMAND: {
         int id = LOWORD(wp);
+        if ((id == SID_CANCEL || id == IDCANCEL) &&
+            g_hotkeyCapture >= 0) {
+            // Esc during capture cancels the capture, not the dialog.
+            g_hotkeyCapture = -1;
+            if (g_ctl.hotkeyStatus)
+                SetWindowTextW(g_ctl.hotkeyStatus,
+                               L"키 바꾸기를 취소했습니다");
+            return 0;
+        }
         if (id == SID_TABS && HIWORD(wp) == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_setTabList, LB_GETCURSEL, 0, 0);
             if (sel >= 0) ShowSettingsTab(sel);
@@ -11921,6 +12025,31 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             else
                 SetStatusNote(L"라이선스 파일을 찾을 수 없습니다. 설치 "
                               L"폴더의 LICENSE-mpv.txt를 확인하세요.");
+        } else if (id == SID_HOTKEY_CHANGE) {
+            int sel = g_ctl.hotkeyList
+                          ? (int)SendMessageW(g_ctl.hotkeyList,
+                                              LB_GETCURSEL, 0, 0)
+                          : -1;
+            if (sel >= 0 && sel < 5) {
+                g_hotkeyCapture = sel;
+                if (g_ctl.hotkeyStatus)
+                    SetWindowTextW(
+                        g_ctl.hotkeyStatus,
+                        (std::wstring(HotkeyActionName(sel)) +
+                         L": 새 키를 눌러주세요 (A-Z, Esc 취소)")
+                            .c_str());
+                SetFocus(hwnd);  // next letter key goes to WM_KEYDOWN
+            }
+        } else if (id == SID_HOTKEY_RESET) {
+            g_hotkeyDraft[0] = 'M'; g_hotkeyDraft[1] = 'T';
+            g_hotkeyDraft[2] = 'B'; g_hotkeyDraft[3] = 'F';
+            g_hotkeyDraft[4] = 'O';
+            g_hotkeyCapture = -1;
+            RefreshHotkeyDraftList(g_ctl.hotkeyList);
+            if (g_ctl.hotkeyStatus)
+                SetWindowTextW(g_ctl.hotkeyStatus,
+                               L"기본값으로 되돌렸습니다 (확인을 눌러야 "
+                               L"적용됩니다)");
         } else if (id == SID_UPDATE_CHECK) {
             StartUpdateCheck();
         } else if (id == SID_UPDATE_INSTALL) {
@@ -11944,6 +12073,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        g_hotkeyCapture = -1;
         g_settingsOpen = false;
         g_settingsWnd = nullptr;
         g_setTabList = nullptr;
@@ -12968,7 +13098,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CC: ShowButtonMenu(g_btnCc, BuildSubMenu()); return 0;
         case ID_PLAYLIST: TogglePlaylistWindow(); break;
         case ID_MUTE: ToggleMute(); break;
-        case ID_UPDATE: OpenSettingsDialog(9); return 0;
+        case ID_UPDATE: OpenSettingsDialog(10); return 0;
         case ID_CAPTION_TOGGLE:
             ToggleChromeCaption();
             break;
@@ -13177,7 +13307,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.27", std::wstring(kAppVersion) == L"2.0.27",
+    all &= check("version is 2.0.28", std::wstring(kAppVersion) == L"2.0.28",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13410,12 +13540,23 @@ static int RunSelfTest(const std::wstring& file) {
         std::wstring batchOut = TranslatedSubPath(dir + L"\\a.en.srt", "ko",
                                                   dir + L"\\a.en.srt",
                                                   "smi");
-        bool namingOk = batchOut == dir + L"\\a.en.ko.smi";
+        // v2.0.28: <파일이름>.smi, no .ko, and an existing file does
+        // not rename it to .translated (the user is asked instead).
+        bool namingOk = batchOut == dir + L"\\a.en.smi";
         writeFile(batchOut, "taken");
+        std::wstring resolved;
         namingOk = namingOk &&
                    TranslatedSubPath(dir + L"\\a.en.srt", "ko",
                                      dir + L"\\a.en.srt", "smi") ==
-                       dir + L"\\a.en.ko.translated.smi";
+                       dir + L"\\a.en.smi" &&
+                   // selftest: existing name -> would ask, never
+                   // silently overwrite or rename
+                   !ResolveSubtitleSavePath(nullptr, batchOut, resolved) &&
+                   resolved == batchOut &&
+                   ReadWholeFileUtf8(batchOut) == "taken" &&
+                   ResolveSubtitleSavePath(
+                       nullptr, dir + L"\\newname.smi", resolved) &&
+                   resolved == dir + L"\\newname.smi";
         DeleteFileW(batchOut.c_str());
         std::vector<SubCue> cues = ParseSrt(enSrt);
         auto shifted = ShiftCues(cues, 500);
@@ -13529,13 +13670,16 @@ static int RunSelfTest(const std::wstring& file) {
              "\xEB\x82\xB4\xEC\x9D\xBC \xEB\xA7\x8C\xEB\x82\x98\xEC\x9A\x94."}};
         g_set.subFileFormat = "smi";  // default format
         bool namingOk =
+            // v2.0.28: 파일이름.smi, 한국어라고 .ko를 붙이지 않는다
             TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko", L"") ==
-                L"D:\\movies\\movie.ko.smi" &&
+                L"D:\\movies\\movie.smi" &&
             TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko",
-                              L"D:\\movies\\movie.ko.smi") ==
-                L"D:\\movies\\movie.ko.translated.smi" &&
+                              L"D:\\movies\\movie.smi") ==
+                L"D:\\movies\\movie.smi" &&
             TranslatedSubPath(L"D:\\movies\\movie.mkv", "ko", L"",
-                              "srt") == L"D:\\movies\\movie.ko.srt" &&
+                              "srt") == L"D:\\movies\\movie.srt" &&
+            DefaultSubtitlePath(L"D:\\movies\\movie.mkv") ==
+                L"D:\\movies\\movie.smi" &&
             TrackLangToSource("eng") == "en" &&
             TrackLangToSource("jpn") == "ja" &&
             TrackLangToSource("kor") == "ko";
@@ -13715,15 +13859,17 @@ static int RunSelfTest(const std::wstring& file) {
             WhisperOutputPath(dir + L"\\movie.mkv") ==
             dir + L"\\movie.smi";
         touch(dir + L"\\movie.smi");
+        // Existing name stays movie.smi (ask overwrite, v2.0.28);
+        // never movie.whisper.smi.
         namingOk = namingOk &&
                    WhisperOutputPath(dir + L"\\movie.mkv") ==
-                       dir + L"\\movie.whisper.smi" &&
+                       dir + L"\\movie.smi" &&
                    WhisperOutputPath(dir + L"\\movie.mkv", "srt") ==
                        dir + L"\\movie.srt";
         touch(dir + L"\\movie.srt");
         namingOk = namingOk &&
                    WhisperOutputPath(dir + L"\\movie.mkv", "srt") ==
-                       dir + L"\\movie.whisper.srt";
+                       dir + L"\\movie.srt";
         DeleteFileW((dir + L"\\movie.smi").c_str());
         DeleteFileW((dir + L"\\movie.srt").c_str());
         RemoveDirectoryW(dir.c_str());
@@ -14290,7 +14436,7 @@ static int RunSelfTest(const std::wstring& file) {
                 if (it.text.find(L"영상 자막 추출") != std::wstring::npos)
                     whisperEntries++;
             bool structureOk =
-                top == L"열기|재생|영상|소리|자막|자막 편집기…|재생목록|스킨|파일 정보|단축키 목록\tF1|단축키 바꾸기…|설정…|정보|종료|" &&
+                top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|설정…\tF1|정보|종료|" &&
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
                 findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
@@ -14333,12 +14479,14 @@ static int RunSelfTest(const std::wstring& file) {
                 findText(L"수정된 자막 저장") &&
                 saveSmi && saveSmi->text.find(L"SMI") != std::wstring::npos &&
                 saveSrt && saveSrt->text.find(L"SRT") != std::wstring::npos &&
-                saveAs && editItem && editItem->depth == 0 &&
+                saveAs && editItem && editItem->depth == 1 &&
                 editItem->text == L"자막 편집기…" &&
+                !findId(ID_MENU_HOTKEYS) && !findId(ID_MENU_HOTKEY_EDIT) &&
+                !findText(L"단축키 바꾸기") &&
                 shot && (!hasVideo || !(shot->state & MF_GRAYED)) &&
                 findId(ID_MENU_AB_A) && findId(ID_MENU_FRAME_FWD) &&
                 findId(ID_MENU_SPEED_UP) && findId(ID_MENU_BOOKMARK_ADD) &&
-                findId(ID_MENU_SUB_NEXT) && findId(ID_MENU_HOTKEYS) &&
+                findId(ID_MENU_SUB_NEXT) && findId(ID_MENU_SETTINGS) &&
                 findId(ID_MENU_FILE_INFO) && findText(L"챕터") &&
                 findText(L"구간 반복") && findText(L"북마크") &&
                 findId(ID_MENU_FLIP_H) && findId(ID_MENU_DEINTERLACE) &&
@@ -14404,7 +14552,7 @@ static int RunSelfTest(const std::wstring& file) {
                 walk(menu, 0);
                 DestroyMenu(menu);
                 noFileOk = noFileOk && singleWhisperEntry();
-                // 자막 편집기 direct (depth 0) in CC menu too (v2.0.27)
+                // 자막 편집기 inside the CC (자막) menu (v2.0.28), once
                 {
                     int editCount = 0;
                     const MItem* edit = nullptr;
@@ -15319,7 +15467,6 @@ static int RunSelfTest(const std::wstring& file) {
             std::wstring copy = dir + L"\\movie.mkv";
             CopyFileW(file.c_str(), copy.c_str(), FALSE);
             DeleteFileW((dir + L"\\movie.smi").c_str());
-            DeleteFileW((dir + L"\\movie.whisper.smi").c_str());
             g_set.whisperModel = "tiny";
             g_set.whisperLang = "auto";
             g_set.subFileFormat = "smi";
@@ -15365,8 +15512,7 @@ static int RunSelfTest(const std::wstring& file) {
             // one. Accept either a saved file (speech sample) or that
             // clean failure; real-speech extraction is verified with
             // ko/ja/en samples outside selftest.
-            bool savedOk = FileExists(dir + L"\\movie.smi") ||
-                           FileExists(dir + L"\\movie.whisper.smi");
+            bool savedOk = FileExists(dir + L"\\movie.smi");
             bool noSpeechOk = !savedOk && g_whisperUi &&
                               g_whisperUi->results.size() == 1 &&
                               g_whisperUi->results[0].state == 3;
@@ -15862,6 +16008,91 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.keyMute = savedMute;
         all &= check("hotkey remap units (v2.0.23)", remapOk, "");
     }
+    {
+        // v2.0.28: 단축키 설정은 설정창 단축키 탭 안에 (별도 창 없음).
+        // Change in the tab is a draft: 확인 applies+persists, 취소
+        // discards. Also edited-save naming/overwrite rule.
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
+        InitCommonControlsEx(&icc);
+        g_set = Settings();
+        SaveSettings();
+        HWND dlg = CreateSettingsWindow(nullptr, kSettingsHotkeyTab,
+                                        false);
+        bool tabOk = dlg && g_setCurrentTab == kSettingsHotkeyTab &&
+                     g_setTabList &&
+                     SendMessageW(g_setTabList, LB_GETCOUNT, 0, 0) ==
+                         kSettingsTabCount &&
+                     std::wstring(kSettingsTabs[kSettingsHotkeyTab]) ==
+                         L"단축키" &&
+                     g_ctl.hotkeyList &&
+                     SendMessageW(g_ctl.hotkeyList, LB_GETCOUNT, 0, 0) ==
+                         5;
+        bool draftOk = false, confirmOk = false, cancelOk = false;
+        if (tabOk) {
+            SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, 0, 0);
+            SendMessageW(dlg, WM_COMMAND, SID_HOTKEY_CHANGE, 0);
+            draftOk = g_hotkeyCapture == 0;
+            SendMessageW(dlg, WM_KEYDOWN, 'N', 0);
+            wchar_t item[128] = {};
+            SendMessageW(g_ctl.hotkeyList, LB_GETTEXT, 0,
+                         (LPARAM)item);
+            draftOk = draftOk && g_hotkeyCapture == -1 &&
+                      g_hotkeyDraft[0] == 'N' &&
+                      g_set.keyMute == 'M' &&  // not applied yet
+                      std::wstring(item).find(L"N") !=
+                          std::wstring::npos;
+            SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+            confirmOk = g_set.keyMute == 'N';
+            g_set = Settings();
+            LoadSettings();
+            confirmOk = confirmOk && g_set.keyMute == 'N';
+            // Cancel discards: change to P, 취소, still N.
+            dlg = CreateSettingsWindow(nullptr, kSettingsHotkeyTab,
+                                       false);
+            SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, 0, 0);
+            SendMessageW(dlg, WM_COMMAND, SID_HOTKEY_CHANGE, 0);
+            SendMessageW(dlg, WM_KEYDOWN, 'P', 0);
+            bool draftP = g_hotkeyDraft[0] == 'P' &&
+                          g_set.keyMute == 'N';
+            SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+            cancelOk = draftP && g_set.keyMute == 'N';
+            g_set = Settings();
+            LoadSettings();
+            cancelOk = cancelOk && g_set.keyMute == 'N';
+        }
+        char hb[192];
+        snprintf(hb, sizeof hb, "tab=%d draft=%d confirm=%d cancel=%d",
+                 tabOk ? 1 : 0, draftOk ? 1 : 0, confirmOk ? 1 : 0,
+                 cancelOk ? 1 : 0);
+        all &= check("hotkey settings tab draft/confirm/cancel (v2.0.28)",
+                     tabOk && draftOk && confirmOk && cancelOk, hb);
+        g_set = Settings();
+        SaveSettings();
+        // Edited save: source movie.en.srt still saves as movie.smi
+        // (media name, no suffix); existing movie.smi is not
+        // silently overwritten (selftest resolve = would ask).
+        std::wstring dir = L"D:\\tmp\\easyplayer_selftest_savename";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        std::vector<SubCue> cues = {
+            {"00:00:01,000 --> 00:00:02,000", "Hello"}};
+        std::wstring saved;
+        DeleteFileW((dir + L"\\movie.smi").c_str());
+        bool saveOk = DoSaveEditedSubtitle(
+                          nullptr, cues, dir + L"\\movie.en.srt",
+                          dir + L"\\movie.mkv", "en", "smi", 0, saved) &&
+                      saved == dir + L"\\movie.smi" &&
+                      FileExists(saved);
+        std::string before = ReadWholeFileUtf8(saved);
+        std::wstring saved2;
+        bool askOk = !DoSaveEditedSubtitle(
+                         nullptr, cues, dir + L"\\movie.en.srt",
+                         dir + L"\\movie.mkv", "en", "smi", 0, saved2) &&
+                     ReadWholeFileUtf8(dir + L"\\movie.smi") == before;
+        DeleteFileW((dir + L"\\movie.smi").c_str());
+        RemoveDirectoryW(dir.c_str());
+        all &= check("edited save name movie.smi + overwrite ask (v2.0.28)",
+                     saveOk && askOk, WideToUtf8(saved));
+    }
     // update check against a fake local manifest
     {
         wchar_t url[256];
@@ -16046,8 +16277,11 @@ static int RunTranslateSubtitleCli(const std::wstring& input,
 // Lang defaults to the saved setting ("auto" = detect), model to the
 // saved model; the model is downloaded on first use exactly like the
 // GUI path. Output defaults to the naming rule in the saved subtitle
-// format (SMI unless changed; <stem>.smi / <stem>.whisper.smi), and
-// an explicit output name's extension picks the format. Exit: 0 done, 2 cancelled,
+// format (SMI unless changed; <파일이름>.smi, no suffix). With no
+// explicit output, an existing default name is an error (never
+// silently overwritten, never renamed with a suffix): pass an
+// explicit output name to choose. An explicit output name's
+// extension picks the format. Exit: 0 done, 2 cancelled,
 // 1 error. Progress/messages go to the parent console.
 static double ProbeDurationSec(const std::wstring& mediaPath) {
     std::string listing;
@@ -16072,6 +16306,14 @@ static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
     job.modelId = modelArg.empty() ? g_set.whisperModel : modelArg;
     job.deviceSetting = deviceArg.empty() ? g_set.whisperDevice : deviceArg;
     job.subFormat = g_set.subFileFormat;
+    if (output.empty()) {
+        std::wstring def = WhisperOutputPath(mediaPath, job.subFormat);
+        if (FileExists(def)) {
+            ConsoleLine(L"이미 있는 파일이라 덮어쓰지 않습니다: " + def +
+                        L" (다른 이름을 출력 인자로 지정하세요)");
+            return 1;
+        }
+    }
     job.durationSec = ProbeDurationSec(mediaPath);
     ConsoleLine(L"음성인식 자막 생성 시작: " + mediaPath + L" (모델 " +
                 Utf8ToWide(job.modelId) + L", 언어 " +
@@ -16156,10 +16398,14 @@ static int RunBatchTranslateCli(const std::vector<std::wstring>& paths) {
         if (r.state == 1) {
             done++;
             ConsoleLine(L"완료: " + r.input + L" → " + r.output);
-        } else if (r.state == 4) {
+        } else if (r.state == 4 || r.state == 5) {
             skipped++;
-            ConsoleLine(L"건너뜀 (이미 " +
-                        LangLabelForTarget(g_set.translateLang) + L"): " +
+            ConsoleLine((r.state == 4
+                             ? L"건너뜀 (이미 " +
+                                   LangLabelForTarget(
+                                       g_set.translateLang) +
+                                   L"): "
+                             : L"건너뜀 (기존 파일 유지): ") +
                         r.input);
         } else {
             failed++;
