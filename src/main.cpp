@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -39,7 +40,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.26";
+static const wchar_t* kAppVersion = L"2.0.27";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -483,31 +484,60 @@ static COLORREF MixColor(COLORREF a, COLORREF b, double t) {
 static COLORREF SliderRestColor(const ThemePalette& t) {
     return MixColor(t.barBg, t.barText, 0.45);
 }
-// Draw a seek/volume slider ourselves (v2.0.25, user: "재생슬라이더가
-// 제대로 보이지 않는데?"). The old code let the stock trackbar paint
-// a 4px groove (NM_CUSTOMDRAW) and then repainted the background
-// strips above/below the channel rect -- which painted OVER the top
-// and bottom of the thumb, leaving only a thin slice of it visible,
-// worst on the light skin. Now the whole control is custom-painted:
-// thick groove (accent = elapsed, blended rest color), a large round
-// thumb with a contrasting outline, all DPI-scaled. channel/thumb
-// rects come from the trackbar so the drawing lines up exactly with
-// click/drag positions. No buffer/chapter marks exist on this bar.
+// Draw a seek/volume slider ourselves (v2.0.25, redesigned v2.0.27).
+// Modern flat style: thin rounded groove (accent = elapsed, blended
+// rest color), round thumb with an accent ring and barText fill,
+// slightly larger on hover/focus. channel/thumb rects come from the
+// trackbar so drawing lines up with click/drag positions.
+// GHOST FIX (v2.0.27, user: "슬라이더는 이동하면 잔상이 남네"): our
+// thumb is bigger than the stock trackbar thumb, and the stock
+// control only invalidates its own thumb rects when the position
+// changes -- so the part of our previous thumb outside that partial
+// update region was never repainted and stayed as a ghost. This
+// function always repaints the WHOLE client rect (background first),
+// and SliderProc invalidates the whole control on every position
+// change + double-buffers, so no previous thumb/fill can survive.
+// Thumb-center travel range: the stock thumb center moves from
+// channel.left+thumbW/2 to channel.right-thumbW/2. The groove is
+// drawn over exactly this range and clicks map over exactly this
+// range, so the drawn fill/thumb and the click position agree
+// (v2.0.27, user: "슬라이더를 클릭하면 클릭한 그 위치로 이동해야
+// 하는데 멋대로 이동하네" -- the stock trackbar only page-jumps on
+// a channel click, and the old groove spanned the full channel
+// rect while the thumb center never reached its ends).
+static void SliderTravel(const RECT& rc, const RECT& channel,
+                         const RECT& thumb, int dpi, int& travelL,
+                         int& travelR) {
+    int thumbW = thumb.right > thumb.left ? thumb.right - thumb.left
+                                          : DpiScale(11, dpi);
+    if (channel.right > channel.left) {
+        travelL = channel.left + thumbW / 2;
+        travelR = channel.right - thumbW / 2;
+    } else {
+        travelL = rc.left + DpiScale(10, dpi);
+        travelR = rc.right - DpiScale(10, dpi);
+    }
+    if (travelR <= travelL) { travelL = rc.left + 4; travelR = rc.right - 4; }
+}
+static double SliderFracFromX(int x, int travelL, int travelR) {
+    if (travelR <= travelL) return 0;
+    return std::clamp((double)(x - travelL) / (travelR - travelL),
+                      0.0, 1.0);
+}
 static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
                           const RECT& thumb, double frac,
                           const ThemePalette& t, int dpi, bool seekBar,
-                          bool focused) {
+                          bool focused, bool hover = false) {
     frac = std::clamp(frac, 0.0, 1.0);
     HBRUSH bg = CreateSolidBrush(t.barBg);
-    FillRect(dc, &rc, bg);
+    FillRect(dc, &rc, bg);  // whole rect: erases any previous thumb
     DeleteObject(bg);
     int midY = (rc.top + rc.bottom) / 2;
-    int grooveH = std::max(4, DpiScale(seekBar ? 8 : 7, dpi));
-    int trackL = channel.right > channel.left ? channel.left
-                                              : rc.left + DpiScale(10, dpi);
-    int trackR = channel.right > channel.left ? channel.right
-                                              : rc.right - DpiScale(10, dpi);
-    if (trackR <= trackL) { trackL = rc.left + 4; trackR = rc.right - 4; }
+    int grooveH = std::max(4, DpiScale(seekBar ? (hover ? 8 : 6)
+                                               : (hover ? 7 : 5),
+                                       dpi));
+    int trackL = 0, trackR = 0;
+    SliderTravel(rc, channel, thumb, dpi, trackL, trackR);
     RECT groove{trackL, midY - grooveH / 2, trackR,
                 midY - grooveH / 2 + grooveH};
     int radius = grooveH;
@@ -530,41 +560,49 @@ static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
         SelectObject(dc, rest);
         DeleteObject(acc);
     }
-    int thumbD = std::max(12, DpiScale(seekBar ? 18 : 16, dpi));
-    int cx = thumb.right > thumb.left ? (thumb.left + thumb.right) / 2
-                                      : split;
+    int thumbD = std::max(12, DpiScale(seekBar ? (hover ? 20 : 16)
+                                               : (hover ? 18 : 14),
+                                       dpi));
+    int cx = split;  // thumb center == fill split == click mapping
     cx = std::clamp(cx, (int)rc.left + thumbD / 2,
                     (int)rc.right - thumbD / 2);
     RECT tr{cx - thumbD / 2, midY - thumbD / 2, cx - thumbD / 2 + thumbD,
             midY - thumbD / 2 + thumbD};
-    HBRUSH acc = CreateSolidBrush(t.accent);
-    HPEN outline = CreatePen(PS_SOLID, std::max(2, DpiScale(2, dpi)),
-                             t.barText);
-    SelectObject(dc, acc);
-    SelectObject(dc, outline);
+    // Soft shadow, then barText fill with an accent ring.
+    RECT sh = tr;
+    OffsetRect(&sh, 0, std::max(1, DpiScale(1, dpi)));
+    HBRUSH shadow = CreateSolidBrush(MixColor(t.barBg, RGB(0, 0, 0), 0.35));
+    SelectObject(dc, shadow);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, sh.left, sh.top, sh.right, sh.bottom);
+    DeleteObject(shadow);
+    HBRUSH fill = CreateSolidBrush(t.barText);
+    HPEN ring = CreatePen(PS_SOLID,
+                          std::max(2, DpiScale(focused ? 4 : 3, dpi)),
+                          t.accent);
+    SelectObject(dc, fill);
+    SelectObject(dc, ring);
     Ellipse(dc, tr.left, tr.top, tr.right, tr.bottom);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(acc);
-    DeleteObject(outline);
+    DeleteObject(fill);
+    DeleteObject(ring);
     DeleteObject(rest);
-    if (focused) {
-        RECT fr = rc;
-        InflateRect(&fr, -1, -1);
-        DrawFocusRect(dc, &fr);
-    }
 }
 // Double-chevron skip icon (<< / >>, v2.0.25 user request; the old
-// circular-arrow glyphs read as reload, not skip). Vector-drawn so
-// it stays crisp at every DPI and matches the other bar icons.
+// circular-arrow glyphs read as reload, not skip). Vector-drawn with
+// round caps/joins so it matches the other bar icons (v2.0.27).
 static void DrawDoubleChevron(HDC dc, const RECT& rc, bool right,
                               COLORREF color, int dpi) {
     int cx = (rc.left + rc.right) / 2;
     int cy = (rc.top + rc.bottom) / 2;
-    int w = std::max(6, DpiScale(8, dpi));
-    int h = std::max(8, DpiScale(9, dpi));
+    int w = std::max(6, DpiScale(7, dpi));
+    int h = std::max(8, DpiScale(8, dpi));
     int gap = std::max(3, DpiScale(4, dpi));
-    HPEN pen = CreatePen(PS_SOLID, std::max(2, DpiScale(3, dpi)), color);
+    LOGBRUSH lb{BS_SOLID, color, 0};
+    HPEN pen = ExtCreatePen(PS_SOLID | PS_GEOMETRIC | PS_ENDCAP_ROUND |
+                                PS_JOIN_ROUND,
+                            std::max(2, DpiScale(3, dpi)), &lb, 0, nullptr);
     HPEN oldPen = (HPEN)SelectObject(dc, pen);
     int total = 2 * w + gap;
     for (int i = 0; i < 2; i++) {
@@ -580,7 +618,145 @@ static void DrawDoubleChevron(HDC dc, const RECT& rc, bool right,
     SelectObject(dc, oldPen);
     DeleteObject(pen);
 }
+// Main-bar vector icons (v2.0.27, user: "버튼 아이콘 디자인이 너무
+// 구리네"). The old bar mixed color emoji (folder/music/speaker)
+// with monochrome glyphs at inconsistent sizes/weights. Every icon
+// is now drawn with the same stroke weight, optical size (~20px at
+// 96 DPI) and center alignment, in the theme foreground color, so
+// all 6 skins look consistent. Text buttons (speed/CC/번역) keep
+// text. state: play=paused shows triangle, mute=muted shows X.
+enum BarIcon {
+    ICON_NONE = 0, ICON_OPEN, ICON_PLAY, ICON_PAUSE, ICON_BACK,
+    ICON_FWD, ICON_AUDIO, ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED,
+    ICON_UPDATE, ICON_FULL, ICON_SETTINGS
+};
+static void DrawBarIcon(HDC dc, const RECT& rc, BarIcon icon,
+                        COLORREF color, int dpi) {
+    if (icon == ICON_NONE) return;
+    if (icon == ICON_BACK || icon == ICON_FWD) {
+        DrawDoubleChevron(dc, rc, icon == ICON_FWD, color, dpi);
+        return;
+    }
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
+    int cx = (rc.left + rc.right) / 2;
+    int cy = (rc.top + rc.bottom) / 2;
+    int u = std::max(8, S(10));  // half optical size
+    int stroke = std::max(2, S(2));
+    LOGBRUSH lb{BS_SOLID, color, 0};
+    HPEN pen = ExtCreatePen(PS_SOLID | PS_GEOMETRIC | PS_ENDCAP_ROUND |
+                                PS_JOIN_ROUND,
+                            stroke, &lb, 0, nullptr);
+    HBRUSH fill = CreateSolidBrush(color);
+    HPEN oldPen = (HPEN)SelectObject(dc, pen);
+    HBRUSH oldBrush = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+    auto line = [&](int x1, int y1, int x2, int y2) {
+        MoveToEx(dc, cx + S(x1), cy + S(y1), nullptr);
+        LineTo(dc, cx + S(x2), cy + S(y2));
+    };
+    auto poly = [&](std::initializer_list<POINT> pts, bool filled) {
+        std::vector<POINT> p;
+        for (auto& q : pts) p.push_back({cx + S(q.x), cy + S(q.y)});
+        if (filled) {
+            SelectObject(dc, fill);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            Polygon(dc, p.data(), (int)p.size());
+            SelectObject(dc, pen);
+            SelectObject(dc, GetStockObject(NULL_BRUSH));
+        } else {
+            Polyline(dc, p.data(), (int)p.size());
+        }
+    };
+    switch (icon) {
+    case ICON_OPEN:  // folder outline with tab
+        poly({{-10, -4}, {-3, -4}, {-1, -7}, {9, -7}, {10, 7}, {-9, 7},
+              {-10, -4}},
+             false);
+        line(-10, -1, 10, -1);
+        break;
+    case ICON_PLAY:  // filled triangle, optically centered
+        poly({{-6, -9}, {8, 0}, {-6, 9}}, true);
+        break;
+    case ICON_PAUSE:  // two rounded bars
+        SelectObject(dc, fill);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, cx + S(-8), cy + S(-9), cx + S(-2), cy + S(9),
+                  S(3), S(3));
+        RoundRect(dc, cx + S(2), cy + S(-9), cx + S(8), cy + S(9),
+                  S(3), S(3));
+        SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        break;
+    case ICON_AUDIO:  // music note
+        line(4, -9, 4, 6);
+        line(4, -9, 10, -6);
+        SelectObject(dc, fill);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx + S(-6), cy + S(3), cx + S(5), cy + S(10));
+        SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        break;
+    case ICON_PLAYLIST:  // list lines + small play marker
+        poly({{-10, -8}, {-4, -5}, {-10, -2}}, true);
+        line(-1, -5, 10, -5);
+        line(-10, 1, 10, 1);
+        line(-10, 7, 6, 7);
+        break;
+    case ICON_SPEAKER:
+    case ICON_MUTED: {
+        poly({{-10, -3}, {-5, -3}, {1, -8}, {1, 8}, {-5, 3}, {-10, 3},
+              {-10, -3}},
+             true);
+        if (icon == ICON_SPEAKER) {
+            Arc(dc, cx + S(1), cy + S(-7), cx + S(11), cy + S(7),
+                cx + S(8), cy + S(-5), cx + S(8), cy + S(5));
+            Arc(dc, cx + S(-1), cy + S(-4), cx + S(7), cy + S(4),
+                cx + S(5), cy + S(-3), cx + S(5), cy + S(3));
+        } else {
+            line(4, -5, 10, 5);
+            line(10, -5, 4, 5);
+        }
+        break;
+    }
+    case ICON_UPDATE:  // arrow up from a tray line
+        line(0, 5, 0, -8);
+        poly({{-5, -3}, {0, -9}, {5, -3}}, false);
+        line(-8, 9, 8, 9);
+        break;
+    case ICON_FULL:  // four corner brackets
+        poly({{-4, -10}, {-10, -10}, {-10, -4}}, false);
+        poly({{4, -10}, {10, -10}, {10, -4}}, false);
+        poly({{10, 4}, {10, 10}, {4, 10}}, false);
+        poly({{-4, 10}, {-10, 10}, {-10, 4}}, false);
+        break;
+    case ICON_SETTINGS: {  // gear: ring + 8 spokes + hub
+        Ellipse(dc, cx - S(6), cy - S(6), cx + S(6), cy + S(6));
+        for (int i = 0; i < 8; i++) {
+            double a = i * 3.14159265358979 / 4.0;
+            int x1 = cx + (int)(std::cos(a) * S(7));
+            int y1 = cy + (int)(std::sin(a) * S(7));
+            int x2 = cx + (int)(std::cos(a) * S(10));
+            int y2 = cy + (int)(std::sin(a) * S(10));
+            MoveToEx(dc, x1, y1, nullptr);
+            LineTo(dc, x2, y2);
+        }
+        SelectObject(dc, fill);
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx - S(2), cy - S(2), cx + S(2), cy + S(2));
+        SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        break;
+    }
+    default:
+        break;
+    }
+    (void)u;
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(fill);
+    DeleteObject(pen);
+}
 
+static const int kSubDelayLimitMs = 60000;  // editor align can need >5s (v2.0.27)
 struct Settings {
     double volume = 0.8;
     bool muted = false;
@@ -726,7 +902,8 @@ static void LoadSettings() {
     g_set.subFontSize = std::clamp(getI("subFontSize", 55), 20, 100);
     g_set.subPos = std::clamp(getI("subPos", 100), 50, 110);
     g_set.subColor = std::clamp(getI("subColor", 0), 0, 3);
-    g_set.subDelayMs = std::clamp(getI("subDelayMs", 0), -5000, 5000);
+    g_set.subDelayMs = std::clamp(getI("subDelayMs", 0), -kSubDelayLimitMs,
+                                  kSubDelayLimitMs);
     g_set.subTranslateSource = getS("subTranslateSource", "auto");
     g_set.subFileFormat = getS("subFileFormat", "smi");
     if (g_set.subFileFormat != "smi" && g_set.subFileFormat != "srt")
@@ -3932,10 +4109,18 @@ static void SubSeekLine(int dir) {
     g_pendingChromeSyncMs = NowMs() + 400;
     SetStatusNote(dir > 0 ? L"다음 대사" : L"이전 대사");
 }
-static void AdjustSubDelay(int deltaMs) {
-    g_set.subDelayMs = std::clamp(g_set.subDelayMs + deltaMs, -5000, 5000);
+// Set the subtitle sync offset and apply it to mpv immediately
+// (sub-delay), before any file save. Used by Z/X, menus and the
+// subtitle editor sync buttons (v2.0.27).
+static int SetSubDelayMs(int ms) {
+    g_set.subDelayMs =
+        std::clamp(ms, -kSubDelayLimitMs, kSubDelayLimitMs);
     SaveSettings();
     ApplyMpvSettings();
+    return g_set.subDelayMs;
+}
+static void AdjustSubDelay(int deltaMs) {
+    SetSubDelayMs(g_set.subDelayMs + deltaMs);
     wchar_t note[96];
     swprintf(note, 96, L"자막 지연 %+.2f초 (Z/X 키)", g_set.subDelayMs / 1000.0);
     SetStatusNote(note);
@@ -3968,6 +4153,8 @@ static std::wstring HotkeyHelpText() {
         L"T\t항상 위에 켜기/끄기\n"
         L"마우스 휠\t볼륨 (표시는 슬라이더로만)\n"
         L"우클릭 드래그\t제스처: ←→ 탐색, ↑↓ 볼륨 (영상 메뉴에서 끄기)\n"
+        L"영상 화면 드래그\t창 이동 (전체화면/최대화 제외)\n"
+        L"자막 편집기 줄 더블클릭\t영상을 그 자막 위치로 이동\n"
         L"Enter / F / F11 / 더블클릭\t전체화면 켜기/끄기\n"
         L"Esc\t전체화면 끄기\n"
         L"Ctrl+O / O\t파일 열기\n"
@@ -4568,7 +4755,8 @@ enum {
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
-static const int kSubDelaySteps[] = {-500, -100, 0, 100, 500};  // 0 = 초기화
+static const int kSubDelaySteps[] = {-1000, -500, -100, 0, 100, 500,
+                                     1000};  // 0 = 초기화 (v2.0.27)
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
 static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
@@ -8515,17 +8703,27 @@ static void SaveEditedSubtitle(HWND owner, const std::string& format) {
     TellSubtitleSaved(owner, savedPath, delayMs, cues.size());
 }
 
-// ---- subtitle editor (줄 텍스트 수정 + 지연 적용 저장) ----
+// ---- subtitle editor (자막 편집기: 줄 수정 + 싱크 조절 + 저장) ----
+// v2.0.27 (user): top-level menu item, window opens in front of the
+// video (until the user clicks the video to raise it), double-click
+// a cue to seek the video there, sync buttons apply to the playing
+// subtitle immediately (mpv sub-delay), and one button aligns the
+// selected cue to the current video position.
 enum {
     ID_SUBEDIT_LIST = 5101, ID_SUBEDIT_EDIT, ID_SUBEDIT_APPLY,
     ID_SUBEDIT_SAVE_SMI, ID_SUBEDIT_SAVE_SRT, ID_SUBEDIT_SAVE_AS,
-    ID_SUBEDIT_DELAY, ID_SUBEDIT_CLOSE
+    ID_SUBEDIT_DELAY, ID_SUBEDIT_CLOSE,
+    ID_SUBEDIT_SYNC_M1000, ID_SUBEDIT_SYNC_M500, ID_SUBEDIT_SYNC_M100,
+    ID_SUBEDIT_SYNC_P100, ID_SUBEDIT_SYNC_P500, ID_SUBEDIT_SYNC_P1000,
+    ID_SUBEDIT_SYNC_RESET, ID_SUBEDIT_SYNC_ALIGN,
+    ID_SUBEDIT_SYNC_VALUE, ID_SUBEDIT_SYNC_STATUS
 };
 struct SubEditUi {
     std::vector<SubCue> cues;
     std::wstring sourcePath, mediaPath;
     std::string langHint;
     HWND dlg = nullptr, list = nullptr, edit = nullptr, delayCheck = nullptr;
+    HWND syncValue = nullptr, syncStatus = nullptr;
     HFONT font = nullptr;
     int current = -1;
     bool saved = false;
@@ -8535,12 +8733,38 @@ struct SubEditUi {
 };
 static SubEditUi* g_subEditUi = nullptr;
 static std::shared_ptr<SubEditUi> g_subEditUiPtr;
+// Pure sync math (selftested): positive delay = subtitle shows later
+// (mpv sub-delay). Effective display time = cue start + delay.
+// Aligning a cue to the video position sets delay = pos - cueStart.
+static long long SubSyncAlignMs(long long cueStartMs, double posSec) {
+    long long ms = llround(posSec * 1000.0) - cueStartMs;
+    return std::clamp(ms, -(long long)kSubDelayLimitMs,
+                      (long long)kSubDelayLimitMs);
+}
+static double CueEffectiveSec(long long cueStartMs, long long delayMs) {
+    return std::max(0LL, cueStartMs + delayMs) / 1000.0;
+}
+static std::wstring FormatClockMs(long long ms) {
+    wchar_t b[40];
+    long long a = ms < 0 ? -ms : ms;
+    swprintf(b, 40, L"%s%02lld:%02lld:%02lld.%03lld", ms < 0 ? L"-" : L"",
+             a / 3600000, (a / 60000) % 60, (a / 1000) % 60, a % 1000);
+    return b;
+}
+static bool CueStartMs(const SubCue& cue, long long& startMs) {
+    long long endMs = 0;
+    return ParseSrtTimingMs(cue.timing, startMs, endMs);
+}
+// List labels show the EFFECTIVE time (cue start + current sync), so
+// pressing a sync button visibly moves every line.
 static std::wstring SubEditListLabel(const SubCue& cue) {
-    long long startMs = 0, endMs = 0;
-    ParseSrtTimingMs(cue.timing, startMs, endMs);
-    wchar_t head[32];
-    swprintf(head, 32, L"[%02lld:%02lld:%02lld] ", startMs / 3600000,
-             (startMs / 60000) % 60, (startMs / 1000) % 60);
+    long long startMs = 0;
+    CueStartMs(cue, startMs);
+    long long effMs = startMs + g_set.subDelayMs;
+    wchar_t head[40];
+    long long a = effMs < 0 ? -effMs : effMs;
+    swprintf(head, 40, L"[%s%02lld:%02lld:%02lld] ", effMs < 0 ? L"-" : L"",
+             a / 3600000, (a / 60000) % 60, (a / 1000) % 60);
     return std::wstring(head) + Utf8ToWide(cue.text);
 }
 static void SubEditRefreshItem(SubEditUi* ui, int index) {
@@ -8549,6 +8773,21 @@ static void SubEditRefreshItem(SubEditUi* ui, int index) {
     std::wstring label = SubEditListLabel(ui->cues[index]);
     SendMessageW(ui->list, LB_INSERTSTRING, index, (LPARAM)label.c_str());
     SendMessageW(ui->list, LB_SETCURSEL, index, 0);
+}
+static void SubEditRefreshAllLabels(SubEditUi* ui) {
+    if (!ui->list) return;
+    int sel = (int)SendMessageW(ui->list, LB_GETCURSEL, 0, 0);
+    int top = (int)SendMessageW(ui->list, LB_GETTOPINDEX, 0, 0);
+    SendMessageW(ui->list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(ui->list, LB_RESETCONTENT, 0, 0);
+    for (auto& cue : ui->cues) {
+        std::wstring label = SubEditListLabel(cue);
+        SendMessageW(ui->list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+    }
+    if (sel >= 0) SendMessageW(ui->list, LB_SETCURSEL, sel, 0);
+    if (top > 0) SendMessageW(ui->list, LB_SETTOPINDEX, top, 0);
+    SendMessageW(ui->list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(ui->list, nullptr, TRUE);
 }
 // Write the edit box back into the current cue (no-op when unchanged
 // or cleared). Returns true when the cue text changed.
@@ -8571,6 +8810,81 @@ static void SubEditLoadCurrent(SubEditUi* ui, int index) {
         SetWindowTextW(ui->edit,
                        Utf8ToWide(ui->cues[index].text).c_str());
 }
+static void SubEditSetStatus(SubEditUi* ui, const std::wstring& text) {
+    if (ui->syncStatus) SetWindowTextW(ui->syncStatus, text.c_str());
+    SetStatusNote(text);
+}
+// Refresh the sync value label + bake checkbox after a sync change.
+static void SubEditUpdateSyncUi(SubEditUi* ui) {
+    int ms = g_set.subDelayMs;
+    wchar_t value[128];
+    if (ms == 0)
+        swprintf(value, 128, L"현재 싱크 0.00초 (조정 없음)");
+    else
+        swprintf(value, 128, L"현재 싱크 %+.2f초 (자막이 %.2f초 %s)",
+                 ms / 1000.0, std::abs(ms) / 1000.0,
+                 ms > 0 ? L"늦게 나옴" : L"먼저 나옴");
+    if (ui->syncValue) SetWindowTextW(ui->syncValue, value);
+    if (ui->delayCheck) {
+        wchar_t label[160];
+        swprintf(label, 160,
+                 L"현재 자막 싱크(%+.2f초)를 파일에 적용해서 저장",
+                 ms / 1000.0);
+        SetWindowTextW(ui->delayCheck, label);
+        SendMessageW(ui->delayCheck, BM_SETCHECK,
+                     ms != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+// Apply a new sync offset to the playing video right away (mpv
+// sub-delay via SetSubDelayMs), refresh list times + labels.
+static void SubEditApplySync(SubEditUi* ui, int newMs,
+                             const std::wstring& how) {
+    int applied = SetSubDelayMs(newMs);
+    SubEditRefreshAllLabels(ui);
+    SubEditUpdateSyncUi(ui);
+    wchar_t note[256];
+    swprintf(note, 256, L"%s → 자막 싱크 %+.2f초, 영상에 바로 적용됨",
+             how.c_str(), applied / 1000.0);
+    SubEditSetStatus(ui, note);
+}
+// Double-click a cue: move the video to that cue's effective time
+// (original start + current sync offset).
+static void SubEditSeekToCue(SubEditUi* ui, int index) {
+    if (index < 0 || index >= (int)ui->cues.size()) return;
+    long long startMs = 0;
+    if (!CueStartMs(ui->cues[index], startMs)) return;
+    double target = CueEffectiveSec(startMs, g_set.subDelayMs);
+    SeekTo(target);
+    wchar_t note[256];
+    swprintf(note, 256,
+             L"자막 위치로 이동: 자막 %s + 싱크 %+.2f초 = 영상 %s",
+             FormatClockMs(startMs).c_str(), g_set.subDelayMs / 1000.0,
+             FormatClockMs(llround(target * 1000.0)).c_str());
+    SubEditSetStatus(ui, note);
+}
+// Align button: the selected cue should appear at the video's
+// current position, so delay = currentPos - cueStart.
+static void SubEditAlignToCurrent(SubEditUi* ui) {
+    int index = ui->current;
+    if (index < 0 || index >= (int)ui->cues.size()) {
+        SubEditSetStatus(ui, L"먼저 맞출 자막 줄을 선택하세요");
+        return;
+    }
+    long long startMs = 0;
+    if (!CueStartMs(ui->cues[index], startMs)) return;
+    double pos = g_mpv.GetDouble("time-pos", 0);
+    long long wantMs = llround(pos * 1000.0) - startMs;
+    long long appliedMs = SubSyncAlignMs(startMs, pos);
+    wchar_t how[320];
+    swprintf(how, 320,
+             L"선택 자막 %s를 현재 영상 %s에 맞춤 (계산: %.3f - %.3f = "
+             L"%+.2f초%s)",
+             FormatClockMs(startMs).c_str(),
+             FormatClockMs(llround(pos * 1000.0)).c_str(), pos,
+             startMs / 1000.0, appliedMs / 1000.0,
+             wantMs != appliedMs ? L", 허용 범위 ±60초로 제한됨" : L"");
+    SubEditApplySync(ui, (int)appliedMs, how);
+}
 static void SubEditSave(SubEditUi* ui, const std::string& format) {
     SubEditCommit(ui);
     bool bake = ui->delayCheck &&
@@ -8587,26 +8901,89 @@ static void SubEditSave(SubEditUi* ui, const std::string& format) {
     ui->savedPath = savedPath;
     DestroyWindow(ui->dlg);
 }
+// Bring a modeless window in front of the main (video) window without
+// making it permanently always-on-top: plain HWND_TOP + foreground.
+// Only when the user turned on 항상 위에 for the main window does the
+// editor join the topmost band (otherwise it could never come in
+// front); WM_ACTIVATE below drops it back out when the video is
+// clicked, so clicking the video raises the video again (v2.0.27).
+static void BringModelessToFront(HWND dlg) {
+    if (!dlg || !IsWindow(dlg)) return;
+    if (IsIconic(dlg)) ShowWindow(dlg, SW_RESTORE);
+    bool mainTopmost =
+        g_main && (GetWindowLongPtrW(g_main, GWL_EXSTYLE) &
+                   WS_EX_TOPMOST) != 0;
+    SetWindowPos(dlg, mainTopmost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(dlg);
+    BringWindowToTop(dlg);
+}
 static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
                                     LPARAM lp) {
     SubEditUi* ui = g_subEditUi;
     switch (msg) {
+    case WM_ACTIVATE:
+        // Losing activation (e.g. the user clicked the video): leave
+        // the topmost band so the video can come in front. Gaining
+        // it while the main window is always-on-top: rejoin so the
+        // editor can come in front again. Never permanent.
+        if (LOWORD(wp) == WA_INACTIVE) {
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if (g_main &&
+                   (GetWindowLongPtrW(g_main, GWL_EXSTYLE) &
+                    WS_EX_TOPMOST)) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        break;
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (!ui) return 0;
-        if (id == ID_SUBEDIT_LIST && HIWORD(wp) == LBN_SELCHANGE) {
+        if (id == ID_SUBEDIT_LIST) {
             int sel = (int)SendMessageW(ui->list, LB_GETCURSEL, 0, 0);
-            if (sel >= 0 && sel != ui->current) {
-                SubEditCommit(ui);  // keep the edit we are leaving
-                SubEditLoadCurrent(ui, sel);
+            if (HIWORD(wp) == LBN_SELCHANGE) {
+                if (sel >= 0 && sel != ui->current) {
+                    SubEditCommit(ui);  // keep the edit we are leaving
+                    SubEditLoadCurrent(ui, sel);
+                }
+            } else if (HIWORD(wp) == LBN_DBLCLK && sel >= 0) {
+                if (sel != ui->current) {
+                    SubEditCommit(ui);
+                    SubEditLoadCurrent(ui, sel);
+                }
+                SubEditSeekToCue(ui, sel);
             }
             return 0;
         }
+        static const struct { int id; int deltaMs; } kSyncBtns[] = {
+            {ID_SUBEDIT_SYNC_M1000, -1000}, {ID_SUBEDIT_SYNC_M500, -500},
+            {ID_SUBEDIT_SYNC_M100, -100},   {ID_SUBEDIT_SYNC_P100, 100},
+            {ID_SUBEDIT_SYNC_P500, 500},    {ID_SUBEDIT_SYNC_P1000, 1000},
+        };
+        for (auto& b : kSyncBtns) {
+            if (id == b.id) {
+                wchar_t how[96];
+                swprintf(how, 96, L"싱크 %+.1f초 버튼",
+                         b.deltaMs / 1000.0);
+                SubEditApplySync(ui, g_set.subDelayMs + b.deltaMs, how);
+                return 0;
+            }
+        }
         switch (id) {
+        case ID_SUBEDIT_SYNC_RESET:
+            SubEditApplySync(ui, 0, L"싱크 초기화");
+            break;
+        case ID_SUBEDIT_SYNC_ALIGN:
+            SubEditAlignToCurrent(ui);
+            break;
         case ID_SUBEDIT_APPLY: {
             bool changed = SubEditCommit(ui);
-            SetStatusNote(changed ? L"자막 줄을 수정했습니다 (저장해야 파일에 반영됩니다)"
-                                  : L"바뀐 내용이 없습니다");
+            SubEditSetStatus(
+                ui, changed
+                        ? L"자막 줄을 수정했습니다 (저장해야 파일에 반영됩니다)"
+                        : L"바뀐 내용이 없습니다");
             break;
         }
         case ID_SUBEDIT_SAVE_SMI: SubEditSave(ui, "smi"); break;
@@ -8643,7 +9020,8 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
 static void OpenSubtitleEditor(HWND owner) {
     HWND anchor = owner ? owner : g_main;
     if (g_subEditUi && g_subEditUi->dlg && IsWindow(g_subEditUi->dlg)) {
-        ShowModelessWindow(g_subEditUi->dlg);
+        BringModelessToFront(g_subEditUi->dlg);
+        if (g_subEditUi->list) SetFocus(g_subEditUi->list);
         return;
     }
     std::vector<SubCue> cues;
@@ -8676,11 +9054,11 @@ static void OpenSubtitleEditor(HWND owner) {
     ui.langHint = langHint;
     g_subEditUiPtr = uiPtr;
     g_subEditUi = &ui;
-    const int w = 780, h = 580;  // client size at 96 DPI
+    const int w = 780, h = 640;  // client size at 96 DPI
     int dpi = 96;
-    HWND dlg = CreateClientDialog(L"EasyPlayerSubEdit",
-                                  L"자막 편집하고 저장", w, h, anchor, inst,
-                                  &dpi, WS_MINIMIZEBOX, true);
+    HWND dlg = CreateClientDialog(L"EasyPlayerSubEdit", L"자막 편집기", w,
+                                  h, anchor, inst, &dpi, WS_MINIMIZEBOX,
+                                  true);
     auto S = [dpi](int v) { return DpiScale(v, dpi); };
     HFONT font = MakeDpiFont(dpi);
     ui.font = font;
@@ -8701,31 +9079,53 @@ static void OpenSubtitleEditor(HWND owner) {
         return c;
     };
     mk(L"STATIC",
-       L"줄을 골라 아래에서 고친 뒤 저장하세요. 다른 줄로 옮기거나 저장할 때 "
-       L"수정이 반영됩니다.",
+       L"줄 더블클릭 = 영상을 그 자막 위치로 이동 · 싱크 버튼은 영상에 "
+       L"바로 적용됩니다.",
        0, 16, 12, w - 32, 22, 0);
     ui.list = mk(L"LISTBOX", L"",
                  WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                 16, 38, w - 32, 330, ID_SUBEDIT_LIST);
+                 16, 38, w - 32, 298, ID_SUBEDIT_LIST);
     for (auto& cue : ui.cues) {
         std::wstring label = SubEditListLabel(cue);
         SendMessageW(ui.list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
-    mk(L"STATIC", L"선택한 줄:", 0, 16, 376, 90, 22, 0);
+    mk(L"STATIC", L"선택한 줄:", 0, 16, 344, 90, 22, 0);
     ui.edit = mk(L"EDIT", L"",
                  WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL |
                      WS_TABSTOP,
-                 16, 400, w - 32, 56, ID_SUBEDIT_EDIT);
-    wchar_t delayLabel[128];
-    swprintf(delayLabel, 128,
-             L"현재 자막 지연(%+.2f초)을 파일에 적용해서 저장",
-             g_set.subDelayMs / 1000.0);
-    ui.delayCheck = mk(L"BUTTON", delayLabel,
-                       BS_AUTOCHECKBOX | WS_TABSTOP, 16, 464, 420, 24,
-                       ID_SUBEDIT_DELAY);
-    SendMessageW(ui.delayCheck, BM_SETCHECK,
-                 g_set.subDelayMs != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
-    mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 176, 462,
+                 16, 368, w - 32, 52, ID_SUBEDIT_EDIT);
+    // Sync controls (v2.0.27): whole-subtitle offset, applied live.
+    mk(L"STATIC", L"자막 싱크 조절 (전체 자막):", 0, 16, 430, 220, 22, 0);
+    ui.syncValue = mk(L"STATIC", L"", SS_RIGHT, w - 316, 430, 300, 22,
+                      ID_SUBEDIT_SYNC_VALUE);
+    {
+        static const struct { const wchar_t* label; int id; int width; }
+            kBtns[] = {
+                {L"-1초", ID_SUBEDIT_SYNC_M1000, 76},
+                {L"-0.5초", ID_SUBEDIT_SYNC_M500, 88},
+                {L"-0.1초", ID_SUBEDIT_SYNC_M100, 88},
+                {L"+0.1초", ID_SUBEDIT_SYNC_P100, 88},
+                {L"+0.5초", ID_SUBEDIT_SYNC_P500, 88},
+                {L"+1초", ID_SUBEDIT_SYNC_P1000, 76},
+                {L"초기화", ID_SUBEDIT_SYNC_RESET, 88},
+            };
+        int x = 16;
+        for (auto& b : kBtns) {
+            mk(L"BUTTON", b.label, BS_PUSHBUTTON | WS_TABSTOP, x, 454,
+               b.width, 32, b.id);
+            x += b.width + 8;
+        }
+    }
+    mk(L"BUTTON", L"선택한 자막을 현재 영상 위치에 맞추기",
+       BS_PUSHBUTTON | WS_TABSTOP, 16, 494, 420, 34,
+       ID_SUBEDIT_SYNC_ALIGN);
+    mk(L"STATIC", L"(자막 줄을 고른 뒤, 자막이 나와야 할 장면에서 누르세요)",
+       0, 448, 500, w - 464, 22, 0);
+    ui.syncStatus = mk(L"STATIC", L"", SS_ENDELLIPSIS, 16, 534, w - 32, 22,
+                       ID_SUBEDIT_SYNC_STATUS);
+    ui.delayCheck = mk(L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, 16,
+                       560, 460, 24, ID_SUBEDIT_DELAY);
+    mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 176, 556,
        160, 30, ID_SUBEDIT_APPLY);
     mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 16, h - 50, 130,
        34, ID_SUBEDIT_SAVE_SMI);
@@ -8739,11 +9139,11 @@ static void OpenSubtitleEditor(HWND owner) {
         SendMessageW(ui.list, LB_SETCURSEL, 0, 0);
         SubEditLoadCurrent(&ui, 0);
     }
-    // Modeless (v2.0.18): playback and background extraction keep
-    // running while editing; saving applies on close (WM_DESTROY).
-    ShowWindow(dlg, SW_SHOW);
+    SubEditUpdateSyncUi(&ui);
+    // Modeless (v2.0.18) + in front of the video until the user
+    // clicks the video to raise it (v2.0.27).
+    BringModelessToFront(dlg);
     UpdateWindow(dlg);
-    SetForegroundWindow(dlg);
     SetFocus(ui.list);
 }
 // ---- batch subtitle translation (일괄 번역) ----
@@ -9373,14 +9773,18 @@ static HMENU BuildSubSaveMenu() {
                 (std::wstring(L"SRT로 저장 (") + delayNote + L")").c_str());
     AppendMenuW(m, MF_STRING, ID_MENU_SUB_SAVE_AS,
                 L"다른 이름으로 저장… (SMI/SRT 선택)");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집하고 저장…");
     return m;
 }
 // Shared 자막 도구 items for the CC menu and the right-click 자막 menu:
 // file open (탐색기), folder in Explorer, translate, batch translate,
 // 영상 자막 추출 (single item, v2.0.26), 수정된 자막 저장 (submenu).
-static void AppendSubtitleTools(HMENU m) {
+// editorItem (v2.0.27, user): the subtitle editor is a TOP-LEVEL item,
+// never buried in a submenu. The CC menu gets it directly here; the
+// right-click menu gets it at its own top level (BuildContextMenu),
+// so the 자막 submenu does not duplicate it.
+static void AppendSubtitleTools(HMENU m, bool editorItem = false) {
+    if (editorItem)
+        AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집기…");
     // While extraction runs, the single 영상 자막 추출 item below
     // reopens its window, so only translation needs this item.
     if (g_subTranslating) {
@@ -9444,7 +9848,7 @@ static HMENU BuildSubMenu() {
     }
     if (idx == 0) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"내장 자막 트랙 없음");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendSubtitleTools(m);
+    AppendSubtitleTools(m, true);  // 자막 편집기 direct item (v2.0.27)
     return m;
 }
 static HMENU BuildRecentMenu() {
@@ -9939,10 +10343,11 @@ static HMENU BuildSubTrackMenu() {
     return m;
 }
 static HMENU BuildSubDelayMenu() {
-    static const wchar_t* labels[] = {L"-0.5초", L"-0.1초", L"초기화 (0초)",
-                                      L"+0.1초", L"+0.5초"};
+    static const wchar_t* labels[] = {L"-1초", L"-0.5초", L"-0.1초",
+                                      L"초기화 (0초)", L"+0.1초", L"+0.5초",
+                                      L"+1초"};
     HMENU m = CreatePopupMenu();
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 7; i++) {
         UINT flags = MF_STRING |
             (kSubDelaySteps[i] == 0 && g_set.subDelayMs == 0 ? MF_CHECKED : 0);
         AppendMenuW(m, flags, ID_SUBDELAY_BASE + i, labels[i]);
@@ -10043,6 +10448,8 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildVideoMenu(), L"영상");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundMenu(), L"소리");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildCaptionMenu(), L"자막");
+    // Top-level item (v2.0.27, user): not inside the 자막 submenu.
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EDIT, L"자막 편집기…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPlaylistMenu(), L"재생목록");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSkinMenu(), L"스킨");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -10195,13 +10602,9 @@ static void HandleMenuCommand(int id) {
         GoBookmark(id - ID_BOOKMARK_BASE);
         return;
     }
-    if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 5) {
+    if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 7) {
         int step = kSubDelaySteps[id - ID_SUBDELAY_BASE];
-        g_set.subDelayMs = step == 0
-            ? 0
-            : std::clamp(g_set.subDelayMs + step, -5000, 5000);
-        SaveSettings();
-        ApplyMpvSettings();  // mpv sub-delay
+        SetSubDelayMs(step == 0 ? 0 : g_set.subDelayMs + step);
         wchar_t note[96];
         swprintf(note, 96, L"자막 지연 %+.2f초", g_set.subDelayMs / 1000.0);
         SetStatusNote(note);
@@ -10329,8 +10732,16 @@ static void ShowPopupMenu(HMENU menu, int x, int y) {
     DestroyMenu(menu);
     g_menuOpen = false;
     g_lastMouseMs = NowMs();
+    HWND fgBefore = GetForegroundWindow();
     if (cmd) HandleMenuCommand(cmd);
-    SetFocus(g_main);
+    // v2.0.27 root cause (user: editor opens then gets pushed behind
+    // the video): this unconditional SetFocus(g_main) re-activated
+    // the main window right after a command opened a modeless window
+    // (자막 편집기/설정/추출), raising the video over it. Only take
+    // focus back when the command did not foreground another window.
+    HWND fgAfter = GetForegroundWindow();
+    if (!fgAfter || fgAfter == g_main || fgAfter == fgBefore)
+        SetFocus(g_main);
 }
 static void ShowButtonMenu(HWND btn, HMENU menu) {
     RECT rc;
@@ -11161,9 +11572,15 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.subColor = combo(4, L"자막 색:", y, colors, g_set.subColor,
                                    SID_SUB_COLOR);
             y += 40;
-            g_ctl.subDelay = slider(4, L"자막 지연:", y, -5000, 5000,
-                                    g_set.subDelayMs, SID_SUB_DELAY,
-                                    g_ctl.subDelayVal);
+            // Range grows past ±5s only when the editor align set a
+            // larger offset, so fine dragging stays usable (v2.0.27).
+            int delayRange = 5000;
+            while (delayRange < std::abs(g_set.subDelayMs) &&
+                   delayRange < kSubDelayLimitMs)
+                delayRange += 5000;
+            g_ctl.subDelay = slider(4, L"자막 지연:", y, -delayRange,
+                                    delayRange, g_set.subDelayMs,
+                                    SID_SUB_DELAY, g_ctl.subDelayVal);
             y += 40;
             note(4, L"양수면 자막이 늦게, 음수면 먼저 나옵니다. 이미지 "
                     L"자막(PGS/VobSub)은 크기/색이 적용되지 않을 수 "
@@ -11801,55 +12218,113 @@ static bool HandleRightDragGesture(POINT up) {
     RefreshUi();
     return true;
 }
-static POINT g_dragStart{};
+static POINT g_dragStart{};      // cursor (screen) at press
+static POINT g_dragWinStart{};   // main window origin at press
 static bool g_dragDown = false;
 static bool g_dragMoved = false;
+static bool g_pendingDblClick = false;  // 2nd press, not yet dragged
 static long long g_lastClickMs = 0;
+static POINT g_lastClickPt{};
+// Video-area left button (v2.0.27 rework, user: "영상화면을 누르고
+// 마우스드래그하면 화면이 이동해야지"):
+//  - Press raises the main window (clicking the video brings it in
+//    front of the subtitle editor) and never pauses.
+//  - Drag past 5px moves the window ourselves with mouse capture
+//    (the old ReleaseCapture + WM_NCLBUTTONDOWN/HTCAPTION hand-off
+//    could silently not start the move loop, and the instant
+//    double-click check turned a quick press-after-click into a
+//    fullscreen toggle instead of a drag).
+//  - Double-click still toggles fullscreen, but only on release
+//    without dragging, so press-drag right after a click drags.
+//  - Fullscreen/maximized: no move. Coordinates come from the
+//    message (client -> screen), not GetCursorPos, so the path is
+//    exact and selftestable.
+static POINT VideoMsgScreenPt(HWND hwnd, LPARAM lp) {
+    POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    ClientToScreen(hwnd, &pt);
+    return pt;
+}
+static void VideoPressBegin(HWND hwnd, LPARAM lp, bool dblCandidate) {
+    // Clicking the video raises it in front of the subtitle editor
+    // (user rule, v2.0.27): explicit z-order raise, not just focus.
+    bool mainTopmost =
+        (GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    SetWindowPos(g_main, mainTopmost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0,
+                 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (GetForegroundWindow() != g_main) SetForegroundWindow(g_main);
+    BringWindowToTop(g_main);
+    SetFocus(g_main);
+    POINT pt = VideoMsgScreenPt(hwnd, lp);
+    long long now = NowMs();
+    g_pendingDblClick =
+        dblCandidate && now - g_lastClickMs < 400 &&
+        std::abs(pt.x - g_lastClickPt.x) <= 8 &&
+        std::abs(pt.y - g_lastClickPt.y) <= 8;
+    if (g_pendingDblClick) {
+        g_lastClickMs = 0;
+    } else {
+        g_lastClickMs = now;
+        g_lastClickPt = pt;
+    }
+    g_dragDown = true;
+    g_dragMoved = false;
+    g_dragStart = pt;
+    RECT wr{};
+    GetWindowRect(g_main, &wr);
+    g_dragWinStart = {wr.left, wr.top};
+    SetCapture(hwnd);
+}
 static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WNDPROC orig = nullptr;
     auto it = g_subclassed.find(hwnd);
     if (it != g_subclassed.end()) orig = it->second;
     switch (msg) {
     case WM_MOUSEMOVE: {
-        if (g_dragDown && !g_fullscreen && !IsZoomed(g_main)) {
-            POINT pt;
-            GetCursorPos(&pt);
-            if (!g_dragMoved &&
-                (std::abs(pt.x - g_dragStart.x) > 5 || std::abs(pt.y - g_dragStart.y) > 5)) {
+        if (g_dragDown && (wp & MK_LBUTTON)) {
+            POINT pt = VideoMsgScreenPt(hwnd, lp);
+            int dx = pt.x - g_dragStart.x;
+            int dy = pt.y - g_dragStart.y;
+            if (!g_dragMoved && (std::abs(dx) > 5 || std::abs(dy) > 5) &&
+                !g_fullscreen && !IsZoomed(g_main)) {
                 g_dragMoved = true;
-                g_dragDown = false;
-                ReleaseCapture();
-                SendMessageW(g_main, WM_NCLBUTTONDOWN, HTCAPTION,
-                             MAKELPARAM(pt.x, pt.y));
+                g_pendingDblClick = false;  // it is a drag, not a dblclick
+            }
+            if (g_dragMoved) {
+                SetWindowPos(g_main, nullptr, g_dragWinStart.x + dx,
+                             g_dragWinStart.y + dy, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 return 0;
             }
+            if (g_dragDown) return 0;
         }
         return SendMessageW(g_main, WM_MOUSEMOVE, wp, lp);
     }
     case WM_MOUSEWHEEL:
         return SendMessageW(g_main, WM_MOUSEWHEEL, wp, lp);
-    case WM_LBUTTONDOWN: {
-        SetFocus(g_main);
-        long long now = NowMs();
-        if (now - g_lastClickMs < 400) {
-            g_lastClickMs = 0;
-            g_dragDown = false;
-            PostMessageW(g_main, WM_COMMAND, ID_FULL, 0);
-            return 0;
-        }
-        g_lastClickMs = now;
-        g_dragDown = true;
-        g_dragMoved = false;
-        GetCursorPos(&g_dragStart);
-        SetCapture(hwnd);
-        return 0;
-    }
-    case WM_LBUTTONUP:
-        g_dragDown = false;
-        if (GetCapture() == hwnd) ReleaseCapture();
+    case WM_LBUTTONDOWN:
+        VideoPressBegin(hwnd, lp, true);
         return 0;
     case WM_LBUTTONDBLCLK:
-        PostMessageW(g_main, WM_COMMAND, ID_FULL, 0);
+        // Class has CS_DBLCLKS: this replaces the second press.
+        g_lastClickMs = NowMs();
+        g_lastClickPt = VideoMsgScreenPt(hwnd, lp);
+        VideoPressBegin(hwnd, lp, true);
+        return 0;
+    case WM_LBUTTONUP: {
+        bool wasDbl = g_pendingDblClick && !g_dragMoved;
+        g_dragDown = false;
+        g_dragMoved = false;
+        g_pendingDblClick = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (wasDbl) PostMessageW(g_main, WM_COMMAND, ID_FULL, 0);
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd) {
+            g_dragDown = false;
+            g_dragMoved = false;
+            g_pendingDblClick = false;
+        }
         return 0;
     case WM_RBUTTONUP: {
         POINT pt;
@@ -11893,26 +12368,56 @@ static void AddTooltip(HWND ctl, const wchar_t* text) {
     SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
 }
 
-// Seek/volume slider subclass (v2.0.25): the control is painted
-// entirely by DrawSliderBar. The previous version let the stock
-// trackbar paint (thin 4px groove via NM_CUSTOMDRAW) and then
-// repainted background strips around the channel, which covered the
-// thumb's top/bottom and made the seek bar nearly invisible,
-// especially on the light skin (user report 2026-12-21). Interaction
-// (click/drag/keyboard) still goes to the stock trackbar; only
-// painting is ours, aligned to its channel/thumb rects.
+// Seek/volume slider subclass (v2.0.25; ghost fix + hover v2.0.27).
+// Interaction (click/drag/keyboard) still goes to the stock
+// trackbar; painting is ours (DrawSliderBar). The stock control
+// invalidates only its own (smaller) thumb rects on position
+// changes, which left our larger thumb behind as a ghost
+// (user: "슬라이더는 이동하면 잔상이 남네") -- so every message that
+// can move the thumb invalidates the WHOLE control, and painting is
+// double-buffered over the whole client rect.
+static HWND g_sliderHover = nullptr;
+static HWND g_sliderDrag = nullptr;  // slider being click/dragged
+static int g_sliderFullInvalidations = 0;  // selftest instrumentation
+static HWND g_hoverBtn = nullptr;
 static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
                                    LPARAM lp) {
     WNDPROC orig = nullptr;
     auto it = g_subclassed.find(hwnd);
     if (it != g_subclassed.end()) orig = it->second;
-    if (msg == WM_ERASEBKGND) {
+    auto forward = [&]() {
+        return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                    : DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    // Click/drag position -> value over the drawn travel range,
+    // then notify the parent exactly like the stock control would.
+    auto applyAtX = [&](int x, int notifyCode) {
+        RECT rc, channel{}, thumb{};
+        GetClientRect(hwnd, &rc);
+        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, (LPARAM)&channel);
+        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, (LPARAM)&thumb);
+        int travelL = 0, travelR = 0;
+        SliderTravel(rc, channel, thumb, g_dpi, travelL, travelR);
+        double frac = SliderFracFromX(x, travelL, travelR);
+        long lo = (long)SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0);
+        long hi = (long)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+        long pos = lo + (long)llround(frac * (hi - lo));
+        SendMessageW(hwnd, TBM_SETPOS, TRUE, (LPARAM)pos);
+        HWND parent = GetParent(hwnd);
+        if (parent)
+            SendMessageW(parent, WM_HSCROLL,
+                         MAKEWPARAM(notifyCode, (WORD)pos),
+                         (LPARAM)hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    };
+    switch (msg) {
+    case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
         FillRect((HDC)wp, &rc, BarBrush());
         return 1;
     }
-    if (msg == WM_PAINT) {
+    case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc, channel{}, thumb{};
@@ -11923,13 +12428,112 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
         long hi = (long)SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
         long pos = (long)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
         double frac = hi > lo ? (double)(pos - lo) / (hi - lo) : 0;
-        DrawSliderBar(dc, rc, channel, thumb, frac, Theme(), g_dpi,
-                      hwnd == g_seek, GetFocus() == hwnd);
+        // Double-buffer the whole client rect; unclip so a partial
+        // update region from the stock control cannot leave the old
+        // thumb/fill behind outside it.
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(
+            dc, std::max(1L, rc.right - rc.left),
+            std::max(1L, rc.bottom - rc.top));
+        HGDIOBJ oldBmp = SelectObject(mem, bmp);
+        DrawSliderBar(mem, rc, channel, thumb, frac, Theme(), g_dpi,
+                      hwnd == g_seek, GetFocus() == hwnd,
+                      g_sliderHover == hwnd);
+        SelectClipRgn(dc, nullptr);
+        BitBlt(dc, rc.left, rc.top, rc.right - rc.left,
+               rc.bottom - rc.top, mem, rc.left, rc.top, SRCCOPY);
+        SelectObject(mem, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(mem);
         EndPaint(hwnd, &ps);
         return 0;
     }
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+    case WM_MOUSEMOVE: {
+        if (g_sliderHover != hwnd) {
+            g_sliderHover = hwnd;
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (g_sliderDrag == hwnd && (wp & MK_LBUTTON)) {
+            // Drag follows the pointer exactly (seek lands on
+            // release; volume applies live via TB_THUMBTRACK).
+            applyAtX(GET_X_LPARAM(lp), TB_THUMBTRACK);
+            return 0;
+        }
+        return forward();
+    }
+    case WM_MOUSELEAVE:
+        if (g_sliderHover == hwnd) g_sliderHover = nullptr;
         InvalidateRect(hwnd, nullptr, FALSE);
+        return forward();
+    case WM_LBUTTONDOWN:
+        // Jump straight to the clicked position (the stock control
+        // only page-jumps toward it). Seek applies at once
+        // (TB_THUMBPOSITION); volume applies live (TB_THUMBTRACK).
+        SetFocus(hwnd);
+        g_sliderDrag = hwnd;
+        if (hwnd == g_seek) g_seekDragging = true;
+        SetCapture(hwnd);
+        applyAtX(GET_X_LPARAM(lp),
+                 hwnd == g_seek ? TB_THUMBPOSITION : TB_THUMBTRACK);
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_sliderDrag == hwnd) {
+            g_sliderDrag = nullptr;
+            if (hwnd == g_seek) g_seekDragging = false;
+            applyAtX(GET_X_LPARAM(lp), TB_ENDTRACK);
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
+        return forward();
+    case WM_CAPTURECHANGED:
+        if (g_sliderDrag == hwnd && (HWND)lp != hwnd) {
+            g_sliderDrag = nullptr;
+            if (hwnd == g_seek) g_seekDragging = false;
+            HWND parent = GetParent(hwnd);
+            long pos = (long)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+            if (parent)
+                SendMessageW(parent, WM_HSCROLL,
+                             MAKEWPARAM(TB_ENDTRACK, (WORD)pos),
+                             (LPARAM)hwnd);
+        }
+        return forward();
+    case WM_KEYDOWN:
+    case TBM_SETPOS:
+    case TBM_SETRANGE: {
+        LRESULT r = forward();
+        // Whole-control repaint: old thumb + old fill fully erased,
+        // during drags and automatic playback progress alike.
+        InvalidateRect(hwnd, nullptr, FALSE);
+        g_sliderFullInvalidations++;
+        return r;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return forward();
+    }
+    return forward();
+}
+// Main-bar button hover tracking (v2.0.27): owner-drawn buttons get
+// a hover pill in WM_DRAWITEM; this subclass only tracks which
+// button the mouse is over.
+static LRESULT CALLBACK BarButtonProc(HWND hwnd, UINT msg, WPARAM wp,
+                                      LPARAM lp) {
+    WNDPROC orig = nullptr;
+    auto it = g_subclassed.find(hwnd);
+    if (it != g_subclassed.end()) orig = it->second;
+    if (msg == WM_MOUSEMOVE && g_hoverBtn != hwnd) {
+        if (g_hoverBtn) InvalidateRect(g_hoverBtn, nullptr, FALSE);
+        g_hoverBtn = hwnd;
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    } else if (msg == WM_MOUSELEAVE && g_hoverBtn == hwnd) {
+        g_hoverBtn = nullptr;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
     return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
                 : DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -11946,7 +12550,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI Symbol");
-        g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
+        g_video = CreateWindowExW(0, L"STATIC", L"",
+                                  WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY,
                                   0, 0, 100, 100, hwnd, nullptr, inst, nullptr);
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                     WS_POPUP | TTS_ALWAYSTIP, 0, 0, 0, 0,
@@ -11960,6 +12565,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      0, 0, 10, 10, hwnd, (HMENU)(intptr_t)id, inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_font), TRUE);
             AddTooltip(b, tip);
+            g_subclassed[b] = (WNDPROC)SetWindowLongPtrW(
+                b, GWLP_WNDPROC, (LONG_PTR)BarButtonProc);
             return b;
         };
         mkBtn(ID_OPEN, L"📂", L"파일 열기 (O)");
@@ -12071,7 +12678,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // pure overhead once steady. 5s/1s is still responsive.
         static int tick = 0;
         tick++;
-        if (tick % 10 == 0) SubclassVideoChildren();
+        if (tick % 2 == 0) SubclassVideoChildren();  // 1s: new mpv child drag-ready sooner (v2.0.27)
         if (tick % 2 == 0) EnsureChromeGhost();
         RefreshUi();
         if (g_fullscreen && g_set.barAutoHide && g_barVisible &&
@@ -12148,37 +12755,59 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_UPDATE: accent = true; break;
         default: break;
         }
+        // Modern flat bar (v2.0.27): no boxed buttons. Normal = flat
+        // on the bar, hover = soft pill, pressed/toggle-on = accent
+        // pill, toggle-off = muted pill. Vector icons, one stroke
+        // weight/size for every button (DrawBarIcon).
         bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+        bool hover = dis->hwndItem == g_hoverBtn;
         COLORREF bgColor = pressed || accent ? t.accent
                            : mutedToggle   ? t.toggleOffBg
-                                           : t.btnBg;
+                           : hover ? MixColor(t.barBg, t.barText, 0.16)
+                                   : t.barBg;
         COLORREF fgColor = pressed || accent ? t.accentText
                            : mutedToggle   ? t.toggleOffText
-                                           : t.btnText;
+                                           : t.barText;
         if (dis->itemState & ODS_DISABLED) fgColor = t.btnBorder;
+        HBRUSH barBg = CreateSolidBrush(t.barBg);
+        FillRect(dis->hDC, &dis->rcItem, barBg);
+        DeleteObject(barBg);
+        RECT pill = dis->rcItem;
+        InflateRect(&pill, -std::max(1, DpiScale(1, g_dpi)),
+                    -std::max(1, DpiScale(2, g_dpi)));
+        int radius = std::max(6, DpiScale(9, g_dpi));
         HBRUSH bg = CreateSolidBrush(bgColor);
-        FillRect(dis->hDC, &dis->rcItem, bg);
-        DeleteObject(bg);
-        // 1px border in every theme (visible on the light theme too);
-        // pressed gets a second inner line.
-        HPEN pen = CreatePen(PS_SOLID, 1, t.btnBorder);
-        HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
-        HBRUSH oldBrush = (HBRUSH)SelectObject(
-            dis->hDC, GetStockObject(NULL_BRUSH));
-        Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top,
-                  dis->rcItem.right, dis->rcItem.bottom);
-        if (pressed)
-            Rectangle(dis->hDC, dis->rcItem.left + 1, dis->rcItem.top + 1,
-                      dis->rcItem.right - 1, dis->rcItem.bottom - 1);
+        HPEN oldPen = (HPEN)SelectObject(
+            dis->hDC, GetStockObject(NULL_PEN));
+        HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, bg);
+        RoundRect(dis->hDC, pill.left, pill.top, pill.right, pill.bottom,
+                  radius, radius);
         SelectObject(dis->hDC, oldBrush);
         SelectObject(dis->hDC, oldPen);
-        DeleteObject(pen);
-        if (dis->CtlID == ID_BACK || dis->CtlID == ID_FWD) {
-            DrawDoubleChevron(dis->hDC, dis->rcItem,
-                              dis->CtlID == ID_FWD, fgColor, g_dpi);
+        DeleteObject(bg);
+        wchar_t text[64] = {};
+        GetWindowTextW(dis->hwndItem, text, 64);
+        BarIcon icon = ICON_NONE;
+        switch (dis->CtlID) {
+        case ID_OPEN: icon = ICON_OPEN; break;
+        case ID_PLAY:
+            icon = (text[0] == L'\u23F8' || text[0] == L'|')
+                       ? ICON_PAUSE
+                       : ICON_PLAY;
+            break;
+        case ID_BACK: icon = ICON_BACK; break;
+        case ID_FWD: icon = ICON_FWD; break;
+        case ID_AUDIO: icon = ICON_AUDIO; break;
+        case ID_PLAYLIST: icon = ICON_PLAYLIST; break;
+        case ID_MUTE: icon = g_set.muted ? ICON_MUTED : ICON_SPEAKER; break;
+        case ID_UPDATE: icon = ICON_UPDATE; break;
+        case ID_FULL: icon = ICON_FULL; break;
+        case ID_SETTINGS: icon = ICON_SETTINGS; break;
+        default: break;
+        }
+        if (icon != ICON_NONE) {
+            DrawBarIcon(dis->hDC, dis->rcItem, icon, fgColor, g_dpi);
         } else {
-            wchar_t text[64] = {};
-            GetWindowTextW(dis->hwndItem, text, 64);
             HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
             if (font) SelectObject(dis->hDC, font);
             SetBkMode(dis->hDC, TRANSPARENT);
@@ -12187,8 +12816,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         if (dis->itemState & ODS_FOCUS) {
-            RECT fr = dis->rcItem;
-            InflateRect(&fr, -3, -3);
+            RECT fr = pill;
+            InflateRect(&fr, -2, -2);
             DrawFocusRect(dis->hDC, &fr);
         }
         return TRUE;
@@ -12548,7 +13177,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.26", std::wstring(kAppVersion) == L"2.0.26",
+    all &= check("version is 2.0.27", std::wstring(kAppVersion) == L"2.0.27",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13220,7 +13849,7 @@ static int RunSelfTest(const std::wstring& file) {
                     return RGB(b[2], b[1], b[0]);
                 };
                 int mid = H / 2;
-                int thumbR = std::max(12, DpiScale(18, dpi)) / 2;
+                int thumbR = std::max(12, DpiScale(16, dpi)) / 2;
                 // filled groove, rest groove, and thumb TOP (the part
                 // the old strip repaint used to erase) all visible
                 sliderOk = sliderOk &&
@@ -13229,7 +13858,7 @@ static int RunSelfTest(const std::wstring& file) {
                                SliderRestColor(t) &&
                            px(cx, mid - thumbR + DpiScale(3, dpi)) !=
                                t.barBg &&
-                           px(cx, mid) == t.accent;
+                           px(cx, mid) == t.barText;  // thumb fill
                 SelectObject(dc, old);
                 DeleteObject(bmp);
                 DeleteDC(dc);
@@ -13661,7 +14290,7 @@ static int RunSelfTest(const std::wstring& file) {
                 if (it.text.find(L"영상 자막 추출") != std::wstring::npos)
                     whisperEntries++;
             bool structureOk =
-                top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|단축키 목록\tF1|단축키 바꾸기…|설정…|정보|종료|" &&
+                top == L"열기|재생|영상|소리|자막|자막 편집기…|재생목록|스킨|파일 정보|단축키 목록\tF1|단축키 바꾸기…|설정…|정보|종료|" &&
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
                 findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
@@ -13704,8 +14333,8 @@ static int RunSelfTest(const std::wstring& file) {
                 findText(L"수정된 자막 저장") &&
                 saveSmi && saveSmi->text.find(L"SMI") != std::wstring::npos &&
                 saveSrt && saveSrt->text.find(L"SRT") != std::wstring::npos &&
-                saveAs && editItem &&
-                editItem->text.find(L"편집") != std::wstring::npos &&
+                saveAs && editItem && editItem->depth == 0 &&
+                editItem->text == L"자막 편집기…" &&
                 shot && (!hasVideo || !(shot->state & MF_GRAYED)) &&
                 findId(ID_MENU_AB_A) && findId(ID_MENU_FRAME_FWD) &&
                 findId(ID_MENU_SPEED_UP) && findId(ID_MENU_BOOKMARK_ADD) &&
@@ -13775,6 +14404,19 @@ static int RunSelfTest(const std::wstring& file) {
                 walk(menu, 0);
                 DestroyMenu(menu);
                 noFileOk = noFileOk && singleWhisperEntry();
+                // 자막 편집기 direct (depth 0) in CC menu too (v2.0.27)
+                {
+                    int editCount = 0;
+                    const MItem* edit = nullptr;
+                    for (auto& it : items)
+                        if (it.id == ID_MENU_SUB_EDIT) {
+                            editCount++;
+                            edit = &it;
+                        }
+                    noFileOk = noFileOk && editCount == 1 && edit &&
+                               edit->depth == 0 &&
+                               edit->text == L"자막 편집기…";
+                }
                 {
                     std::lock_guard<std::mutex> lk(g_st.mu);
                     g_st.hasFile = savedHasFile;
@@ -13804,11 +14446,11 @@ static int RunSelfTest(const std::wstring& file) {
                            g_mpv.GetFlag("mute", false);
             HandleMenuCommand(ID_MENU_MUTE);  // was muted -> unmute
             soundOk = soundOk && !g_set.muted;
-            HandleMenuCommand(ID_SUBDELAY_BASE + 4);  // 500 -> 1000
+            HandleMenuCommand(ID_SUBDELAY_BASE + 5);  // +500: 500 -> 1000
             bool delayOk = g_set.subDelayMs == 1000 &&
                            std::fabs(g_mpv.GetDouble("sub-delay", 0) - 1.0) < 0.01;
-            HandleMenuCommand(ID_SUBDELAY_BASE + 0);  // -> 500
-            HandleMenuCommand(ID_SUBDELAY_BASE + 2);  // 초기화
+            HandleMenuCommand(ID_SUBDELAY_BASE + 1);  // -500 -> 500
+            HandleMenuCommand(ID_SUBDELAY_BASE + 3);  // 초기화
             delayOk = delayOk && g_set.subDelayMs == 0 &&
                       std::fabs(g_mpv.GetDouble("sub-delay", 9)) < 0.01 &&
                       g_statusNote.find(L"자막 지연") != std::wstring::npos;
@@ -14772,6 +15414,414 @@ static int RunSelfTest(const std::wstring& file) {
                      db);
         all &= check("settings+extraction live playback ops", liveOk,
                      liveNote);
+    }
+    {
+        // v2.0.27: subtitle editor top-level/sync/align/dblclick,
+        // editor z-order, video drag-move, slider ghost + click
+        // position, vector bar icons.
+        bool unitOk =
+            SubSyncAlignMs(4000, 6.25) == 2250 &&
+            SubSyncAlignMs(1000, 500.0) == kSubDelayLimitMs &&
+            SubSyncAlignMs(500000, 0.0) == -kSubDelayLimitMs &&
+            std::fabs(CueEffectiveSec(1000, 2250) - 3.25) < 0.001 &&
+            std::fabs(SliderFracFromX(50, 0, 100) - 0.5) < 0.001 &&
+            SliderFracFromX(-10, 0, 100) == 0 &&
+            SliderFracFromX(200, 0, 100) == 1;
+        // Icons: every vector icon inks a similar optical box.
+        bool iconOk = true;
+        std::string iconDetail;
+        {
+            BarIcon icons[] = {ICON_OPEN, ICON_PLAY, ICON_PAUSE,
+                               ICON_BACK, ICON_FWD, ICON_AUDIO,
+                               ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED,
+                               ICON_UPDATE, ICON_FULL, ICON_SETTINGS};
+            for (BarIcon ic : icons) {
+                int W = 72, H = 64;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ old = SelectObject(dc, bmp);
+                RECT rc{0, 0, W, H};
+                HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
+                FillRect(dc, &rc, bg);
+                DeleteObject(bg);
+                DrawBarIcon(dc, rc, ic, RGB(255, 255, 255), 96);
+                int ink = 0, minX = W, maxX = -1, minY = H, maxY = -1;
+                for (int y = 0; y < H; y++)
+                    for (int x = 0; x < W; x++) {
+                        unsigned char* b = (unsigned char*)bits +
+                                           ((size_t)y * W + x) * 4;
+                        if (b[0] > 100) {
+                            ink++;
+                            minX = std::min(minX, x);
+                            maxX = std::max(maxX, x);
+                            minY = std::min(minY, y);
+                            maxY = std::max(maxY, y);
+                        }
+                    }
+                int bw = maxX - minX + 1, bh = maxY - minY + 1;
+                iconOk = iconOk && ink > 30 && bw >= 14 && bw <= 30 &&
+                         bh >= 14 && bh <= 28 &&
+                         std::abs((minX + maxX) / 2 - W / 2) <= 3 &&
+                         std::abs((minY + maxY) / 2 - H / 2) <= 3;
+                char ib[64];
+                snprintf(ib, sizeof ib, "%d:%dx%d/%d ", (int)ic, bw, bh,
+                         ink);
+                iconDetail += ib;
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+        }
+        // Slider ghost: drawing at 80% over a previous 20% frame (no
+        // clear in between) must equal a fresh 80% frame pixel for
+        // pixel -- the whole rect is repainted every time.
+        bool ghostOk = true;
+        {
+            int W = 400, H = 27;
+            auto render = [&](double frac, void** bitsOut, HDC& dcOut,
+                              HBITMAP& bmpOut, HGDIOBJ& oldOut) {
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                dcOut = CreateCompatibleDC(nullptr);
+                bmpOut = CreateDIBSection(dcOut, &bi, DIB_RGB_COLORS,
+                                          bitsOut, nullptr, 0);
+                oldOut = SelectObject(dcOut, bmpOut);
+                RECT rc{0, 0, W, H};
+                RECT channel{10, H / 2 - 2, 390, H / 2 + 2};
+                int cx = 15 + (int)(370 * frac);
+                RECT thumb{cx - 5, H / 2 - 10, cx + 6, H / 2 + 10};
+                DrawSliderBar(dcOut, rc, channel, thumb, frac,
+                              kThemes[0], 96, true, false);
+            };
+            void *bitsA = nullptr, *bitsB = nullptr;
+            HDC dcA = nullptr, dcB = nullptr;
+            HBITMAP bmpA = nullptr, bmpB = nullptr;
+            HGDIOBJ oldA = nullptr, oldB = nullptr;
+            render(0.2, &bitsA, dcA, bmpA, oldA);
+            // redraw over the old frame at the new position
+            {
+                RECT rc{0, 0, W, H};
+                RECT channel{10, H / 2 - 2, 390, H / 2 + 2};
+                int cx = 15 + (int)(370 * 0.8);
+                RECT thumb{cx - 5, H / 2 - 10, cx + 6, H / 2 + 10};
+                DrawSliderBar(dcA, rc, channel, thumb, 0.8, kThemes[0],
+                              96, true, false);
+            }
+            render(0.8, &bitsB, dcB, bmpB, oldB);
+            ghostOk = memcmp(bitsA, bitsB, (size_t)W * H * 4) == 0;
+            SelectObject(dcA, oldA);
+            SelectObject(dcB, oldB);
+            DeleteObject(bmpA);
+            DeleteObject(bmpB);
+            DeleteDC(dcA);
+            DeleteDC(dcB);
+        }
+        // Window-level: fake main + video child + slider + editor.
+        HWND fakeMain = CreateWindowExW(
+            0, L"EasyPlayerSelfTestMain", L"main27", WS_OVERLAPPEDWINDOW,
+            100, 100, 900, 600, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        HWND prevMain = g_main;
+        g_main = fakeMain;
+        ShowWindow(fakeMain, SW_SHOWNOACTIVATE);
+        auto pump = [&](int ms) {
+            long long end = NowMs() + ms;
+            MSG m;
+            while (NowMs() < end) {
+                while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                Sleep(10);
+            }
+        };
+        auto zAbove = [&](HWND a, HWND b) {
+            // true when a is above b in the top-level z-order
+            for (HWND w = GetTopWindow(nullptr); w;
+                 w = GetWindow(w, GW_HWNDNEXT)) {
+                if (w == a) return true;
+                if (w == b) return false;
+            }
+            return false;
+        };
+        // Slider click mapping + whole-control invalidation.
+        bool clickOk = false, invalOk = false;
+        std::string clickDetail;
+        {
+            INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
+            InitCommonControlsEx(&icc);
+            HWND slider = CreateWindowExW(
+                0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | TBS_HORZ,
+                10, 10, 400, 27, fakeMain, (HMENU)(intptr_t)9901,
+                GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(slider, TBM_SETRANGE, TRUE, MAKELPARAM(0, 1000));
+            g_subclassed[slider] = (WNDPROC)SetWindowLongPtrW(
+                slider, GWLP_WNDPROC, (LONG_PTR)SliderProc);
+            ShowWindow(slider, SW_SHOW);
+            UpdateWindow(slider);
+            RECT channel{}, thumb{}, client{};
+            SendMessageW(slider, TBM_GETCHANNELRECT, 0, (LPARAM)&channel);
+            SendMessageW(slider, TBM_GETTHUMBRECT, 0, (LPARAM)&thumb);
+            GetClientRect(slider, &client);
+            int travelL = 0, travelR = 0;
+            SliderTravel(client, channel, thumb, g_dpi, travelL, travelR);
+            clickOk = true;
+            for (double f : {0.1, 0.5, 0.9, 0.0, 1.0}) {
+                int x = travelL + (int)((travelR - travelL) * f);
+                SendMessageW(slider, WM_LBUTTONDOWN, MK_LBUTTON,
+                             MAKELPARAM(x, 13));
+                long pos = (long)SendMessageW(slider, TBM_GETPOS, 0, 0);
+                long want = (long)llround(f * 1000);
+                clickOk = clickOk && std::labs(pos - want) <= 2;
+                char cb[64];
+                snprintf(cb, sizeof cb, "%.0f%%->%ld ", f * 100, pos);
+                clickDetail += cb;
+                // drag to 90% from wherever, pointer-exact
+                int x90 = travelL + (int)((travelR - travelL) * 0.9);
+                SendMessageW(slider, WM_MOUSEMOVE, MK_LBUTTON,
+                             MAKELPARAM(x90, 13));
+                pos = (long)SendMessageW(slider, TBM_GETPOS, 0, 0);
+                clickOk = clickOk && std::labs(pos - 900) <= 2;
+                SendMessageW(slider, WM_LBUTTONUP, 0,
+                             MAKELPARAM(x90, 13));
+            }
+            // Position change invalidates the WHOLE control (ghost).
+            // Session 0 has no visible desktop (IsWindowVisible is
+            // always false, update regions are discarded), so count
+            // the whole-control invalidations in SliderProc instead;
+            // the pixel-identical ghost test above covers painting.
+            int invalBefore = g_sliderFullInvalidations;
+            SendMessageW(slider, TBM_SETPOS, TRUE, 300);
+            invalOk = g_sliderFullInvalidations > invalBefore;
+            char id2[96];
+            snprintf(id2, sizeof id2, "fullInval=%d->%d ",
+                     invalBefore, g_sliderFullInvalidations);
+            clickDetail += id2;
+            g_subclassed.erase(slider);
+            DestroyWindow(slider);
+        }
+        // Video drag-move (manual capture drag, v2.0.27).
+        bool dragOk = false, dblDragOk = false, fsDragOk = false;
+        {
+            HWND video = CreateWindowExW(
+                0, L"STATIC", L"",
+                WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY, 0, 0,
+                800, 500, fakeMain, nullptr, GetModuleHandleW(nullptr),
+                nullptr);
+            g_subclassed[video] = (WNDPROC)SetWindowLongPtrW(
+                video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
+            RECT before{};
+            GetWindowRect(fakeMain, &before);
+            SendMessageW(video, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(100, 100));
+            SendMessageW(video, WM_MOUSEMOVE, MK_LBUTTON,
+                         MAKELPARAM(160, 140));
+            RECT during{};
+            GetWindowRect(fakeMain, &during);
+            SendMessageW(video, WM_LBUTTONUP, 0, MAKELPARAM(160, 140));
+            dragOk = during.left - before.left == 60 &&
+                     during.top - before.top == 40;
+            // Quick press-after-click must drag, not fullscreen.
+            SendMessageW(video, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(100, 100));
+            SendMessageW(video, WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
+            SendMessageW(video, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(100, 100));
+            bool pending = g_pendingDblClick;
+            SendMessageW(video, WM_MOUSEMOVE, MK_LBUTTON,
+                         MAKELPARAM(130, 120));
+            RECT after{};
+            GetWindowRect(fakeMain, &after);
+            SendMessageW(video, WM_LBUTTONUP, 0, MAKELPARAM(130, 120));
+            dblDragOk = pending && after.left - during.left == 30 &&
+                        after.top - during.top == 20 && !g_fullscreen;
+            // Fullscreen: drag does not move.
+            g_fullscreen = true;
+            SendMessageW(video, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(100, 100));
+            SendMessageW(video, WM_MOUSEMOVE, MK_LBUTTON,
+                         MAKELPARAM(200, 200));
+            RECT fs{};
+            GetWindowRect(fakeMain, &fs);
+            SendMessageW(video, WM_LBUTTONUP, 0, MAKELPARAM(200, 200));
+            g_fullscreen = false;
+            fsDragOk = fs.left == after.left && fs.top == after.top;
+            g_subclassed.erase(video);
+            DestroyWindow(video);
+            SetWindowPos(fakeMain, nullptr, 100, 100, 900, 600,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // Editor: sync buttons live-apply, align calc, dblclick seek,
+        // z-order (front on open, video click raises video).
+        bool editorOk = true;
+        std::string editorDetail = "skipped(no file)";
+        if (!file.empty() && g_mpv.h) {
+            std::wstring srt = L"D:\\tmp\\easyplayer_selftest_editor.srt";
+            {
+                HANDLE f = CreateFileW(srt.c_str(), GENERIC_WRITE, 0,
+                                       nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                const char* body =
+                    "1\n00:00:01,000 --> 00:00:03,000\nfirst line\n\n"
+                    "2\n00:00:04,000 --> 00:00:06,000\nsecond line\n\n"
+                    "3\n00:00:08,000 --> 00:00:10,000\nthird line\n";
+                DWORD w = 0;
+                if (f != INVALID_HANDLE_VALUE) {
+                    WriteFile(f, body, (DWORD)strlen(body), &w, nullptr);
+                    CloseHandle(f);
+                }
+            }
+            LoadFiles({file});
+            pump(800);
+            g_set.ccOn = true;
+            g_set.subDelayMs = 0;
+            ApplyMpvSettings();
+            g_mpv.Cmd({"sub-add", WideToUtf8(srt), "select"});
+            g_externalSubAdded = true;
+            pump(400);
+            g_mpv.SetProp("pause", "yes");
+            SeekTo(2.0);
+            pump(400);
+            OpenSubtitleEditor(fakeMain);
+            pump(300);
+            HWND dlg = g_subEditUi ? g_subEditUi->dlg : nullptr;
+            bool opened = dlg && IsWindow(dlg) &&
+                          GetWindow(dlg, GW_OWNER) == nullptr &&
+                          GetDlgItem(dlg, ID_SUBEDIT_SYNC_P500) &&
+                          GetDlgItem(dlg, ID_SUBEDIT_SYNC_ALIGN);
+            bool frontOnOpen = opened && zAbove(dlg, fakeMain);
+            // +0.5 then +1 buttons: immediate mpv sub-delay.
+            if (dlg) {
+                SendMessageW(dlg, WM_COMMAND, ID_SUBEDIT_SYNC_P500, 0);
+                SendMessageW(dlg, WM_COMMAND, ID_SUBEDIT_SYNC_P1000, 0);
+            }
+            pump(100);
+            bool syncOk = g_set.subDelayMs == 1500 &&
+                          std::fabs(g_mpv.GetDouble("sub-delay", 0) -
+                                    1.5) < 0.01;
+            wchar_t valueText[128] = {};
+            if (g_subEditUi && g_subEditUi->syncValue)
+                GetWindowTextW(g_subEditUi->syncValue, valueText, 128);
+            syncOk = syncOk &&
+                     std::wstring(valueText).find(L"+1.50") !=
+                         std::wstring::npos;
+            if (dlg) SendMessageW(dlg, WM_COMMAND, ID_SUBEDIT_SYNC_RESET, 0);
+            syncOk = syncOk && g_set.subDelayMs == 0 &&
+                     std::fabs(g_mpv.GetDouble("sub-delay", 9)) < 0.01;
+            // Align selected cue (start 4.0) to video pos 6.25.
+            bool alignOk = false;
+            if (g_subEditUi && g_subEditUi->list) {
+                SendMessageW(g_subEditUi->list, LB_SETCURSEL, 1, 0);
+                SendMessageW(dlg, WM_COMMAND,
+                             MAKEWPARAM(ID_SUBEDIT_LIST, LBN_SELCHANGE),
+                             (LPARAM)g_subEditUi->list);
+                SeekTo(6.25);
+                pump(500);
+                g_mpv.SetProp("pause", "yes");
+                double posBefore = g_mpv.GetDouble("time-pos", 0);
+                SendMessageW(dlg, WM_COMMAND, ID_SUBEDIT_SYNC_ALIGN, 0);
+                pump(100);
+                long long wantMs = SubSyncAlignMs(4000, posBefore);
+                wchar_t statusText[512] = {};
+                if (g_subEditUi->syncStatus)
+                    GetWindowTextW(g_subEditUi->syncStatus, statusText,
+                                   512);
+                alignOk = std::llabs(g_set.subDelayMs - wantMs) <= 60 &&
+                          std::fabs(g_mpv.GetDouble("sub-delay", 0) -
+                                    g_set.subDelayMs / 1000.0) < 0.01 &&
+                          std::wstring(statusText).find(L"계산") !=
+                              std::wstring::npos;
+                char ab[160];
+                snprintf(ab, sizeof ab,
+                         "pos=%.3f wantMs=%lld appliedMs=%d ",
+                         posBefore, wantMs, g_set.subDelayMs);
+                editorDetail = ab;
+            }
+            // Double-click cue 0 (start 1.0): seek to 1.0 + delay.
+            bool dblOk = false;
+            if (g_subEditUi && g_subEditUi->list) {
+                double wantPos =
+                    CueEffectiveSec(1000, g_set.subDelayMs);
+                SendMessageW(g_subEditUi->list, LB_SETCURSEL, 0, 0);
+                SendMessageW(dlg, WM_COMMAND,
+                             MAKEWPARAM(ID_SUBEDIT_LIST, LBN_DBLCLK),
+                             (LPARAM)g_subEditUi->list);
+                pump(600);
+                double pos = g_mpv.GetDouble("time-pos", 0);
+                dblOk = std::fabs(pos - wantPos) < 0.6;
+                char db2[128];
+                snprintf(db2, sizeof db2, "dblWant=%.3f dblPos=%.3f ",
+                         wantPos, pos);
+                editorDetail += db2;
+            }
+            // Clicking the video raises it above the editor.
+            {
+                HWND video = CreateWindowExW(
+                    0, L"STATIC", L"",
+                    WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY, 0,
+                    0, 800, 500, fakeMain, nullptr,
+                    GetModuleHandleW(nullptr), nullptr);
+                g_subclassed[video] = (WNDPROC)SetWindowLongPtrW(
+                    video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
+                SendMessageW(video, WM_LBUTTONDOWN, MK_LBUTTON,
+                             MAKELPARAM(100, 100));
+                SendMessageW(video, WM_LBUTTONUP, 0,
+                             MAKELPARAM(100, 100));
+                g_subclassed.erase(video);
+                DestroyWindow(video);
+            }
+            pump(200);
+            bool videoRaised = !dlg || zAbove(fakeMain, dlg);
+            // Reopening brings the editor back in front.
+            OpenSubtitleEditor(fakeMain);
+            pump(200);
+            bool frontAgain = dlg && zAbove(dlg, fakeMain);
+            char eb[256];
+            snprintf(eb, sizeof eb,
+                     "opened=%d front=%d sync=%d align=%d dbl=%d "
+                     "raised=%d frontAgain=%d ",
+                     opened ? 1 : 0, frontOnOpen ? 1 : 0,
+                     syncOk ? 1 : 0, alignOk ? 1 : 0, dblOk ? 1 : 0,
+                     videoRaised ? 1 : 0, frontAgain ? 1 : 0);
+            editorDetail = eb + editorDetail;
+            editorOk = opened && frontOnOpen && syncOk && alignOk &&
+                       dblOk && videoRaised && frontAgain;
+            if (dlg) SendMessageW(dlg, WM_CLOSE, 0, 0);
+            pump(200);
+            editorOk = editorOk && !g_subEditUi;
+            SetSubDelayMs(0);
+            DeleteFileW(srt.c_str());
+        }
+        g_main = prevMain;
+        DestroyWindow(fakeMain);
+        g_set = Settings();
+        SaveSettings();
+        if (g_mpv.h) ApplyMpvSettings();
+        char b27[640];
+        snprintf(b27, sizeof b27,
+                 "unit=%d icon=%d ghost=%d click=%d(%s) inval=%d "
+                 "drag=%d dblDrag=%d fsDrag=%d editor=%d(%s) icons[%s]",
+                 unitOk ? 1 : 0, iconOk ? 1 : 0, ghostOk ? 1 : 0,
+                 clickOk ? 1 : 0, clickDetail.c_str(), invalOk ? 1 : 0,
+                 dragOk ? 1 : 0, dblDragOk ? 1 : 0, fsDragOk ? 1 : 0,
+                 editorOk ? 1 : 0, editorDetail.c_str(),
+                 iconDetail.c_str());
+        all &= check("editor/sync/drag/slider/icons (v2.0.27)",
+                     unitOk && iconOk && ghostOk && clickOk && invalOk &&
+                         dragOk && dblDragOk && fsDragOk && editorOk,
+                     b27);
     }
     {
         // v2.0.20: URL open units, A-B clip export, mini mode toggle.
