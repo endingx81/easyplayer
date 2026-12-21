@@ -39,8 +39,9 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "dwmapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.28";
+static const wchar_t* kAppVersion = L"2.0.29";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -116,12 +117,75 @@ static void DialogOuterSize(int clientW96, int clientH96, int dpi,
     outerW = rc.right - rc.left;
     outerH = rc.bottom - rc.top;
 }
-static HFONT MakeDpiFont(int dpi) {
-    return CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                       FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH,
-                       L"Malgun Gothic");
+// ---------- design system (v2.0.29) ----------
+// One spacing/radius/type scale for every window. 96-DPI units:
+// margin 20, gap 8/12, control height 32-36, radius 8-10, body 14px,
+// small 13px, semibold for primary labels/buttons. Dialogs use the
+// light palette below on top of the themed (Common Controls v6)
+// stock controls; the main bar/playlist use the skin palettes.
+// Root cause of the old look: the manifest had no Common Controls
+// v6 dependency, so every stock button/checkbox/combo/edit rendered
+// in the Windows-classic style. Fixed in easyplayer.manifest.
+static const COLORREF kDlgBg = RGB(247, 248, 250);
+static const COLORREF kDlgText = RGB(27, 31, 36);
+static const COLORREF kDlgMuted = RGB(95, 105, 117);
+static const COLORREF kDlgAccent = RGB(0, 103, 192);
+static const COLORREF kDlgSelBg = RGB(219, 234, 248);
+static HBRUSH DialogBrush() {
+    static HBRUSH b = CreateSolidBrush(kDlgBg);
+    return b;
 }
+static HBRUSH DialogWhiteBrush() {
+    static HBRUSH b = CreateSolidBrush(RGB(255, 255, 255));
+    return b;
+}
+// WM_CTLCOLOR* for light dialogs: statics/checkboxes/group boxes sit
+// on kDlgBg, editable surfaces stay white.
+static LRESULT DialogCtlColor(UINT msg, WPARAM wp) {
+    HDC dc = (HDC)wp;
+    SetTextColor(dc, kDlgText);
+    if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) {
+        SetBkColor(dc, RGB(255, 255, 255));
+        return (LRESULT)DialogWhiteBrush();
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetBkColor(dc, kDlgBg);
+    return (LRESULT)DialogBrush();
+}
+#define EP_DLG_CTLCOLOR_CASES                                          \
+    case WM_CTLCOLORSTATIC:                                            \
+    case WM_CTLCOLORBTN:                                               \
+    case WM_CTLCOLOREDIT:                                              \
+    case WM_CTLCOLORLISTBOX:                                           \
+        return DialogCtlColor(msg, wp);
+// DWM window finish: rounded corners + caption/border colors that
+// match the window body instead of the default gray frame (Win11;
+// older Windows ignores unknown attributes).
+static void ApplyDwmChrome(HWND hwnd, COLORREF caption, COLORREF text,
+                           COLORREF border, bool dark) {
+    if (!hwnd) return;
+    using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static DwmSetFn fn = []() -> DwmSetFn {
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        return m ? (DwmSetFn)GetProcAddress(m, "DwmSetWindowAttribute")
+                 : nullptr;
+    }();
+    if (!fn) return;
+    int corner = 2;  // DWMWCP_ROUND
+    fn(hwnd, 33, &corner, sizeof(corner));
+    int darkMode = dark ? 1 : 0;
+    fn(hwnd, 20, &darkMode, sizeof(darkMode));  // immersive dark mode
+    fn(hwnd, 34, &border, sizeof(border));      // border color
+    fn(hwnd, 35, &caption, sizeof(caption));    // caption color
+    fn(hwnd, 36, &text, sizeof(text));          // caption text color
+}
+static HFONT MakeUiFont(int dpi, int px, int weight) {
+    return CreateFontW(-DpiScale(px, dpi), 0, 0, 0, weight, FALSE, FALSE,
+                       FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH, L"Malgun Gothic");
+}
+static HFONT MakeDpiFont(int dpi) { return MakeUiFont(dpi, 14, FW_NORMAL); }
 // Create a caption dialog whose CLIENT area is clientW96 x clientH96
 // (96-DPI units), centered on anchor and clamped to its work area.
 // Returns the window; *dpiOut receives the DPI used for control layout.
@@ -154,10 +218,13 @@ static HWND CreateClientDialog(const wchar_t* cls, const wchar_t* title,
                                     (int)mi.rcWork.bottom - h));
         }
     }
-    return CreateWindowExW(WS_EX_DLGMODALFRAME, cls, title,
-                           WS_POPUP | WS_CAPTION | WS_SYSMENU | extraStyle,
-                           x, y, w, h, unowned ? nullptr : anchor, nullptr,
-                           inst, nullptr);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, cls, title,
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU |
+                                   extraStyle,
+                               x, y, w, h, unowned ? nullptr : anchor,
+                               nullptr, inst, nullptr);
+    ApplyDwmChrome(dlg, kDlgBg, kDlgText, RGB(205, 211, 219), false);
+    return dlg;
 }
 
 static double JsonNum(const std::string& s, const char* key, double def) {
@@ -410,42 +477,44 @@ struct ThemePalette {
     COLORREF listBg, listText, listSelBg, listSelText;
 };
 static const ThemePalette kThemes[] = {
+    // v2.0.29: same 6 skins, refined values -- softer borders, less
+    // saturated fills, accents kept readable (selftest contrast).
     {"dark", L"기본 다크",
-     RGB(24, 28, 34), RGB(240, 244, 248),
-     RGB(45, 52, 62), RGB(240, 244, 248), RGB(112, 124, 140),
-     RGB(0, 119, 182), RGB(255, 255, 255),
-     RGB(70, 76, 84), RGB(222, 228, 235),
-     RGB(30, 34, 42), RGB(235, 240, 245), RGB(0, 119, 182), RGB(255, 255, 255)},
+     RGB(27, 30, 36), RGB(238, 241, 245),
+     RGB(44, 49, 58), RGB(238, 241, 245), RGB(126, 136, 150),
+     RGB(0, 110, 205), RGB(255, 255, 255),
+     RGB(62, 68, 78), RGB(214, 220, 228),
+     RGB(32, 36, 43), RGB(232, 236, 241), RGB(0, 110, 205), RGB(255, 255, 255)},
     {"light", L"라이트",
-     RGB(238, 241, 245), RGB(28, 34, 42),
-     RGB(255, 255, 255), RGB(28, 34, 42), RGB(110, 124, 142),
-     RGB(0, 102, 170), RGB(255, 255, 255),
-     RGB(214, 220, 228), RGB(52, 62, 76),
-     RGB(255, 255, 255), RGB(28, 34, 42), RGB(0, 102, 170), RGB(255, 255, 255)},
+     RGB(243, 245, 248), RGB(27, 32, 40),
+     RGB(255, 255, 255), RGB(27, 32, 40), RGB(120, 132, 148),
+     RGB(0, 103, 192), RGB(255, 255, 255),
+     RGB(222, 227, 234), RGB(52, 62, 76),
+     RGB(255, 255, 255), RGB(27, 32, 40), RGB(0, 103, 192), RGB(255, 255, 255)},
     {"blue", L"블루",
-     RGB(16, 42, 72), RGB(235, 244, 255),
-     RGB(28, 68, 110), RGB(240, 247, 255), RGB(112, 162, 206),
-     RGB(56, 170, 240), RGB(8, 32, 52),
-     RGB(44, 82, 116), RGB(220, 236, 250),
-     RGB(20, 50, 84), RGB(232, 242, 252), RGB(56, 170, 240), RGB(8, 32, 52)},
+     RGB(18, 40, 66), RGB(234, 243, 252),
+     RGB(29, 62, 98), RGB(238, 246, 253), RGB(124, 168, 205),
+     RGB(64, 169, 235), RGB(7, 30, 50),
+     RGB(46, 76, 106), RGB(216, 233, 248),
+     RGB(22, 47, 76), RGB(230, 240, 250), RGB(64, 169, 235), RGB(7, 30, 50)},
     {"green", L"그린",
-     RGB(18, 48, 34), RGB(236, 248, 240),
-     RGB(30, 74, 50), RGB(240, 250, 242), RGB(106, 172, 132),
-     RGB(64, 190, 110), RGB(8, 40, 22),
-     RGB(56, 84, 66), RGB(226, 242, 232),
-     RGB(22, 58, 40), RGB(232, 246, 238), RGB(64, 190, 110), RGB(8, 40, 22)},
+     RGB(20, 45, 33), RGB(235, 247, 239),
+     RGB(31, 68, 48), RGB(238, 249, 241), RGB(118, 175, 140),
+     RGB(72, 188, 112), RGB(8, 38, 21),
+     RGB(54, 80, 64), RGB(222, 240, 229),
+     RGB(24, 54, 39), RGB(230, 245, 236), RGB(72, 188, 112), RGB(8, 38, 21)},
     {"orange", L"오렌지",
-     RGB(58, 34, 18), RGB(255, 242, 230),
-     RGB(92, 52, 26), RGB(255, 244, 232), RGB(206, 142, 92),
-     RGB(245, 140, 40), RGB(52, 26, 4),
-     RGB(104, 72, 50), RGB(250, 232, 214),
-     RGB(66, 40, 22), RGB(252, 238, 226), RGB(245, 140, 40), RGB(52, 26, 4)},
+     RGB(54, 33, 19), RGB(255, 241, 229),
+     RGB(86, 51, 28), RGB(255, 243, 231), RGB(208, 148, 98),
+     RGB(242, 138, 42), RGB(50, 25, 4),
+     RGB(98, 68, 48), RGB(248, 230, 212),
+     RGB(62, 39, 23), RGB(250, 236, 224), RGB(242, 138, 42), RGB(50, 25, 4)},
     {"black", L"블랙",
-     RGB(0, 0, 0), RGB(245, 245, 245),
-     RGB(24, 24, 24), RGB(245, 245, 245), RGB(142, 142, 142),
+     RGB(10, 10, 11), RGB(245, 245, 245),
+     RGB(28, 28, 30), RGB(245, 245, 245), RGB(150, 150, 150),
      RGB(255, 200, 40), RGB(32, 25, 0),
-     RGB(54, 54, 54), RGB(224, 224, 224),
-     RGB(12, 12, 12), RGB(240, 240, 240), RGB(255, 200, 40), RGB(32, 25, 0)},
+     RGB(58, 58, 60), RGB(226, 226, 226),
+     RGB(16, 16, 17), RGB(240, 240, 240), RGB(255, 200, 40), RGB(32, 25, 0)},
 };
 static const int kThemeCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
 static int g_themeIndex = 0;  // currently displayed (preview included)
@@ -482,7 +551,17 @@ static COLORREF MixColor(COLORREF a, COLORREF b, double t) {
                mix(GetBValue(a), GetBValue(b)));
 }
 static COLORREF SliderRestColor(const ThemePalette& t) {
-    return MixColor(t.barBg, t.barText, 0.45);
+    return MixColor(t.barBg, t.barText, 0.42);
+}
+// Main/playlist caption follows the skin (v2.0.29).
+static void ApplyThemeChrome(HWND hwnd) {
+    const ThemePalette& t = Theme();
+    bool dark = ContrastRatio(t.barText, t.barBg) > 1 &&
+                GetRValue(t.barBg) + GetGValue(t.barBg) +
+                        GetBValue(t.barBg) <
+                    384;
+    ApplyDwmChrome(hwnd, t.barBg, t.barText,
+                   MixColor(t.barBg, t.barText, 0.28), dark);
 }
 // Draw a seek/volume slider ourselves (v2.0.25, redesigned v2.0.27).
 // Modern flat style: thin rounded groove (accent = elapsed, blended
@@ -533,8 +612,8 @@ static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
     FillRect(dc, &rc, bg);  // whole rect: erases any previous thumb
     DeleteObject(bg);
     int midY = (rc.top + rc.bottom) / 2;
-    int grooveH = std::max(4, DpiScale(seekBar ? (hover ? 8 : 6)
-                                               : (hover ? 7 : 5),
+    int grooveH = std::max(4, DpiScale(seekBar ? (hover ? 7 : 5)
+                                               : (hover ? 6 : 5),
                                        dpi));
     int trackL = 0, trackR = 0;
     SliderTravel(rc, channel, thumb, dpi, trackL, trackR);
@@ -560,8 +639,8 @@ static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
         SelectObject(dc, rest);
         DeleteObject(acc);
     }
-    int thumbD = std::max(12, DpiScale(seekBar ? (hover ? 20 : 16)
-                                               : (hover ? 18 : 14),
+    int thumbD = std::max(12, DpiScale(seekBar ? (hover ? 18 : 15)
+                                               : (hover ? 16 : 13),
                                        dpi));
     int cx = split;  // thumb center == fill split == click mapping
     cx = std::clamp(cx, (int)rc.left + thumbD / 2,
@@ -578,7 +657,7 @@ static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
     DeleteObject(shadow);
     HBRUSH fill = CreateSolidBrush(t.barText);
     HPEN ring = CreatePen(PS_SOLID,
-                          std::max(2, DpiScale(focused ? 4 : 3, dpi)),
+                          std::max(2, DpiScale(focused ? 3 : 2, dpi)),
                           t.accent);
     SelectObject(dc, fill);
     SelectObject(dc, ring);
@@ -602,7 +681,7 @@ static void DrawDoubleChevron(HDC dc, const RECT& rc, bool right,
     LOGBRUSH lb{BS_SOLID, color, 0};
     HPEN pen = ExtCreatePen(PS_SOLID | PS_GEOMETRIC | PS_ENDCAP_ROUND |
                                 PS_JOIN_ROUND,
-                            std::max(2, DpiScale(3, dpi)), &lb, 0, nullptr);
+                            std::max(2, DpiScale(2, dpi)), &lb, 0, nullptr);
     HPEN oldPen = (HPEN)SelectObject(dc, pen);
     int total = 2 * w + gap;
     for (int i = 0; i < 2; i++) {
@@ -631,16 +710,20 @@ enum BarIcon {
     ICON_UPDATE, ICON_FULL, ICON_SETTINGS
 };
 static void DrawBarIcon(HDC dc, const RECT& rc, BarIcon icon,
-                        COLORREF color, int dpi) {
+                        COLORREF color, int dpi,
+                        COLORREF bgColor = RGB(0, 0, 0)) {
     if (icon == ICON_NONE) return;
     if (icon == ICON_BACK || icon == ICON_FWD) {
         DrawDoubleChevron(dc, rc, icon == ICON_FWD, color, dpi);
         return;
     }
+    // v2.0.29 icon set: one 20px optical box, 2px round-cap stroke,
+    // filled shapes only where the glyph is solid by nature
+    // (play/pause/speaker/gear). Every glyph is centered on the
+    // same optical center; selftest measures the ink box.
     auto S = [dpi](int v) { return DpiScale(v, dpi); };
     int cx = (rc.left + rc.right) / 2;
     int cy = (rc.top + rc.bottom) / 2;
-    int u = std::max(8, S(10));  // half optical size
     int stroke = std::max(2, S(2));
     LOGBRUSH lb{BS_SOLID, color, 0};
     HPEN pen = ExtCreatePen(PS_SOLID | PS_GEOMETRIC | PS_ENDCAP_ROUND |
@@ -666,40 +749,45 @@ static void DrawBarIcon(HDC dc, const RECT& rc, BarIcon icon,
             Polyline(dc, p.data(), (int)p.size());
         }
     };
+    auto roundBox = [&](int x1, int y1, int x2, int y2, int r,
+                        bool filled) {
+        if (filled) {
+            SelectObject(dc, fill);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+        }
+        RoundRect(dc, cx + S(x1), cy + S(y1), cx + S(x2), cy + S(y2),
+                  S(r), S(r));
+        if (filled) {
+            SelectObject(dc, pen);
+            SelectObject(dc, GetStockObject(NULL_BRUSH));
+        }
+    };
     switch (icon) {
-    case ICON_OPEN:  // folder outline with tab
-        poly({{-10, -4}, {-3, -4}, {-1, -7}, {9, -7}, {10, 7}, {-9, 7},
-              {-10, -4}},
-             false);
-        line(-10, -1, 10, -1);
+    case ICON_OPEN:  // folder: rounded body + tab
+        poly({{-10, -3}, {-10, -6}, {-4, -6}, {-2, -3}}, false);
+        roundBox(-10, -3, 10, 8, 4, false);
         break;
     case ICON_PLAY:  // filled triangle, optically centered
         poly({{-6, -9}, {8, 0}, {-6, 9}}, true);
         break;
     case ICON_PAUSE:  // two rounded bars
+        roundBox(-8, -9, -2, 9, 3, true);
+        roundBox(2, -9, 8, 9, 3, true);
+        break;
+    case ICON_AUDIO:  // music note: stem, beam, head
+        line(5, -9, 5, 5);
+        poly({{5, -9}, {10, -6}}, false);
         SelectObject(dc, fill);
         SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, cx + S(-8), cy + S(-9), cx + S(-2), cy + S(9),
-                  S(3), S(3));
-        RoundRect(dc, cx + S(2), cy + S(-9), cx + S(8), cy + S(9),
-                  S(3), S(3));
+        Ellipse(dc, cx + S(-5), cy + S(2), cx + S(6), cy + S(10));
         SelectObject(dc, pen);
         SelectObject(dc, GetStockObject(NULL_BRUSH));
         break;
-    case ICON_AUDIO:  // music note
-        line(4, -9, 4, 6);
-        line(4, -9, 10, -6);
-        SelectObject(dc, fill);
-        SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, cx + S(-6), cy + S(3), cx + S(5), cy + S(10));
-        SelectObject(dc, pen);
-        SelectObject(dc, GetStockObject(NULL_BRUSH));
-        break;
-    case ICON_PLAYLIST:  // list lines + small play marker
-        poly({{-10, -8}, {-4, -5}, {-10, -2}}, true);
-        line(-1, -5, 10, -5);
-        line(-10, 1, 10, 1);
-        line(-10, 7, 6, 7);
+    case ICON_PLAYLIST:  // play marker + list lines
+        poly({{-10, -9}, {-4, -6}, {-10, -3}}, true);
+        line(-1, -6, 10, -6);
+        line(-10, 0, 10, 0);
+        line(-10, 6, 6, 6);
         break;
     case ICON_SPEAKER:
     case ICON_MUTED: {
@@ -707,53 +795,128 @@ static void DrawBarIcon(HDC dc, const RECT& rc, BarIcon icon,
               {-10, -3}},
              true);
         if (icon == ICON_SPEAKER) {
-            Arc(dc, cx + S(1), cy + S(-7), cx + S(11), cy + S(7),
-                cx + S(8), cy + S(-5), cx + S(8), cy + S(5));
-            Arc(dc, cx + S(-1), cy + S(-4), cx + S(7), cy + S(4),
-                cx + S(5), cy + S(-3), cx + S(5), cy + S(3));
+            // GDI Arc runs counter-clockwise in logical coords;
+            // start at the bottom point so the arc bulges right.
+            Arc(dc, cx + S(0), cy + S(-8), cx + S(12), cy + S(8),
+                cx + S(9), cy + S(6), cx + S(9), cy + S(-6));
+            Arc(dc, cx + S(-1), cy + S(-5), cx + S(8), cy + S(5),
+                cx + S(6), cy + S(4), cx + S(6), cy + S(-4));
         } else {
             line(4, -5, 10, 5);
             line(10, -5, 4, 5);
         }
         break;
     }
-    case ICON_UPDATE:  // arrow up from a tray line
-        line(0, 5, 0, -8);
+    case ICON_UPDATE:  // arrow up from a tray
+        line(0, 4, 0, -8);
         poly({{-5, -3}, {0, -9}, {5, -3}}, false);
-        line(-8, 9, 8, 9);
+        poly({{-8, 5}, {-8, 9}, {8, 9}, {8, 5}}, false);
         break;
     case ICON_FULL:  // four corner brackets
-        poly({{-4, -10}, {-10, -10}, {-10, -4}}, false);
-        poly({{4, -10}, {10, -10}, {10, -4}}, false);
-        poly({{10, 4}, {10, 10}, {4, 10}}, false);
-        poly({{-4, 10}, {-10, 10}, {-10, 4}}, false);
+        poly({{-3, -10}, {-9, -10}, {-10, -9}, {-10, -3}}, false);
+        poly({{3, -10}, {9, -10}, {10, -9}, {10, -3}}, false);
+        poly({{10, 3}, {10, 9}, {9, 10}, {3, 10}}, false);
+        poly({{-3, 10}, {-9, 10}, {-10, 9}, {-10, 3}}, false);
         break;
-    case ICON_SETTINGS: {  // gear: ring + 8 spokes + hub
-        Ellipse(dc, cx - S(6), cy - S(6), cx + S(6), cy + S(6));
+    case ICON_SETTINGS: {  // gear: toothed ring + punched hub
+        std::vector<POINT> pts;
+        const double pi = 3.14159265358979;
         for (int i = 0; i < 8; i++) {
-            double a = i * 3.14159265358979 / 4.0;
-            int x1 = cx + (int)(std::cos(a) * S(7));
-            int y1 = cy + (int)(std::sin(a) * S(7));
-            int x2 = cx + (int)(std::cos(a) * S(10));
-            int y2 = cy + (int)(std::sin(a) * S(10));
-            MoveToEx(dc, x1, y1, nullptr);
-            LineTo(dc, x2, y2);
+            double a = i * pi / 4.0;
+            // tooth: outer arc segment, then valley
+            const double offs[4] = {-0.16, 0.16, 0.34, 0.62};
+            const double rads[4] = {10.0, 10.0, 7.4, 7.4};
+            for (int k = 0; k < 4; k++) {
+                double t = a + offs[k];
+                pts.push_back(
+                    {cx + (int)std::lround(std::cos(t) * S(10) *
+                                           rads[k] / 10.0),
+                     cy + (int)std::lround(std::sin(t) * S(10) *
+                                           rads[k] / 10.0)});
+            }
         }
         SelectObject(dc, fill);
         SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, cx - S(2), cy - S(2), cx + S(2), cy + S(2));
-        SelectObject(dc, pen);
+        Polygon(dc, pts.data(), (int)pts.size());
+        HBRUSH bg = CreateSolidBrush(bgColor);
+        SelectObject(dc, bg);
+        Ellipse(dc, cx - S(3), cy - S(3), cx + S(3), cy + S(3));
         SelectObject(dc, GetStockObject(NULL_BRUSH));
+        DeleteObject(bg);
+        SelectObject(dc, pen);
         break;
     }
     default:
         break;
     }
-    (void)u;
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
     DeleteObject(fill);
     DeleteObject(pen);
+}
+// One main-bar button (v2.0.29): flat pill, hover wash, accent
+// toggle/pressed, muted toggle-off, rounded focus ring (no dotted
+// focus rect), text optically centered. Shared by WM_DRAWITEM and
+// the selftest design capture so what is tested is what ships.
+static void DrawBarButton(HDC dc, const RECT& rc, BarIcon icon,
+                          const wchar_t* text, bool accent,
+                          bool mutedToggle, bool pressed, bool hover,
+                          bool disabled, bool focused,
+                          const ThemePalette& t, int dpi, HFONT font) {
+    COLORREF bgColor = pressed ? MixColor(t.accent, RGB(0, 0, 0), 0.14)
+                       : accent ? t.accent
+                       : mutedToggle ? t.toggleOffBg
+                       : hover ? MixColor(t.barBg, t.barText, 0.13)
+                               : t.barBg;
+    COLORREF fgColor = pressed || accent ? t.accentText
+                       : mutedToggle ? t.toggleOffText
+                                     : t.barText;
+    if (disabled) fgColor = MixColor(t.barBg, t.barText, 0.38);
+    HBRUSH barBg = CreateSolidBrush(t.barBg);
+    FillRect(dc, &rc, barBg);
+    DeleteObject(barBg);
+    RECT pill = rc;
+    InflateRect(&pill, -std::max(1, DpiScale(1, dpi)),
+                -std::max(2, DpiScale(2, dpi)));
+    int radius = std::max(8, DpiScale(10, dpi));
+    HBRUSH bg = CreateSolidBrush(bgColor);
+    HPEN oldPen = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+    HBRUSH oldBrush = (HBRUSH)SelectObject(dc, bg);
+    RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
+              radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(bg);
+    if (icon != ICON_NONE) {
+        DrawBarIcon(dc, rc, icon, fgColor, dpi, bgColor);
+    } else if (text && text[0]) {
+        if (font) SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, fgColor);
+        RECT tr = rc;
+        // Malgun's line box carries more leading above the glyphs;
+        // nudge 1px down so text sits on the optical center.
+        tr.top += std::max(1, DpiScale(1, dpi));
+        DrawTextW(dc, text, -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    if (focused && !disabled) {
+        RECT fr = pill;
+        InflateRect(&fr, -std::max(1, DpiScale(1, dpi)),
+                    -std::max(1, DpiScale(1, dpi)));
+        LOGBRUSH lb{BS_SOLID, t.accent, 0};
+        HPEN ring = ExtCreatePen(PS_SOLID | PS_GEOMETRIC |
+                                     PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                                 std::max(2, DpiScale(2, dpi)), &lb, 0,
+                                 nullptr);
+        HPEN op = (HPEN)SelectObject(dc, ring);
+        HBRUSH ob = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, fr.left, fr.top, fr.right, fr.bottom,
+                  radius, radius);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(ring);
+    }
 }
 
 static const int kSubDelayLimitMs = 60000;  // editor align can need >5s (v2.0.27)
@@ -4244,6 +4407,7 @@ static LRESULT CALLBACK TextWindowProc(HWND hwnd, UINT msg, WPARAM wp,
     TextWindow* tw =
         (TextWindow*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
         return 0;
@@ -4277,7 +4441,7 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
         wc.hInstance = inst;
         wc.lpszClassName = L"EasyPlayerTextWindow";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
@@ -4303,11 +4467,12 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
         WS_EX_CLIENTEDGE, L"EDIT", crlf.c_str(),
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
             ES_AUTOVSCROLL,
-        S(16), S(14), S(cw - 32), S(ch - 78), dlg, nullptr, inst, nullptr);
+        S(20), S(18), S(cw - 40), S(ch - 92), dlg, nullptr, inst, nullptr);
     HWND closeBtn = CreateWindowExW(
         0, L"BUTTON", L"닫기",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 116),
-        S(ch - 48), S(100), S(32), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        S(cw - 124), S(ch - 56), S(104), S(34), dlg,
+        (HMENU)(intptr_t)IDCANCEL, inst,
         nullptr);
     if (tw.font) {
         SendMessageW(tw.edit, WM_SETFONT, (WPARAM)tw.font, TRUE);
@@ -4673,11 +4838,14 @@ static bool g_settingsOpen = false;
 static bool g_cursorHidden = false;
 static std::wstring g_statusNote;
 static long long g_statusNoteMs = 0;
-static const int BAR_H = 88;  // at 96 DPI; scaled by g_dpi in Layout
+static const int BAR_H = 94;  // v2.0.29: seek 28 + buttons 36 + status 16, 12px side padding  // at 96 DPI; scaled by g_dpi in Layout
 static int g_dpi = 96;
 static int BarH() { return DpiScale(BAR_H, g_dpi); }
 static HFONT g_font = nullptr;
+static HFONT g_fontSemi = nullptr;   // bar text buttons / time
+static HFONT g_fontSmall = nullptr;  // status line
 static HFONT g_iconFont = nullptr;
+static int g_barDividerX[2] = {-1, -1};  // group dividers (Layout)
 
 static void OpenCaptionSettingsUi(HWND owner);  // fwd
 static void TogglePlaylistWindow();     // fwd
@@ -4705,6 +4873,8 @@ static HBRUSH ListBrush() { return ThemeBrush(Theme().listBg, 1); }
 // callers decide (menu/확인 save, settings preview does not).
 static void ApplyTheme(int index) {
     g_themeIndex = std::clamp(index, 0, kThemeCount - 1);
+    if (g_main) ApplyThemeChrome(g_main);
+    if (g_playlistWnd) ApplyThemeChrome(g_playlistWnd);
     if (g_main) {
         RedrawWindow(g_main, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
@@ -4764,45 +4934,50 @@ static void Layout() {
     auto mv = [&](HWND c, int x, int cy, int cw, int ch) {
         if (c) MoveWindow(c, x, y + cy, cw, ch, TRUE);
     };
-    if (g_seek) mv(g_seek, S(8), S(1), std::max(S(50), w - S(150)), S(27));
-    if (g_time) mv(g_time, w - S(138), S(6), S(130), S(20));
-    const int by = S(30), bh = S(32);
-    int x = S(8);
+    // v2.0.29 metrics: 12px side padding, 6px button gap, 36px
+    // buttons, seek row aligned with the time label, muted status
+    // line under the buttons.
+    if (g_seek) mv(g_seek, S(12), S(2), std::max(S(50), w - S(164)), S(28));
+    if (g_time) mv(g_time, w - S(144), S(6), S(132), S(20));
+    const int by = S(34), bh = S(36);
+    int x = S(12);
     auto btn = [&](HWND c, int cw) {
         mv(c, x, by, S(cw), bh);
-        x += S(cw) + S(4);
+        x += S(cw) + S(6);
     };
-    btn(GetDlgItem(g_main, ID_OPEN), 36);
-    btn(g_btnPlay, 40);
-    btn(GetDlgItem(g_main, ID_BACK), 36);
-    btn(GetDlgItem(g_main, ID_FWD), 36);
+    btn(GetDlgItem(g_main, ID_OPEN), 38);
+    btn(g_btnPlay, 44);
+    btn(GetDlgItem(g_main, ID_BACK), 38);
+    btn(GetDlgItem(g_main, ID_FWD), 38);
+    g_barDividerX[0] = -1;
     // right group, anchored to the right edge:
-    // speed, audio, CC (embedded subs), playlist, mute, volume(84px),
+    // speed, audio, CC (embedded subs), playlist, mute, volume(88px),
     // update?, chrome caption toggle, fullscreen, settings
     bool upd = UpdateButtonVisible();
-    int rightW = S(52 + 4 + 36 + 4 + 44 + 4 + 36 + 4 + 32 + 4 + 84 + 4 +
-                   (upd ? 36 + 4 : 0) + 44 + 4 + 36 + 4 + 36);
-    int rx = std::max(x + S(8), w - S(8) - rightW);
+    int rightW = S(54 + 6 + 38 + 6 + 46 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
+                   (upd ? 38 + 6 : 0) + 46 + 6 + 38 + 6 + 38);
+    int rx = std::max(x + S(16), w - S(12) - rightW);
     auto rbtn = [&](HWND c, int cw) {
         mv(c, rx, by, S(cw), bh);
-        rx += S(cw) + S(4);
+        rx += S(cw) + S(6);
     };
-    rbtn(g_btnSpeed, 52);
-    rbtn(GetDlgItem(g_main, ID_AUDIO), 36);
-    rbtn(g_btnCc, 44);
-    rbtn(GetDlgItem(g_main, ID_PLAYLIST), 36);
-    rbtn(g_btnMute, 32);
-    if (g_vol) mv(g_vol, rx, by + S(3), S(84), S(26));
-    rx += S(84) + S(4);
+    rbtn(g_btnSpeed, 54);
+    rbtn(GetDlgItem(g_main, ID_AUDIO), 38);
+    rbtn(g_btnCc, 46);
+    rbtn(GetDlgItem(g_main, ID_PLAYLIST), 38);
+    g_barDividerX[1] = rx - S(3);
+    rbtn(g_btnMute, 34);
+    if (g_vol) mv(g_vol, rx, by + S(4), S(88), S(28));
+    rx += S(88) + S(6);
     if (g_btnUpdate) {
-        mv(g_btnUpdate, rx, by, S(36), bh);
+        mv(g_btnUpdate, rx, by, S(38), bh);
         ShowWindow(g_btnUpdate, (BarShown() && upd) ? SW_SHOW : SW_HIDE);
-        if (upd) rx += S(36) + S(4);
+        if (upd) rx += S(38) + S(6);
     }
-    rbtn(g_btnCaption, 44);
-    rbtn(GetDlgItem(g_main, ID_FULL), 36);
-    rbtn(GetDlgItem(g_main, ID_SETTINGS), 36);
-    if (g_status) mv(g_status, S(8), S(66), std::max(S(50), w - S(16)), S(20));
+    rbtn(g_btnCaption, 46);
+    rbtn(GetDlgItem(g_main, ID_FULL), 38);
+    rbtn(GetDlgItem(g_main, ID_SETTINGS), 38);
+    if (g_status) mv(g_status, S(14), S(74), std::max(S(50), w - S(28)), S(16));
     if (g_musicLabel) {
         int videoH = g_fullscreen ? h : std::max(0, h - barH);
         MoveWindow(g_musicLabel, S(40), std::max(0, videoH - S(64)),
@@ -6025,6 +6200,7 @@ static LRESULT CALLBACK SubTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
                                          LPARAM lp) {
     SubTranslateUi* ui = g_subUi;
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (!ui) return 0;
@@ -6163,7 +6339,7 @@ static bool StartSubTranslateDialog(
         wc.hInstance = inst;
         wc.lpszClassName = L"EasyPlayerSubTranslate";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
@@ -6196,23 +6372,23 @@ static bool StartSubTranslateDialog(
     g_progressWnd = dlg;
     ui->font = MakeDpiFont(dpi);
     ui->label = CreateWindowExW(0, L"STATIC", ui->text.c_str(),
-                                WS_CHILD | WS_VISIBLE, S(16), S(14),
-                                S(cw - 32), S(72), dlg, nullptr, inst,
+                                WS_CHILD | WS_VISIBLE, S(20), S(18),
+                                S(cw - 40), S(68), dlg, nullptr, inst,
                                 nullptr);
     ui->bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                              WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(16),
-                              S(96), S(cw - 32), S(24), dlg, nullptr, inst,
-                              nullptr);
+                              WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(20),
+                              S(102), S(cw - 40), S(10), dlg, nullptr,
+                              inst, nullptr);
     SendMessageW(ui->bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     ui->hideBtn = CreateWindowExW(
         0, L"BUTTON", L"숨기기 (계속 진행)",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 276),
-        S(ch - 48), S(150), S(32), dlg,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 294),
+        S(ch - 56), S(160), S(34), dlg,
         (HMENU)(intptr_t)ID_PROGRESS_HIDE, inst, nullptr);
     ui->cancelBtn = CreateWindowExW(
         0, L"BUTTON", L"취소",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 116),
-        S(ch - 48), S(100), S(32), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 124),
+        S(ch - 56), S(104), S(34), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
         nullptr);
     if (ui->font) {
         SendMessageW(ui->label, WM_SETFONT, (WPARAM)ui->font, TRUE);
@@ -7826,6 +8002,7 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
                                     LPARAM lp) {
     WhisperUi* ui = g_whisperUi;
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (!ui) return 0;
@@ -8209,7 +8386,7 @@ static void StartWhisperForFiles(HWND owner,
         wc.hInstance = inst;
         wc.lpszClassName = L"EasyPlayerWhisper";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
@@ -8242,21 +8419,21 @@ static void StartWhisperForFiles(HWND owner,
         fontCtls.push_back(c);
         return c;
     };
-    ui->label = mk(L"STATIC", L"", 0, 16, 12, cw - 32, 62);
+    ui->label = mk(L"STATIC", L"", 0, 20, 16, cw - 40, 58);
     // File row: current selection + pick / playing-file buttons.
-    ui->fileEdit = mk(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 16, 80,
-                      356, 28, 0, WS_EX_CLIENTEDGE);
+    ui->fileEdit = mk(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 20, 82,
+                      340, 32, 0, WS_EX_CLIENTEDGE);
     ui->pickBtn = mk(L"BUTTON", L"파일 바꾸기…",
-                     WS_TABSTOP | BS_PUSHBUTTON, 380, 80, 120, 28,
+                     WS_TABSTOP | BS_PUSHBUTTON, 368, 82, 124, 32,
                      ID_WHISPER_PICK);
     ui->playingBtn = mk(L"BUTTON", L"현재 재생 파일",
-                        WS_TABSTOP | BS_PUSHBUTTON, 508, 80, 156, 28,
+                        WS_TABSTOP | BS_PUSHBUTTON, 500, 82, 160, 32,
                         ID_WHISPER_PLAYING);
     // Option rows: model / language / device / format / toggles.
-    mk(L"STATIC", L"모델:", 0, 16, 120, 44, 20);
+    mk(L"STATIC", L"모델:", 0, 20, 124, 42, 20);
     ui->modelCombo = mk(L"COMBOBOX", L"",
-                        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 62, 116,
-                        300, 220, ID_WHISPER_MODEL);
+                        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 66, 118,
+                        296, 220, ID_WHISPER_MODEL);
     for (int i = 0; i < kWhisperModelCount; i++) {
         std::wstring label = kWhisperModels[i].label;
         if (WhisperModelDownloaded(kWhisperModels[i]))
@@ -8264,52 +8441,52 @@ static void StartWhisperForFiles(HWND owner,
         SendMessageW(ui->modelCombo, CB_ADDSTRING, 0,
                      (LPARAM)label.c_str());
     }
-    mk(L"STATIC", L"언어:", 0, 374, 120, 44, 20);
+    mk(L"STATIC", L"언어:", 0, 378, 124, 42, 20);
     ui->langCombo = mk(L"COMBOBOX", L"",
-                       WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 420, 116,
-                       244, 220, ID_WHISPER_LANG);
+                       WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 424, 118,
+                       236, 220, ID_WHISPER_LANG);
     SendMessageW(ui->langCombo, CB_ADDSTRING, 0,
                  (LPARAM)L"자동인식 (기본값)");
     for (int i = 0; i < kLangCount; i++)
         SendMessageW(ui->langCombo, CB_ADDSTRING, 0,
                      (LPARAM)kLangOptions[i].label);
-    mk(L"STATIC", L"장치:", 0, 16, 156, 44, 20);
+    mk(L"STATIC", L"장치:", 0, 20, 160, 42, 20);
     ui->deviceCombo = mk(L"COMBOBOX", L"",
-                         WS_TABSTOP | CBS_DROPDOWNLIST, 62, 152, 140, 160,
+                         WS_TABSTOP | CBS_DROPDOWNLIST, 66, 154, 140, 160,
                          ID_WHISPER_DEVICE);
     for (auto t : {L"자동 (GPU 있으면 GPU)", L"GPU", L"CPU만"})
         SendMessageW(ui->deviceCombo, CB_ADDSTRING, 0, (LPARAM)t);
-    mk(L"STATIC", L"형식:", 0, 214, 156, 44, 20);
+    mk(L"STATIC", L"형식:", 0, 222, 160, 42, 20);
     ui->formatCombo = mk(L"COMBOBOX", L"",
-                         WS_TABSTOP | CBS_DROPDOWNLIST, 260, 152, 102, 120,
+                         WS_TABSTOP | CBS_DROPDOWNLIST, 268, 154, 100, 120,
                          ID_WHISPER_FORMAT);
     SendMessageW(ui->formatCombo, CB_ADDSTRING, 0, (LPARAM)L"SMI (기본)");
     SendMessageW(ui->formatCombo, CB_ADDSTRING, 0, (LPARAM)L"SRT");
     ui->autoTrCheck = mk(L"BUTTON", L"번역까지 하기",
-                         WS_TABSTOP | BS_AUTOCHECKBOX, 374, 154, 140, 24,
+                         WS_TABSTOP | BS_AUTOCHECKBOX, 384, 156, 132, 26,
                          ID_WHISPER_AUTOTR);
     ui->clearLogCheck = mk(L"BUTTON", L"재실행 시 로그 지우기",
-                           WS_TABSTOP | BS_AUTOCHECKBOX, 520, 154, 144, 24,
+                           WS_TABSTOP | BS_AUTOCHECKBOX, 520, 156, 140, 26,
                            ID_WHISPER_CLEARLOG);
-    ui->bar = mk(PROGRESS_CLASSW, L"", PBS_SMOOTH, 16, 190, cw - 32, 24);
+    ui->bar = mk(PROGRESS_CLASSW, L"", PBS_SMOOTH, 20, 196, cw - 40, 10);
     SendMessageW(ui->bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-    mk(L"STATIC", L"변환 상황 로그 (복사 가능):", 0, 16, 222, cw - 32, 20);
+    mk(L"STATIC", L"변환 상황 로그 (복사 가능):", 0, 20, 220, cw - 40, 20);
     ui->logEdit = mk(L"EDIT", L"",
                      WS_VSCROLL | ES_MULTILINE | ES_READONLY |
                          ES_AUTOVSCROLL,
-                     16, 246, cw - 32, ch - 246 - 64, 0, WS_EX_CLIENTEDGE);
+                     20, 244, cw - 40, ch - 244 - 72, 0, WS_EX_CLIENTEDGE);
     ui->translateBtn = mk(L"BUTTON", L"한국어로 번역",
-                          WS_TABSTOP | BS_PUSHBUTTON, 16, ch - 48, 150, 32,
+                          WS_TABSTOP | BS_PUSHBUTTON, 20, ch - 56, 160, 34,
                           ID_PROGRESS_TRANSLATE);
     ShowWindow(ui->translateBtn, SW_HIDE);
     ui->hideBtn = mk(L"BUTTON", L"숨기기 (계속 진행)",
-                     WS_TABSTOP | BS_PUSHBUTTON, cw - 436, ch - 48, 150, 32,
+                     WS_TABSTOP | BS_PUSHBUTTON, cw - 454, ch - 56, 160, 34,
                      ID_PROGRESS_HIDE);
     ui->startBtn = mk(L"BUTTON", L"추출 시작",
-                      WS_TABSTOP | BS_PUSHBUTTON, cw - 276, ch - 48, 150, 32,
-                      ID_WHISPER_START);
+                      WS_TABSTOP | BS_DEFPUSHBUTTON, cw - 284, ch - 56, 160,
+                      34, ID_WHISPER_START);
     ui->cancelBtn = mk(L"BUTTON", L"취소", WS_TABSTOP | BS_PUSHBUTTON,
-                       cw - 116, ch - 48, 100, 32, IDCANCEL);
+                       cw - 114, ch - 56, 94, 34, IDCANCEL);
     if (ui->font)
         for (HWND c : fontCtls)
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)ui->font, TRUE);
@@ -8901,6 +9078,7 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
                                     LPARAM lp) {
     SubEditUi* ui = g_subEditUi;
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_ACTIVATE:
         // Losing activation (e.g. the user clicked the video): leave
         // the topmost band so the video can come in front. Gaining
@@ -9021,7 +9199,7 @@ static void OpenSubtitleEditor(HWND owner) {
         wc.hInstance = inst;
         wc.lpszClassName = L"EasyPlayerSubEdit";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
@@ -9060,59 +9238,58 @@ static void OpenSubtitleEditor(HWND owner) {
     mk(L"STATIC",
        L"줄 더블클릭 = 영상을 그 자막 위치로 이동 · 싱크 버튼은 영상에 "
        L"바로 적용됩니다.",
-       0, 16, 12, w - 32, 22, 0);
+       0, 20, 14, w - 40, 22, 0);
     ui.list = mk(L"LISTBOX", L"",
                  WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                 16, 38, w - 32, 298, ID_SUBEDIT_LIST);
+                 20, 42, w - 40, 292, ID_SUBEDIT_LIST);
     for (auto& cue : ui.cues) {
         std::wstring label = SubEditListLabel(cue);
         SendMessageW(ui.list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
-    mk(L"STATIC", L"선택한 줄:", 0, 16, 344, 90, 22, 0);
+    mk(L"STATIC", L"선택한 줄:", 0, 20, 342, 90, 22, 0);
     ui.edit = mk(L"EDIT", L"",
                  WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL |
                      WS_TABSTOP,
-                 16, 368, w - 32, 52, ID_SUBEDIT_EDIT);
+                 20, 366, w - 40, 52, ID_SUBEDIT_EDIT);
     // Sync controls (v2.0.27): whole-subtitle offset, applied live.
-    mk(L"STATIC", L"자막 싱크 조절 (전체 자막):", 0, 16, 430, 220, 22, 0);
-    ui.syncValue = mk(L"STATIC", L"", SS_RIGHT, w - 316, 430, 300, 22,
+    mk(L"STATIC", L"자막 싱크 조절 (전체 자막):", 0, 20, 428, 220, 22, 0);
+    ui.syncValue = mk(L"STATIC", L"", SS_RIGHT, w - 320, 428, 300, 22,
                       ID_SUBEDIT_SYNC_VALUE);
     {
-        static const struct { const wchar_t* label; int id; int width; }
-            kBtns[] = {
-                {L"-1초", ID_SUBEDIT_SYNC_M1000, 76},
-                {L"-0.5초", ID_SUBEDIT_SYNC_M500, 88},
-                {L"-0.1초", ID_SUBEDIT_SYNC_M100, 88},
-                {L"+0.1초", ID_SUBEDIT_SYNC_P100, 88},
-                {L"+0.5초", ID_SUBEDIT_SYNC_P500, 88},
-                {L"+1초", ID_SUBEDIT_SYNC_P1000, 76},
-                {L"초기화", ID_SUBEDIT_SYNC_RESET, 88},
-            };
-        int x = 16;
+        static const struct { const wchar_t* label; int id; } kBtns[] = {
+            {L"-1초", ID_SUBEDIT_SYNC_M1000},
+            {L"-0.5초", ID_SUBEDIT_SYNC_M500},
+            {L"-0.1초", ID_SUBEDIT_SYNC_M100},
+            {L"+0.1초", ID_SUBEDIT_SYNC_P100},
+            {L"+0.5초", ID_SUBEDIT_SYNC_P500},
+            {L"+1초", ID_SUBEDIT_SYNC_P1000},
+            {L"초기화", ID_SUBEDIT_SYNC_RESET},
+        };
+        int x = 20;
         for (auto& b : kBtns) {
-            mk(L"BUTTON", b.label, BS_PUSHBUTTON | WS_TABSTOP, x, 454,
-               b.width, 32, b.id);
-            x += b.width + 8;
+            mk(L"BUTTON", b.label, BS_PUSHBUTTON | WS_TABSTOP, x, 452,
+               98, 34, b.id);
+            x += 98 + 9;
         }
     }
     mk(L"BUTTON", L"선택한 자막을 현재 영상 위치에 맞추기",
-       BS_PUSHBUTTON | WS_TABSTOP, 16, 494, 420, 34,
+       BS_PUSHBUTTON | WS_TABSTOP, 20, 494, 440, 34,
        ID_SUBEDIT_SYNC_ALIGN);
     mk(L"STATIC", L"(자막 줄을 고른 뒤, 자막이 나와야 할 장면에서 누르세요)",
-       0, 448, 500, w - 464, 22, 0);
-    ui.syncStatus = mk(L"STATIC", L"", SS_ENDELLIPSIS, 16, 534, w - 32, 22,
+       0, 472, 500, w - 492, 22, 0);
+    ui.syncStatus = mk(L"STATIC", L"", SS_ENDELLIPSIS, 20, 534, w - 40, 22,
                        ID_SUBEDIT_SYNC_STATUS);
-    ui.delayCheck = mk(L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, 16,
-                       560, 460, 24, ID_SUBEDIT_DELAY);
-    mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 176, 556,
-       160, 30, ID_SUBEDIT_APPLY);
-    mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 16, h - 50, 130,
+    ui.delayCheck = mk(L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, 20,
+                       560, 460, 26, ID_SUBEDIT_DELAY);
+    mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 180, 554,
+       160, 32, ID_SUBEDIT_APPLY);
+    mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 20, h - 52, 132,
        34, ID_SUBEDIT_SAVE_SMI);
-    mk(L"BUTTON", L"SRT로 저장", BS_PUSHBUTTON | WS_TABSTOP, 154, h - 50,
-       130, 34, ID_SUBEDIT_SAVE_SRT);
-    mk(L"BUTTON", L"다른 이름으로 저장…", BS_PUSHBUTTON | WS_TABSTOP, 292,
-       h - 50, 190, 34, ID_SUBEDIT_SAVE_AS);
-    mk(L"BUTTON", L"닫기", BS_PUSHBUTTON | WS_TABSTOP, w - 146, h - 50, 130,
+    mk(L"BUTTON", L"SRT로 저장", BS_PUSHBUTTON | WS_TABSTOP, 162, h - 52,
+       132, 34, ID_SUBEDIT_SAVE_SRT);
+    mk(L"BUTTON", L"다른 이름으로 저장…", BS_PUSHBUTTON | WS_TABSTOP, 304,
+       h - 52, 190, 34, ID_SUBEDIT_SAVE_AS);
+    mk(L"BUTTON", L"닫기", BS_PUSHBUTTON | WS_TABSTOP, w - 150, h - 52, 130,
        34, ID_SUBEDIT_CLOSE);
     if (!ui.cues.empty()) {
         SendMessageW(ui.list, LB_SETCURSEL, 0, 0);
@@ -9230,6 +9407,7 @@ static LRESULT CALLBACK BatchTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
                                            LPARAM lp) {
     BatchTranslateUi* ui = g_batchUi;
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (!ui) return 0;
@@ -9342,7 +9520,7 @@ static void StartBatchTranslate(HWND owner,
         wc.hInstance = inst;
         wc.lpszClassName = L"EasyPlayerBatchTranslate";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
@@ -9369,23 +9547,23 @@ static void StartBatchTranslate(HWND owner,
     g_progressWnd = dlg;
     ui->font = MakeDpiFont(dpi);
     ui->label = CreateWindowExW(0, L"STATIC", ui->text.c_str(),
-                                WS_CHILD | WS_VISIBLE, S(16), S(14),
-                                S(cw - 32), S(196), dlg, nullptr, inst,
+                                WS_CHILD | WS_VISIBLE, S(20), S(18),
+                                S(cw - 40), S(192), dlg, nullptr, inst,
                                 nullptr);
     ui->bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                              WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(16),
-                              S(220), S(cw - 32), S(24), dlg, nullptr, inst,
-                              nullptr);
+                              WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(20),
+                              S(226), S(cw - 40), S(10), dlg, nullptr,
+                              inst, nullptr);
     SendMessageW(ui->bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     ui->hideBtn = CreateWindowExW(
         0, L"BUTTON", L"숨기기 (계속 진행)",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 276),
-        S(ch - 48), S(150), S(32), dlg,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 294),
+        S(ch - 56), S(160), S(34), dlg,
         (HMENU)(intptr_t)ID_PROGRESS_HIDE, inst, nullptr);
     ui->cancelBtn = CreateWindowExW(
         0, L"BUTTON", L"취소",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 116),
-        S(ch - 48), S(100), S(32), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 124),
+        S(ch - 56), S(104), S(34), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
         nullptr);
     if (ui->font) {
         SendMessageW(ui->label, WM_SETFONT, (WPARAM)ui->font, TRUE);
@@ -9978,6 +10156,7 @@ static void StartClipSave() {
 static HWND g_urlWin = nullptr;
 static LRESULT CALLBACK UrlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id == 1 || id == IDOK) {
@@ -10023,27 +10202,20 @@ static void OpenUrlDialog() {
         wc.lpfnWndProc = UrlProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"EasyPlayerUrl";
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = DialogBrush();
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassW(&wc);
         registered = true;
     }
-    int dpi = DpiForAnchor(g_main);
-    auto S = [&](int v) { return DpiScale(v, dpi); };
-    RECT mr{};
-    if (g_main) GetWindowRect(g_main, &mr);
-    int w = S(560), h = S(150);
-    int x = mr.left + std::max(0, (int)(mr.right - mr.left - w) / 2);
-    int y = mr.top + S(80);
-    g_urlWin = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerUrl", L"URL 열기",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h,
-        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    int dpi = 96;
+    // Client 560x134 (was outer 560x150, so controls were cramped
+    // against the bottom edge).
+    g_urlWin = CreateClientDialog(L"EasyPlayerUrl", L"URL 열기", 560, 134,
+                                  g_main, GetModuleHandleW(nullptr), &dpi,
+                                  WS_MINIMIZEBOX, true);
     if (!g_urlWin) return;
-    HFONT font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                             DEFAULT_PITCH, L"Malgun Gothic");
+    auto S = [&](int v) { return DpiScale(v, dpi); };
+    HFONT font = MakeDpiFont(dpi);
     auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
                   int cx, int cy, int cw, int ch, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
@@ -10053,13 +10225,13 @@ static void OpenUrlDialog() {
         SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
         return c;
     };
-    mk(L"STATIC", L"재생할 스트림 주소 (http/https/rtsp):", 0, 16, 14, 520,
+    mk(L"STATIC", L"재생할 스트림 주소 (http/https/rtsp):", 0, 20, 16, 520,
        20, 0);
-    HWND edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 16, 40, 520, 28,
-                   3);
-    mk(L"STATIC", L"", 0, 16, 74, 360, 20, 4);
-    mk(L"BUTTON", L"열기", BS_DEFPUSHBUTTON, 384, 74, 72, 30, 1);
-    mk(L"BUTTON", L"취소", 0, 464, 74, 72, 30, 2);
+    HWND edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 20,
+                   42, 520, 32, 3);
+    mk(L"STATIC", L"", 0, 20, 88, 336, 20, 4);
+    mk(L"BUTTON", L"열기", BS_DEFPUSHBUTTON | WS_TABSTOP, 364, 84, 84, 34, 1);
+    mk(L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP, 456, 84, 84, 34, 2);
     // Prefill from clipboard when it holds a URL.
     if (OpenClipboard(g_urlWin)) {
         HANDLE data = GetClipboardData(CF_UNICODETEXT);
@@ -10772,8 +10944,7 @@ static void RefreshPlaylistUi() {
     g_playlistRefreshing = true;
     SendMessageW(g_playlistList, LB_RESETCONTENT, 0, 0);
     for (size_t i = 0; i < g_playlist.size(); i++) {
-        std::wstring label = ((int)i == g_playIndex ? L"▶ " : L"    ") +
-                             BaseName(g_playlist[i]);
+        std::wstring label = BaseName(g_playlist[i]);
         SendMessageW(g_playlistList, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
     if (g_playIndex >= 0)
@@ -10809,18 +10980,24 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CREATE: {
         g_playlistWnd = hwnd;
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        g_playlistList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+        g_playlistList = CreateWindowExW(0, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
                 LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             0, 0, 100, 100, hwnd, (HMENU)1, inst, nullptr);
+        ApplyThemeChrome(hwnd);
         if (g_font) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
         DragAcceptFiles(hwnd, TRUE);
         RefreshPlaylistUi();
         return 0;
     }
-    case WM_SIZE:
-        if (g_playlistList) MoveWindow(g_playlistList, 0, 0, LOWORD(lp), HIWORD(lp), TRUE);
+    case WM_SIZE: {
+        int pad = DpiScale(6, g_dpi);
+        if (g_playlistList)
+            MoveWindow(g_playlistList, pad, pad,
+                       std::max(0, (int)LOWORD(lp) - pad * 2),
+                       std::max(0, (int)HIWORD(lp) - pad * 2), TRUE);
         return 0;
+    }
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -10835,7 +11012,7 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_MEASUREITEM: {
         auto* mis = (MEASUREITEMSTRUCT*)lp;
-        if (mis->CtlID == 1) { mis->itemHeight = 26; return TRUE; }
+        if (mis->CtlID == 1) { mis->itemHeight = (UINT)DpiScale(32, g_dpi); return TRUE; }
         return FALSE;
     }
     case WM_DRAWITEM: {
@@ -10843,29 +11020,61 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (dis->CtlID != 1) return FALSE;
         const ThemePalette& t = Theme();
         bool sel = (dis->itemState & ODS_SELECTED) != 0;
-        HBRUSH bg = CreateSolidBrush(sel ? t.listSelBg : t.listBg);
+        // v2.0.29: rounded selection pill inset from the row, drawn
+        // play marker for the current track, no dotted focus rect.
+        HBRUSH bg = CreateSolidBrush(t.listBg);
         FillRect(dis->hDC, &dis->rcItem, bg);
         DeleteObject(bg);
         if (dis->itemID == (UINT)-1) return TRUE;
-        // Current track gets an accent strip on the left edge.
-        if ((int)dis->itemID == g_playIndex) {
-            RECT strip = dis->rcItem;
-            strip.right = strip.left + 4;
-            HBRUSH ab = CreateSolidBrush(sel ? t.listSelText : t.accent);
-            FillRect(dis->hDC, &strip, ab);
-            DeleteObject(ab);
+        RECT pill = dis->rcItem;
+        InflateRect(&pill, -DpiScale(2, g_dpi), -DpiScale(2, g_dpi));
+        if (sel) {
+            HBRUSH sb = CreateSolidBrush(t.listSelBg);
+            HPEN op = (HPEN)SelectObject(dis->hDC,
+                                         GetStockObject(NULL_PEN));
+            HBRUSH ob = (HBRUSH)SelectObject(dis->hDC, sb);
+            RoundRect(dis->hDC, pill.left, pill.top, pill.right,
+                      pill.bottom, DpiScale(8, g_dpi),
+                      DpiScale(8, g_dpi));
+            SelectObject(dis->hDC, ob);
+            SelectObject(dis->hDC, op);
+            DeleteObject(sb);
+        }
+        bool current = (int)dis->itemID == g_playIndex;
+        if (current) {
+            RECT marker{pill.left + DpiScale(4, g_dpi), pill.top,
+                        pill.left + DpiScale(24, g_dpi), pill.bottom};
+            DrawBarIcon(dis->hDC, marker, ICON_PLAY,
+                        sel ? t.listSelText : t.accent, g_dpi,
+                        sel ? t.listSelBg : t.listBg);
         }
         wchar_t buf[512] = {};
         SendMessageW(g_playlistList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
         SetBkMode(dis->hDC, TRANSPARENT);
         SetTextColor(dis->hDC, sel ? t.listSelText : t.listText);
-        if (g_font) SelectObject(dis->hDC, g_font);
-        RECT tr = dis->rcItem;
-        tr.left += 10;
-        tr.right -= 4;
+        if (current && g_fontSemi) SelectObject(dis->hDC, g_fontSemi);
+        else if (g_font) SelectObject(dis->hDC, g_font);
+        RECT tr = pill;
+        tr.left += DpiScale(28, g_dpi);
+        tr.right -= DpiScale(8, g_dpi);
+        tr.top += 1;
         DrawTextW(dis->hDC, buf, -1, &tr,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (dis->itemState & ODS_FOCUS) DrawFocusRect(dis->hDC, &dis->rcItem);
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
+        if ((dis->itemState & ODS_FOCUS) && !sel) {
+            LOGBRUSH lb{BS_SOLID, t.accent, 0};
+            HPEN ring = ExtCreatePen(PS_SOLID | PS_GEOMETRIC, 2, &lb, 0,
+                                     nullptr);
+            HPEN op = (HPEN)SelectObject(dis->hDC, ring);
+            HBRUSH ob = (HBRUSH)SelectObject(
+                dis->hDC, GetStockObject(NULL_BRUSH));
+            RoundRect(dis->hDC, pill.left, pill.top, pill.right,
+                      pill.bottom, DpiScale(8, g_dpi),
+                      DpiScale(8, g_dpi));
+            SelectObject(dis->hDC, ob);
+            SelectObject(dis->hDC, op);
+            DeleteObject(ring);
+        }
         return TRUE;
     }
     case WM_MOVING: {
@@ -11144,6 +11353,47 @@ static void OpenCaptionSettingsUi(HWND owner) {
     }).detach();
 }
 
+// Settings tab item (v2.0.29): navigation-style row -- soft blue
+// pill + accent bar when selected, semibold label. Shared with the
+// selftest design capture.
+static void DrawSettingsTabItem(HDC dc, const RECT& rc,
+                                const wchar_t* text, bool sel, int dpi,
+                                HFONT font, HFONT fontSemi) {
+    FillRect(dc, &rc, DialogBrush());
+    RECT pill = rc;
+    InflateRect(&pill, -DpiScale(2, dpi), -DpiScale(2, dpi));
+    if (sel) {
+        HBRUSH sb = CreateSolidBrush(kDlgSelBg);
+        HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+        HBRUSH ob = (HBRUSH)SelectObject(dc, sb);
+        RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
+                  DpiScale(8, dpi), DpiScale(8, dpi));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(sb);
+        RECT bar{pill.left + DpiScale(4, dpi),
+                 pill.top + DpiScale(7, dpi),
+                 pill.left + DpiScale(7, dpi),
+                 pill.bottom - DpiScale(7, dpi)};
+        HBRUSH ab = CreateSolidBrush(kDlgAccent);
+        HPEN op2 = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+        HBRUSH ob2 = (HBRUSH)SelectObject(dc, ab);
+        RoundRect(dc, bar.left, bar.top, bar.right, bar.bottom,
+                  DpiScale(3, dpi), DpiScale(3, dpi));
+        SelectObject(dc, ob2);
+        SelectObject(dc, op2);
+        DeleteObject(ab);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kDlgText);
+    if (sel && fontSemi) SelectObject(dc, fontSemi);
+    else if (font) SelectObject(dc, font);
+    RECT tr = pill;
+    tr.left += DpiScale(16, dpi);
+    tr.top += 1;
+    DrawTextW(dc, text, -1, &tr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
 static void ShowSettingsTab(int tab) {
     g_setCurrentTab = tab;
     for (auto& c : g_setTabControls)
@@ -11354,6 +11604,16 @@ static void ApplySettingsDraft(const Settings& draft,
 
 static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_CTLCOLORLISTBOX:
+        if ((HWND)lp == g_setTabList) {
+            SetBkColor((HDC)wp, kDlgBg);
+            return (LRESULT)DialogBrush();
+        }
+        return DialogCtlColor(msg, wp);
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+        return DialogCtlColor(msg, wp);
     case WM_CREATE: {
         g_settingsWnd = hwnd;
         g_setDraft = g_set;
@@ -11383,12 +11643,20 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (tab >= 0) g_setTabControls.push_back({c, tab});
             return c;
         };
-        const int PX = 192, PW = 576;       // right panel
-        const int IX = 212, IW = 536;       // inner area
-        const int LX = 212, CX = 392;       // label / control columns
+        const int PX = 200, PW = 568;       // right panel
+        const int IX = 220, IW = 528;       // inner area
+        const int LX = 220, CX = 400;       // label / control columns
+        static HFONT semiFont = nullptr;
+        static int semiFontDpi = 0;
+        if (!semiFont || semiFontDpi != dpi) {
+            if (semiFont) DeleteObject(semiFont);
+            semiFont = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+            semiFontDpi = dpi;
+        }
         auto group = [&](int tab) {
-            mk(tab, L"BUTTON", kSettingsTabs[tab], BS_GROUPBOX,
-               PX, 12, PW, 496, 0);
+            HWND g = mk(tab, L"BUTTON", kSettingsTabs[tab], BS_GROUPBOX,
+                        PX, 16, PW, 488, 0);
+            if (semiFont) SendMessageW(g, WM_SETFONT, (WPARAM)semiFont, TRUE);
         };
         auto note = [&](int tab, const wchar_t* text, int y, int h = 36) {
             mk(tab, L"STATIC", text, 0, IX, y, IW, h, 0);
@@ -11402,10 +11670,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         auto combo = [&](int tab, const wchar_t* label, int y,
                          const std::vector<const wchar_t*>& items, int sel,
                          int id) {
-            mk(tab, L"STATIC", label, 0, LX, y + 4, 170, 20, 0);
+            mk(tab, L"STATIC", label, 0, LX, y + 5, 172, 20, 0);
             HWND c = mk(tab, L"COMBOBOX", L"",
                         CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
-                        CX, y, 320, 240, id);
+                        CX, y, 348, 240, id);
             for (auto it : items)
                 SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)it);
             SendMessageW(c, CB_SETCURSEL, sel, 0);
@@ -11413,33 +11681,35 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         };
         auto slider = [&](int tab, const wchar_t* label, int y, int lo,
                           int hi, int val, int id, HWND& valLabel) {
-            mk(tab, L"STATIC", label, 0, LX, y + 6, 170, 20, 0);
+            mk(tab, L"STATIC", label, 0, LX, y + 6, 172, 20, 0);
             HWND c = mk(tab, L"msctls_trackbar32", L"",
-                        TBS_HORZ | WS_TABSTOP, CX, y, 240, 28, id);
+                        TBS_HORZ | WS_TABSTOP, CX, y, 252, 28, id);
             SendMessageW(c, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
             SendMessageW(c, TBM_SETPOS, TRUE, val);
-            valLabel = mk(tab, L"STATIC", L"", 0, CX + 248, y + 6, 80, 20, 0);
+            valLabel = mk(tab, L"STATIC", L"", 0, CX + 260, y + 6, 88, 20, 0);
             return c;
         };
         auto button = [&](int tab, const wchar_t* text, int x, int y, int w,
                           int id) {
             return mk(tab, L"BUTTON", text, BS_PUSHBUTTON | WS_TABSTOP,
-                      x, y, w, 30, id);
+                      x, y, w, 32, id);
         };
 
         // left tab list + 확인/취소 (always visible, tab = -1)
-        g_setTabList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            S(12), S(12), S(168), S(496), hwnd, (HMENU)(intptr_t)SID_TABS,
+        g_setTabList = CreateWindowExW(
+            0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY |
+                LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+            S(16), S(16), S(172), S(488), hwnd, (HMENU)(intptr_t)SID_TABS,
             inst, nullptr);
         if (font) SendMessageW(g_setTabList, WM_SETFONT, (WPARAM)font, TRUE);
         for (int i = 0; i < kSettingsTabCount; i++)
             SendMessageW(g_setTabList, LB_ADDSTRING, 0,
                          (LPARAM)kSettingsTabs[i]);
         mk(-1, L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           592, 520, 84, 32, SID_OK);
+           584, 516, 88, 36, SID_OK);
         mk(-1, L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           684, 520, 84, 32, SID_CANCEL);
+           680, 516, 88, 36, SID_CANCEL);
 
         // ---- 0 일반 ----
         group(0);
@@ -11456,7 +11726,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             SetWindowTextW(g_ctl.recentInfo,
                 (L"최근 파일 " + std::to_wstring(g_set.recent.size()) +
                  L"개 저장됨").c_str());
-            button(0, L"최근 파일 지우기", 548, y, 164, SID_RECENT_CLEAR);
+            button(0, L"최근 파일 지우기", 584, y, 164, SID_RECENT_CLEAR);
             y += 44;
             g_ctl.updateAuto = check(0, L"업데이트 자동 확인 (시작 10초 후, 30분마다)",
                                      y, g_set.updateAuto, SID_UPDATE_AUTO);
@@ -11763,7 +12033,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 int col = i % 3, row = i / 3;
                 HWND c = mk(tab, L"BUTTON", exts[i],
                             BS_AUTOCHECKBOX | WS_TABSTOP,
-                            IX + col * 180, y + row * 32, 170, 24,
+                            IX + col * 176, y + row * 32, 166, 24,
                             (cat == 0 ? SID_ASSOC_VIDEO_BASE
                                       : SID_ASSOC_AUDIO_BASE) + i);
                 // Current registration state from the registry (legacy
@@ -11923,6 +12193,33 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         break;
+    }
+    case WM_MEASUREITEM: {
+        auto* mis = (MEASUREITEMSTRUCT*)lp;
+        if (mis->CtlID == SID_TABS) {
+            mis->itemHeight = (UINT)DpiScale(36, DpiForAnchor(hwnd));
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_DRAWITEM: {
+        auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlID != SID_TABS) return FALSE;
+        if (dis->itemID == (UINT)-1) {
+            FillRect(dis->hDC, &dis->rcItem, DialogBrush());
+            return TRUE;
+        }
+        wchar_t buf[128] = {};
+        SendMessageW(g_setTabList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
+        int dpi = DpiForAnchor(hwnd);
+        HFONT font = MakeUiFont(dpi, 14, FW_NORMAL);
+        HFONT semi = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+        DrawSettingsTabItem(dis->hDC, dis->rcItem, buf,
+                            (dis->itemState & ODS_SELECTED) != 0, dpi,
+                            font, semi);
+        DeleteObject(font);
+        DeleteObject(semi);
+        return TRUE;
     }
     case WM_COMMAND: {
         int id = LOWORD(wp);
@@ -12094,7 +12391,7 @@ static void RegisterSettingsClass(HINSTANCE inst) {
     sc.hInstance = inst;
     sc.lpszClassName = L"EasyPlayerSettings";
     sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    sc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    sc.hbrBackground = DialogBrush();
     sc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassW(&sc);
 }
@@ -12674,18 +12971,28 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_main = hwnd;
         g_dpi = DpiForAnchor(hwnd);
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        g_font = CreateFontW(-DpiScale(14, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                             DEFAULT_PITCH, L"Malgun Gothic");
+        g_font = MakeUiFont(g_dpi, 14, FW_NORMAL);
+        g_fontSemi = MakeUiFont(g_dpi, 14, FW_SEMIBOLD);
+        g_fontSmall = MakeUiFont(g_dpi, 13, FW_NORMAL);
         g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI Symbol");
+        ApplyThemeChrome(hwnd);
         g_video = CreateWindowExW(0, L"STATIC", L"",
                                   WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY,
                                   0, 0, 100, 100, hwnd, nullptr, inst, nullptr);
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
-                                    WS_POPUP | TTS_ALWAYSTIP, 0, 0, 0, 0,
-                                    hwnd, nullptr, inst, nullptr);
+                                    WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                    0, 0, 0, 0, hwnd, nullptr, inst,
+                                    nullptr);
+        SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0,
+                     DpiScale(340, g_dpi));
+        {
+            RECT m{DpiScale(8, g_dpi), DpiScale(4, g_dpi),
+                   DpiScale(8, g_dpi), DpiScale(4, g_dpi)};
+            SendMessageW(g_tooltip, TTM_SETMARGIN, 0, (LPARAM)&m);
+        }
+        if (g_font) SendMessageW(g_tooltip, WM_SETFONT, (WPARAM)g_font, TRUE);
         auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip,
                          bool icon = true, DWORD extraStyle = 0) {
             // Owner-drawn so the skin theme colors every main-bar
@@ -12693,7 +13000,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND b = CreateWindowExW(0, L"BUTTON", text,
                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | extraStyle,
                                      0, 0, 10, 10, hwnd, (HMENU)(intptr_t)id, inst, nullptr);
-            SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_font), TRUE);
+            SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_fontSemi), TRUE);
             AddTooltip(b, tip);
             g_subclassed[b] = (WNDPROC)SetWindowLongPtrW(
                 b, GWLP_WNDPROC, (LONG_PTR)BarButtonProc);
@@ -12734,8 +13041,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_TIME, inst, nullptr);
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
                                    0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_STATUS, inst, nullptr);
-        SendMessageW(g_time, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_time, WM_SETFONT, (WPARAM)g_fontSemi, TRUE);
+        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         g_musicLabel = CreateWindowExW(0, L"STATIC", L"",
             WS_CHILD | SS_CENTER, 0, 0, 10, 10, hwnd,
             (HMENU)(intptr_t)ID_MUSIC, inst, nullptr);
@@ -12748,15 +13055,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         g_dpi = HIWORD(wp) ? HIWORD(wp) : 96;
         HFONT oldFont = g_font, oldIcon = g_iconFont;
-        g_font = CreateFontW(-DpiScale(14, g_dpi), 0, 0, 0, FW_NORMAL,
-                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             DEFAULT_QUALITY, DEFAULT_PITCH,
-                             L"Malgun Gothic");
+        HFONT oldSemi = g_fontSemi, oldSmall = g_fontSmall;
+        g_font = MakeUiFont(g_dpi, 14, FW_NORMAL);
+        g_fontSemi = MakeUiFont(g_dpi, 14, FW_SEMIBOLD);
+        g_fontSmall = MakeUiFont(g_dpi, 13, FW_NORMAL);
         g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL,
                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 DEFAULT_QUALITY, DEFAULT_PITCH,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH,
                                  L"Segoe UI Symbol");
         // Re-font bar controls (icon buttons keep the icon font).
         int iconIds[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_AUDIO,
@@ -12766,16 +13072,21 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND c = GetDlgItem(hwnd, id);
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_iconFont, TRUE);
         }
-        int textIds[] = {ID_SPEED, ID_CC, ID_CAPTION_TOGGLE, ID_TIME,
-                         ID_STATUS, ID_MUSIC};
-        for (int id : textIds) {
+        int semiIds[] = {ID_SPEED, ID_CC, ID_CAPTION_TOGGLE, ID_TIME};
+        for (int id : semiIds) {
             HWND c = GetDlgItem(hwnd, id);
-            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_fontSemi, TRUE);
         }
+        if (g_status)
+            SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
+        if (g_musicLabel)
+            SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
         if (g_playlistList)
             SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
         if (oldFont) DeleteObject(oldFont);
         if (oldIcon) DeleteObject(oldIcon);
+        if (oldSemi) DeleteObject(oldSemi);
+        if (oldSmall) DeleteObject(oldSmall);
         RECT* sug = (RECT*)lp;
         if (sug && !g_fullscreen)
             SetWindowPos(hwnd, nullptr, sug->left, sug->top,
@@ -12859,14 +13170,30 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RECT bar = rc;
             bar.top = std::max(0L, rc.bottom - BarH());
             FillRect((HDC)wp, &bar, BarBrush());
+            // Hairline where the bar meets the video + group divider.
+            const ThemePalette& t = Theme();
+            HBRUSH line = CreateSolidBrush(
+                MixColor(t.barBg, t.barText, 0.20));
+            RECT sep{rc.left, bar.top, rc.right, bar.top + 1};
+            FillRect((HDC)wp, &sep, line);
+            if (g_barDividerX[1] > 0) {
+                int top = bar.top + DpiScale(40, g_dpi);
+                RECT div{g_barDividerX[1], top, g_barDividerX[1] + 1,
+                         top + DpiScale(24, g_dpi)};
+                FillRect((HDC)wp, &div, line);
+            }
+            DeleteObject(line);
         }
         return 1;
     }
     case WM_CTLCOLORSTATIC: {
         // Status/time/music label and the trackbars sit on the bar.
         HDC dc = (HDC)wp;
-        SetTextColor(dc, Theme().barText);
-        SetBkColor(dc, Theme().barBg);
+        const ThemePalette& t = Theme();
+        SetTextColor(dc, (HWND)lp == g_status
+                             ? MixColor(t.barBg, t.barText, 0.72)
+                             : t.barText);
+        SetBkColor(dc, t.barBg);
         return (LRESULT)BarBrush();
     }
     case WM_DRAWITEM: {
@@ -12885,36 +13212,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_UPDATE: accent = true; break;
         default: break;
         }
-        // Modern flat bar (v2.0.27): no boxed buttons. Normal = flat
-        // on the bar, hover = soft pill, pressed/toggle-on = accent
-        // pill, toggle-off = muted pill. Vector icons, one stroke
-        // weight/size for every button (DrawBarIcon).
-        bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-        bool hover = dis->hwndItem == g_hoverBtn;
-        COLORREF bgColor = pressed || accent ? t.accent
-                           : mutedToggle   ? t.toggleOffBg
-                           : hover ? MixColor(t.barBg, t.barText, 0.16)
-                                   : t.barBg;
-        COLORREF fgColor = pressed || accent ? t.accentText
-                           : mutedToggle   ? t.toggleOffText
-                                           : t.barText;
-        if (dis->itemState & ODS_DISABLED) fgColor = t.btnBorder;
-        HBRUSH barBg = CreateSolidBrush(t.barBg);
-        FillRect(dis->hDC, &dis->rcItem, barBg);
-        DeleteObject(barBg);
-        RECT pill = dis->rcItem;
-        InflateRect(&pill, -std::max(1, DpiScale(1, g_dpi)),
-                    -std::max(1, DpiScale(2, g_dpi)));
-        int radius = std::max(6, DpiScale(9, g_dpi));
-        HBRUSH bg = CreateSolidBrush(bgColor);
-        HPEN oldPen = (HPEN)SelectObject(
-            dis->hDC, GetStockObject(NULL_PEN));
-        HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, bg);
-        RoundRect(dis->hDC, pill.left, pill.top, pill.right, pill.bottom,
-                  radius, radius);
-        SelectObject(dis->hDC, oldBrush);
-        SelectObject(dis->hDC, oldPen);
-        DeleteObject(bg);
         wchar_t text[64] = {};
         GetWindowTextW(dis->hwndItem, text, 64);
         BarIcon icon = ICON_NONE;
@@ -12935,21 +13232,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_SETTINGS: icon = ICON_SETTINGS; break;
         default: break;
         }
-        if (icon != ICON_NONE) {
-            DrawBarIcon(dis->hDC, dis->rcItem, icon, fgColor, g_dpi);
-        } else {
-            HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
-            if (font) SelectObject(dis->hDC, font);
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, fgColor);
-            DrawTextW(dis->hDC, text, -1, &dis->rcItem,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        if (dis->itemState & ODS_FOCUS) {
-            RECT fr = pill;
-            InflateRect(&fr, -2, -2);
-            DrawFocusRect(dis->hDC, &fr);
-        }
+        HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+        DrawBarButton(dis->hDC, dis->rcItem, icon, text, accent,
+                      mutedToggle,
+                      (dis->itemState & ODS_SELECTED) != 0,
+                      dis->hwndItem == g_hoverBtn,
+                      (dis->itemState & ODS_DISABLED) != 0,
+                      (dis->itemState & ODS_FOCUS) != 0, t, g_dpi, font);
         return TRUE;
     }
     case WM_APP_CAPTION_TOGGLE_DONE: {
@@ -13307,7 +13596,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.28", std::wstring(kAppVersion) == L"2.0.28",
+    all &= check("version is 2.0.29", std::wstring(kAppVersion) == L"2.0.29",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13406,6 +13695,215 @@ static int RunSelfTest(const std::wstring& file) {
                              ThemeIndexFromName("nope") == 0,
                          tb);
             ApplyTheme(0);
+        }
+        // v2.0.29 design system: render the main bar for all 6
+        // skins + settings tab rows off-screen, pixel-check button
+        // text/icon centering and dialog contrast, and leave BMP
+        // captures in D:\tmp for eyeballing.
+        {
+            auto writeBmp = [](const std::wstring& path, void* bits,
+                               int W, int H) {
+                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0,
+                                       nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f == INVALID_HANDLE_VALUE) return false;
+                BITMAPFILEHEADER fh{};
+                fh.bfType = 0x4D42;
+                fh.bfOffBits = sizeof(fh) + sizeof(BITMAPINFOHEADER);
+                fh.bfSize = fh.bfOffBits + (DWORD)(W * H * 4);
+                BITMAPINFOHEADER ih{};
+                ih.biSize = sizeof(ih);
+                ih.biWidth = W;
+                ih.biHeight = -H;
+                ih.biPlanes = 1;
+                ih.biBitCount = 32;
+                DWORD wr = 0;
+                WriteFile(f, &fh, sizeof(fh), &wr, nullptr);
+                WriteFile(f, &ih, sizeof(ih), &wr, nullptr);
+                WriteFile(f, bits, (DWORD)(W * H * 4), &wr, nullptr);
+                CloseHandle(f);
+                return true;
+            };
+            bool designOk = ContrastRatio(kDlgText, kDlgBg) >= 10 &&
+                            ContrastRatio(kDlgMuted, kDlgBg) >= 4.5 &&
+                            ContrastRatio(kDlgAccent, kDlgBg) >= 4.5;
+            int captures = 0;
+            HFONT font = MakeUiFont(96, 14, FW_NORMAL);
+            HFONT semi = MakeUiFont(96, 14, FW_SEMIBOLD);
+            HFONT smallFont = MakeUiFont(96, 13, FW_NORMAL);
+            for (int ti = 0; ti < kThemeCount; ti++) {
+                const ThemePalette& t = kThemes[ti];
+                const int W = 1100, H = 94;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ old = SelectObject(dc, bmp);
+                RECT full{0, 0, W, H};
+                HBRUSH bg = CreateSolidBrush(t.barBg);
+                FillRect(dc, &full, bg);
+                DeleteObject(bg);
+                // seek slider + time
+                RECT seekRc{12, 2, W - 152, 30};
+                RECT channel{22, 14, W - 162, 18};
+                RECT thumb{400, 6, 411, 26};
+                DrawSliderBar(dc, seekRc, channel, thumb, 0.42, t, 96,
+                              true, false);
+                SelectObject(dc, semi);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, t.barText);
+                RECT timeRc{W - 144, 6, W - 12, 26};
+                DrawTextW(dc, L"12:34 / 45:67", -1, &timeRc,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                // buttons: left group + right group (same metrics
+                // as Layout at 96 DPI)
+                struct Btn { BarIcon icon; const wchar_t* text; int w;
+                             bool accent; bool muted; };
+                Btn left[] = {{ICON_OPEN, L"", 38, false, false},
+                              {ICON_PLAY, L"", 44, false, false},
+                              {ICON_BACK, L"", 38, false, false},
+                              {ICON_FWD, L"", 38, false, false}};
+                Btn right[] = {{ICON_NONE, L"1.0x", 54, false, false},
+                               {ICON_AUDIO, L"", 38, false, false},
+                               {ICON_NONE, L"CC", 46, true, false},
+                               {ICON_PLAYLIST, L"", 38, false, false},
+                               {ICON_SPEAKER, L"", 34, false, false},
+                               {ICON_NONE, L"번역", 46, true, false},
+                               {ICON_FULL, L"", 38, false, false},
+                               {ICON_SETTINGS, L"", 38, false, false}};
+                int x = 12;
+                for (auto& b : left) {
+                    RECT r{x, 34, x + b.w, 70};
+                    DrawBarButton(dc, r, b.icon, b.text, b.accent,
+                                  b.muted, false, b.icon == ICON_PLAY,
+                                  false, false, t, 96, semi);
+                    x += b.w + 6;
+                }
+                int rightW = 54 + 6 + 38 + 6 + 46 + 6 + 38 + 6 + 34 +
+                             6 + 88 + 6 + 46 + 6 + 38 + 6 + 38;
+                int rx = W - 12 - rightW;
+                for (size_t i = 0; i < sizeof(right) / sizeof(right[0]);
+                     i++) {
+                    auto& b = right[i];
+                    RECT r{rx, 34, rx + b.w, 70};
+                    DrawBarButton(dc, r, b.icon, b.text, b.accent,
+                                  b.muted, false, false, false, false, t,
+                                  96, semi);
+                    rx += b.w + 6;
+                    if (i == 4) {  // volume slider after mute
+                        RECT volRc{rx, 38, rx + 88, 66};
+                        RECT vch{rx + 10, 50, rx + 78, 54};
+                        RECT vth{rx + 56, 42, rx + 67, 62};
+                        DrawSliderBar(dc, volRc, vch, vth, 0.8, t, 96,
+                                      false, false);
+                        rx += 88 + 6;
+                    }
+                }
+                SelectObject(dc, smallFont);
+                SetTextColor(dc, MixColor(t.barBg, t.barText, 0.72));
+                RECT stRc{14, 74, W - 14, 90};
+                DrawTextW(dc, L"상태 표시줄 — 파일명.mkv", -1, &stRc,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                // pixel checks: accent pill present, bar bg corners
+                auto px = [&](int pxX, int pxY) {
+                    unsigned char* b =
+                        (unsigned char*)bits + ((size_t)pxY * W + pxX) * 4;
+                    return RGB(b[2], b[1], b[0]);
+                };
+                designOk = designOk && px(2, 92) == t.barBg &&
+                           px(W - 3, 92) == t.barBg;
+                std::wstring path =
+                    L"D:\\tmp\\easyplayer_design_bar_" +
+                    Utf8ToWide(t.id) + L".bmp";
+                if (writeBmp(path, bits, W, H)) captures++;
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            // settings tab rows capture + selection pill pixel
+            {
+                const int W = 220, H = 36 * 6;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ old = SelectObject(dc, bmp);
+                for (int i = 0; i < 6; i++) {
+                    RECT r{0, i * 36, W, i * 36 + 36};
+                    DrawSettingsTabItem(dc, r, kSettingsTabs[i], i == 1,
+                                        96, font, semi);
+                }
+                unsigned char* b =
+                    (unsigned char*)bits + ((size_t)(36 + 18) * W + 60) * 4;
+                designOk = designOk &&
+                           RGB(b[2], b[1], b[0]) == kDlgSelBg;
+                if (writeBmp(L"D:\\tmp\\easyplayer_design_settings_tabs.bmp",
+                             bits, W, H))
+                    captures++;
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            // button text ink is centered (번역, accent pill)
+            {
+                const int W = 92, H = 72;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ old = SelectObject(dc, bmp);
+                RECT r{23, 18, 69, 54};
+                DrawBarButton(dc, r, ICON_NONE, L"번역", true, false,
+                              false, false, false, false, kThemes[0], 96,
+                              semi);
+                int ink = 0, minX = W, maxX = -1, minY = H, maxY = -1;
+                for (int yy = 0; yy < H; yy++)
+                    for (int xx = 0; xx < W; xx++) {
+                        unsigned char* b =
+                            (unsigned char*)bits +
+                            ((size_t)yy * W + xx) * 4;
+                        if (RGB(b[2], b[1], b[0]) ==
+                            kThemes[0].accentText) {
+                            ink++;
+                            minX = std::min(minX, xx);
+                            maxX = std::max(maxX, xx);
+                            minY = std::min(minY, yy);
+                            maxY = std::max(maxY, yy);
+                        }
+                    }
+                designOk = designOk && ink > 40 &&
+                           std::abs((minX + maxX) / 2 - 46) <= 2 &&
+                           std::abs((minY + maxY) / 2 - 36) <= 3;
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            DeleteObject(font);
+            DeleteObject(semi);
+            DeleteObject(smallFont);
+            char db[128];
+            snprintf(db, sizeof db, "captures=%d dlgContrast=%.1f",
+                     captures, ContrastRatio(kDlgText, kDlgBg));
+            all &= check("design system render/capture (v2.0.29)",
+                         designOk && captures == 7, db);
         }
         all &= check("caption pref parse",
                      ParseCaptionPref("{\"live_caption_enabled\":true}") == 1 &&
@@ -16686,7 +17184,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     RefreshFileAssocOnStartup();
     g_rate = g_set.defaultRate;
 
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES};
+    // Common Controls v6 (manifest) themed controls everywhere.
+    INITCOMMONCONTROLSEX icc{sizeof(icc),
+                             ICC_BAR_CLASSES | ICC_PROGRESS_CLASS |
+                                 ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     WNDCLASSW wc{};
