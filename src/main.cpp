@@ -14,6 +14,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <mmdeviceapi.h>  // default audio endpoint (v2.0.32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincrypt.h>
@@ -62,7 +63,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.31";
+static const wchar_t* kAppVersion = L"2.0.32";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -199,6 +200,27 @@ static void ApplyDwmChrome(HWND hwnd, COLORREF caption, COLORREF text,
     fn(hwnd, 34, &border, sizeof(border));      // border color
     fn(hwnd, 35, &caption, sizeof(caption));    // caption color
     fn(hwnd, 36, &text, sizeof(text));          // caption text color
+}
+// v2.0.32 (user: maximize/restore showed the video at a smaller
+// size first, then snapping to fit): that intermediate frame is
+// DWM's maximize/restore transition animation scaling a snapshot
+// of the old window contents. Disabling transitions for the main
+// window makes maximize/restore/minimize land directly at the
+// final size, where Layout has already fitted the video exactly.
+static bool g_dwmTransitionsDisabled = false;  // selftest evidence
+static void DisableDwmTransitions(HWND hwnd) {
+    if (!hwnd) return;
+    using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static DwmSetFn fn = []() -> DwmSetFn {
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        return m ? (DwmSetFn)GetProcAddress(m, "DwmSetWindowAttribute")
+                 : nullptr;
+    }();
+    if (!fn) return;
+    BOOL disable = TRUE;
+    // DWMWA_TRANSITIONS_FORCEDISABLED = 3
+    if (SUCCEEDED(fn(hwnd, 3, &disable, sizeof(disable))))
+        g_dwmTransitionsDisabled = true;
 }
 static HFONT MakeUiFont(int dpi, int px, int weight) {
     return CreateFontW(-DpiScale(px, dpi), 0, 0, 0, weight, FALSE, FALSE,
@@ -371,7 +393,29 @@ typedef int (*PFN_mpv_command)(mpv_handle*, const char**);
 typedef mpv_event* (*PFN_mpv_wait_event)(mpv_handle*, double);
 typedef void (*PFN_mpv_terminate_destroy)(mpv_handle*);
 typedef const char* (*PFN_mpv_error_string)(int);
-enum { MPV_FORMAT_FLAG = 3, MPV_FORMAT_DOUBLE = 5 };
+enum { MPV_FORMAT_STRING = 1, MPV_FORMAT_FLAG = 3, MPV_FORMAT_DOUBLE = 5,
+       MPV_FORMAT_NODE = 6, MPV_FORMAT_NODE_ARRAY = 7,
+       MPV_FORMAT_NODE_MAP = 8 };
+// mpv_node (client.h): audio-device-list is a node array of
+// {name, description} maps (v2.0.32, measured on the shipped DLL).
+struct mpv_node;
+struct mpv_node_list {
+    int num;
+    mpv_node* values;
+    char** keys;  // only for MPV_FORMAT_NODE_MAP
+};
+struct mpv_node {
+    union {
+        char* string;
+        int flag;
+        long long int64;
+        double double_;
+        mpv_node_list* list;
+        void* ba;
+    } u;
+    int format;
+};
+typedef void (*PFN_mpv_free_node_contents)(mpv_node*);
 
 struct Mpv {
     HMODULE dll = nullptr;
@@ -387,6 +431,7 @@ struct Mpv {
     PFN_mpv_wait_event wait_event = nullptr;
     PFN_mpv_terminate_destroy destroy = nullptr;
     PFN_mpv_error_string error_string = nullptr;
+    PFN_mpv_free_node_contents free_node_contents = nullptr;
 
     bool LoadDll(std::wstring& err) {
         std::wstring path = ExeDir() + L"\\libmpv-2.dll";
@@ -404,6 +449,8 @@ struct Mpv {
         wait_event = (PFN_mpv_wait_event)get("mpv_wait_event");
         destroy = (PFN_mpv_terminate_destroy)get("mpv_terminate_destroy");
         error_string = (PFN_mpv_error_string)get("mpv_error_string");
+        free_node_contents =
+            (PFN_mpv_free_node_contents)get("mpv_free_node_contents");
         if (!create || !initialize || !set_option || !set_prop || !get_prop ||
             !get_prop_string || !mpv_free_fn || !command || !wait_event || !destroy) {
             err = L"libmpv-2.dll에서 필요한 함수를 찾을 수 없음";
@@ -457,6 +504,9 @@ struct Mpv {
         return out;
     }
     void SetProp(const char* name, const std::string& v) { if (h) set_prop(h, name, v.c_str()); }
+    int SetPropRet(const char* name, const std::string& v) {
+        return h ? set_prop(h, name, v.c_str()) : -1;
+    }
     int CmdRet(std::vector<std::string> args) {
         if (!h) return -1;
         std::vector<const char*> a;
@@ -1485,6 +1535,13 @@ struct Settings {
     bool deinterlace = false;
     int toneMapping = 0;       // HDR: 0 auto 1 clip 2 mobius 3 hable 4 reinhard
     // 소리
+    // 오디오 출력장치 (v2.0.32, user): mpv audio-device name.
+    // "auto" follows the system default device; a "wasapi/{guid}"
+    // name pins that device. The label is kept so a disconnected
+    // device can still be shown by name while playback falls back
+    // to the system default.
+    std::string audioDevice = "auto";
+    std::wstring audioDeviceLabel;
     bool loudnorm = true;      // ffmpeg loudnorm for the Chrome audio stream
     int audioDelayMs = 0;      // -2000..2000, positive = audio later
     int eqPreset = 0;          // 0 off, 1 bass, 2 treble, 3 voice, 4 rock
@@ -1592,6 +1649,9 @@ static void LoadSettings() {
     g_set.flipV = getB("flipV", false);
     g_set.deinterlace = getB("deinterlace", false);
     g_set.toneMapping = std::clamp(getI("toneMapping", 0), 0, 4);
+    g_set.audioDevice = getS("audioDevice", "auto");
+    if (g_set.audioDevice.empty()) g_set.audioDevice = "auto";
+    g_set.audioDeviceLabel = Utf8ToWide(getS("audioDeviceLabel", ""));
     g_set.loudnorm = getB("loudnorm", true);
     g_set.audioDelayMs = std::clamp(getI("audioDelayMs", 0), -2000, 2000);
     g_set.eqPreset = std::clamp(getI("eqPreset", 0), 0, 4);
@@ -1705,6 +1765,8 @@ static void SaveSettings() {
     boolean("flipV", g_set.flipV);
     boolean("deinterlace", g_set.deinterlace);
     integer("toneMapping", g_set.toneMapping);
+    s += "audioDevice=" + g_set.audioDevice + "\n";
+    s += "audioDeviceLabel=" + WideToUtf8(g_set.audioDeviceLabel) + "\n";
     boolean("loudnorm", g_set.loudnorm);
     integer("audioDelayMs", g_set.audioDelayMs);
     integer("eqPreset", g_set.eqPreset);
@@ -4350,6 +4412,8 @@ static void SendLoadCmd(double pos, bool playing) {
     BroadcastCmd(j);
 }
 
+static bool ApplyAudioDevice();  // defined below ApplyMpvSettings
+
 // 영상/자막/소리 settings -> mpv properties. Called at startup, on file
 // load (some props reset per file), and when settings are confirmed.
 static void ApplyMpvSettings() {
@@ -4402,6 +4466,192 @@ static void ApplyMpvSettings() {
     // 오디오 지연 (네이티브 소리; 크롬 쪽은 ChromePosFor/동기화가 맞춤)
     snprintf(b, sizeof b, "%.3f", g_set.audioDelayMs / 1000.0);
     g_mpv.SetProp("audio-delay", b);
+    // 오디오 출력장치 (only re-set when the effective device
+    // actually changes, so file loads do not restart the AO).
+    ApplyAudioDevice();
+}
+
+// ---------- 오디오 출력장치 (v2.0.32, user) ----------
+// libmpv exposes the system output devices as the
+// "audio-device-list" property (node array of {name, description})
+// and takes the choice as the "audio-device" property; setting it
+// during playback reinitializes the audio output on the new device
+// (measured on the shipped DLL: auto + wasapi/{guid} entries with
+// real device names, e.g. "LG ULTRAWIDE(NVIDIA High Definition
+// Audio)"). The "openal" pseudo-device is hidden: the list is the
+// system devices only. "auto" follows the Windows default device;
+// its label shows that device's real name + 기본 표시 (never a bare
+// ambiguous "기본", user rule). A pinned device that disappears
+// falls back to the system default and is shown as disconnected;
+// if it comes back, playback returns to it.
+struct AudioDevice {
+    std::string name;       // mpv audio-device value
+    std::wstring desc;      // real device name
+    std::wstring label;     // desc + 기본/연결 상태 표시
+    bool isDefault = false; // current Windows default endpoint
+    bool missing = false;   // saved device, not currently present
+};
+// Windows default render endpoint id, lowercased
+// ("{0.0.0.00000000}.{guid}"); the {guid} part is the same GUID
+// mpv uses in "wasapi/{guid}", which is how the default device in
+// mpv's list is identified. Empty when it cannot be determined.
+static std::wstring DefaultAudioEndpointIdLower() {
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool needUninit = SUCCEEDED(hrInit);
+    if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) return L"";
+    std::wstring out;
+    IMMDeviceEnumerator* en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                   CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator),
+                                   (void**)&en)) && en) {
+        IMMDevice* dev = nullptr;
+        if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                  &dev)) && dev) {
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(dev->GetId(&id)) && id) {
+                out = LowerW(id);
+                CoTaskMemFree(id);
+            }
+            dev->Release();
+        }
+        en->Release();
+    }
+    if (needUninit) CoUninitialize();
+    return out;
+}
+static std::vector<AudioDevice> ListAudioDevices() {
+    std::vector<AudioDevice> raw;
+    if (g_mpv.h && g_mpv.free_node_contents) {
+        mpv_node node{};
+        if (g_mpv.get_prop(g_mpv.h, "audio-device-list",
+                           MPV_FORMAT_NODE, &node) >= 0) {
+            if (node.format == MPV_FORMAT_NODE_ARRAY && node.u.list) {
+                for (int i = 0; i < node.u.list->num; i++) {
+                    const mpv_node& e = node.u.list->values[i];
+                    if (e.format != MPV_FORMAT_NODE_MAP || !e.u.list)
+                        continue;
+                    AudioDevice d;
+                    for (int j = 0; j < e.u.list->num; j++) {
+                        const char* key = e.u.list->keys
+                                              ? e.u.list->keys[j]
+                                              : nullptr;
+                        const mpv_node& v = e.u.list->values[j];
+                        if (!key || v.format != MPV_FORMAT_STRING ||
+                            !v.u.string)
+                            continue;
+                        if (strcmp(key, "name") == 0) d.name = v.u.string;
+                        else if (strcmp(key, "description") == 0)
+                            d.desc = Utf8ToWide(v.u.string);
+                    }
+                    if (d.name == "auto" ||
+                        d.name.rfind("wasapi/", 0) == 0)
+                        raw.push_back(d);
+                }
+            }
+            g_mpv.free_node_contents(&node);
+        }
+    }
+    // auto first, always present even if enumeration failed.
+    std::vector<AudioDevice> out;
+    AudioDevice autoDev;
+    autoDev.name = "auto";
+    for (auto& d : raw)
+        if (d.name != "auto") out.push_back(d);
+    std::wstring defId = DefaultAudioEndpointIdLower();
+    std::wstring defGuid;
+    size_t dot = defId.rfind(L".{");
+    if (dot != std::wstring::npos) defGuid = defId.substr(dot + 1);
+    std::wstring defDesc;
+    for (auto& d : out) {
+        if (!defGuid.empty() &&
+            LowerW(Utf8ToWide(d.name)).find(defGuid) !=
+                std::wstring::npos) {
+            d.isDefault = true;
+            defDesc = d.desc;
+        }
+        d.label = d.desc.empty() ? Utf8ToWide(d.name) : d.desc;
+        if (d.isDefault) d.label += L" (현재 기본 장치)";
+    }
+    autoDev.desc = defDesc;
+    autoDev.label = defDesc.empty()
+                        ? L"시스템 기본 장치"
+                        : defDesc + L" (시스템 기본 장치)";
+    out.insert(out.begin(), autoDev);
+    return out;
+}
+// List for menu/settings: the saved device is appended as a
+// disconnected entry when it is not currently present, so the
+// fallback state is visible instead of silently showing another
+// device as selected.
+static std::vector<AudioDevice> ListAudioDevicesForUi() {
+    std::vector<AudioDevice> list = ListAudioDevices();
+    if (g_set.audioDevice != "auto") {
+        bool present = false;
+        for (auto& d : list)
+            if (d.name == g_set.audioDevice) present = true;
+        if (!present) {
+            AudioDevice d;
+            d.name = g_set.audioDevice;
+            d.desc = g_set.audioDeviceLabel;
+            d.missing = true;
+            d.label = (d.desc.empty() ? Utf8ToWide(d.name) : d.desc) +
+                      L" (연결 안 됨 — 기본 장치로 재생 중)";
+            list.push_back(d);
+        }
+    }
+    return list;
+}
+static std::string g_appliedAudioDevice;  // effective mpv value
+static bool g_audioDeviceMissing = false;
+static bool g_audioFallbackNoted = false;
+// Apply the saved choice to mpv. Returns false when the saved
+// device is missing and playback fell back to the system default.
+static bool ApplyAudioDevice() {
+    if (!g_mpv.h) return g_set.audioDevice == "auto";
+    std::vector<AudioDevice> list = ListAudioDevices();
+    bool present = g_set.audioDevice == "auto";
+    for (auto& d : list)
+        if (d.name == g_set.audioDevice) present = true;
+    std::string effective = present ? g_set.audioDevice : "auto";
+    if (effective != g_appliedAudioDevice) {
+        if (g_mpv.SetPropRet("audio-device", effective) >= 0)
+            g_appliedAudioDevice = effective;
+    }
+    g_audioDeviceMissing = !present;
+    if (!present && !g_audioFallbackNoted) {
+        g_audioFallbackNoted = true;
+        SetStatusNote(L"오디오 출력장치 " +
+                      (g_set.audioDeviceLabel.empty()
+                           ? Utf8ToWide(g_set.audioDevice)
+                           : g_set.audioDeviceLabel) +
+                      L"이(가) 연결되어 있지 않아 시스템 기본 "
+                      L"장치로 재생합니다.");
+    } else if (present) {
+        g_audioFallbackNoted = false;
+    }
+    return present;
+}
+// Hot-plug watch (main timer, 5s): only while a specific device is
+// pinned. Disappearing falls back to the default (ApplyAudioDevice
+// notes it); reappearing returns playback to the pinned device.
+static void CheckAudioDeviceHotplug() {
+    if (g_set.audioDevice == "auto" || !g_mpv.h) return;
+    bool wasMissing = g_audioDeviceMissing;
+    bool present = ApplyAudioDevice();
+    if (wasMissing && present)
+        SetStatusNote(L"오디오 출력장치 " +
+                      (g_set.audioDeviceLabel.empty()
+                           ? Utf8ToWide(g_set.audioDevice)
+                           : g_set.audioDeviceLabel) +
+                      L"이(가) 다시 연결되어 그 장치로 재생합니다.");
+}
+static void SelectAudioDevice(const AudioDevice& d) {
+    g_set.audioDevice = d.name;
+    g_set.audioDeviceLabel = d.desc;
+    SaveSettings();
+    ApplyAudioDevice();
+    SetStatusNote(L"오디오 출력장치: " + d.label);
 }
 
 // Same-folder same-name subtitle file (movie.smi, movie.ko.smi, ...).
@@ -5436,7 +5686,8 @@ enum {
     ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700,
     ID_EQ_BASE = 3730, ID_CHANNEL_BASE = 3740, ID_TONE_BASE = 3750,
     ID_COLOR_PRESET_BASE = 3760, ID_SUBSTYLE_BASE = 3770,
-    ID_SECONDARY_BASE = 3780
+    ID_SECONDARY_BASE = 3780,
+    ID_AUDIO_DEVICE_BASE = 3900  // 오디오 출력장치 (v2.0.32), +100
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -5553,6 +5804,19 @@ static bool UpdateButtonVisible() {
            g_update.state == "installing";
 }
 
+// v2.0.32 (user: on maximize/restore the video first became a
+// smaller size, then fitted the window): the old Layout moved
+// ~20 children one by one with MoveWindow(..., TRUE), each
+// forcing a synchronous erase/paint, and never resized mpv's own
+// child window inside g_video -- mpv did that asynchronously on
+// its VO thread, so a presented frame could show the video at
+// the old (smaller) size inside the new window before it snapped
+// to fit. Now every child (video area, mpv's render window, bar
+// controls) is moved to its final rect in DeferWindowPos batches
+// inside the WM_SIZE handler, before any paint, so the first
+// frame at the new window size already has the video fitted
+// exactly. DWM's maximize/restore snapshot animation is disabled
+// separately (DisableDwmTransitions).
 static void Layout() {
     if (!g_main) return;
     RECT rc;
@@ -5560,13 +5824,13 @@ static void Layout() {
     int w = rc.right, h = rc.bottom;
     auto S = [](int v) { return DpiScale(v, g_dpi); };
     int barH = BarShown() ? BarH() : 0;
-    if (g_video) {
-        if (g_fullscreen) MoveWindow(g_video, 0, 0, w, h, TRUE);
-        else MoveWindow(g_video, 0, 0, w, std::max(0, h - barH), TRUE);
-    }
+    int videoH = g_fullscreen ? h : std::max(0, h - barH);
+    struct Move { HWND c; int x, y, cw, ch; };
+    std::vector<Move> moves;
+    if (g_video) moves.push_back({g_video, 0, 0, w, videoH});
     int y = h - barH;
     auto mv = [&](HWND c, int x, int cy, int cw, int ch) {
-        if (c) MoveWindow(c, x, y + cy, cw, ch, TRUE);
+        if (c) moves.push_back({c, x, y + cy, cw, ch});
     };
     // v2.0.29 metrics: 12px side padding, 6px button gap, 36px
     // buttons, seek row aligned with the time label, muted status
@@ -5605,20 +5869,63 @@ static void Layout() {
     rx += S(88) + S(6);
     if (g_btnUpdate) {
         mv(g_btnUpdate, rx, by, S(38), bh);
-        ShowWindow(g_btnUpdate, (BarShown() && upd) ? SW_SHOW : SW_HIDE);
         if (upd) rx += S(38) + S(6);
     }
     rbtn(g_btnCaption, 64);
     rbtn(GetDlgItem(g_main, ID_FULL), 38);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 38);
     if (g_status) mv(g_status, S(14), S(74), std::max(S(50), w - S(28)), S(16));
-    if (g_musicLabel) {
-        int videoH = g_fullscreen ? h : std::max(0, h - barH);
-        MoveWindow(g_musicLabel, S(40), std::max(0, videoH - S(64)),
-                   std::max(S(50), w - S(80)), S(52), TRUE);
+    if (g_musicLabel)
+        moves.push_back({g_musicLabel, S(40),
+                         std::max(0, videoH - S(64)),
+                         std::max(S(50), w - S(80)), S(52)});
+    // Batch 1: main-window children (video area + bar), one
+    // position update, no per-control synchronous repaint.
+    {
+        HDWP hdwp = BeginDeferWindowPos((int)moves.size());
+        bool ok = hdwp != nullptr;
+        for (auto& m : moves) {
+            if (!ok) break;
+            hdwp = DeferWindowPos(hdwp, m.c, nullptr, m.x, m.y, m.cw,
+                                  m.ch,
+                                  SWP_NOACTIVATE | SWP_NOZORDER);
+            ok = hdwp != nullptr;
+        }
+        if (ok) EndDeferWindowPos(hdwp);
+        else
+            for (auto& m : moves)
+                MoveWindow(m.c, m.x, m.y, m.cw, m.ch, FALSE);
+    }
+    // Batch 2: mpv's render window(s) inside the video area,
+    // fitted exactly to it in the same WM_SIZE handling instead
+    // of whenever mpv's VO thread gets around to it. (Separate
+    // batch: DeferWindowPos requires one common parent.)
+    if (g_video) {
+        std::vector<HWND> kids;
+        for (HWND c = GetWindow(g_video, GW_CHILD); c;
+             c = GetWindow(c, GW_HWNDNEXT))
+            kids.push_back(c);
+        if (!kids.empty()) {
+            HDWP hdwp = BeginDeferWindowPos((int)kids.size());
+            bool ok = hdwp != nullptr;
+            for (HWND c : kids) {
+                if (!ok) break;
+                hdwp = DeferWindowPos(hdwp, c, nullptr, 0, 0, w,
+                                      videoH,
+                                      SWP_NOACTIVATE | SWP_NOZORDER);
+                ok = hdwp != nullptr;
+            }
+            if (ok) EndDeferWindowPos(hdwp);
+            else
+                for (HWND c : kids)
+                    MoveWindow(c, 0, 0, w, videoH, FALSE);
+        }
+    }
+    if (g_musicLabel)
         SetWindowPos(g_musicLabel, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
+    if (g_btnUpdate)
+        ShowWindow(g_btnUpdate, (BarShown() && upd) ? SW_SHOW : SW_HIDE);
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
                  ID_PLAYLIST, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
                  ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
@@ -5647,22 +5954,27 @@ static void SetFullscreen(bool on) {
         HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(mon, &mi);
+        // Flag first (v2.0.32): WM_SIZE during SetWindowPos runs
+        // Layout, and it must already compute the fullscreen
+        // video height -- otherwise the video is first laid out
+        // one bar-height short, then fitted by the Layout below.
+        g_fullscreen = true;
+        g_barVisible = true;
         SetWindowLongPtrW(g_main, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
-        g_fullscreen = true;
-        g_barVisible = true;
         g_lastMouseMs = NowMs();
         g_playlistWasOpen = g_playlistWnd && IsWindowVisible(g_playlistWnd);
         if (g_playlistWasOpen) ShowWindow(g_playlistWnd, SW_HIDE);
     } else {
+        // Flag first, same reason as entering fullscreen.
+        g_fullscreen = false;
+        g_barVisible = true;
         SetWindowLongPtrW(g_main, GWL_STYLE, g_savedStyle);
         SetWindowPlacement(g_main, &g_savedPlacement);
         SetWindowPos(g_main, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        g_fullscreen = false;
-        g_barVisible = true;
         SetCursorHidden(false);
         if (g_set.alwaysOnTop)
             SetWindowPos(g_main, HWND_TOPMOST, 0, 0, 0, 0,
@@ -11092,13 +11404,35 @@ static HMENU BuildVideoMenu() {
     }
     return m;
 }
-// No sound-output menu (v2.0.30): sound always comes from the
-// player; Chrome only listens at caption-minimum volume.
+// Sound always comes from the player (v2.0.30); Chrome only
+// listens at caption-minimum volume. Which system device the
+// player sound goes to is selectable (v2.0.32, user).
+static std::vector<AudioDevice> g_menuAudioDevices;
+static HMENU BuildAudioDeviceMenu() {
+    g_menuAudioDevices = ListAudioDevicesForUi();
+    HMENU m = CreatePopupMenu();
+    for (size_t i = 0; i < g_menuAudioDevices.size() && i < 100; i++) {
+        const AudioDevice& d = g_menuAudioDevices[i];
+        std::wstring label;
+        for (wchar_t ch : d.label) {  // & is a menu mnemonic
+            label += ch;
+            if (ch == L'&') label += L'&';
+        }
+        UINT flags = MF_STRING |
+                     (d.name == g_set.audioDevice ? MF_CHECKED : 0) |
+                     (d.missing ? MF_GRAYED : 0);
+        AppendMenuW(m, flags, ID_AUDIO_DEVICE_BASE + (int)i,
+                    label.c_str());
+    }
+    return m;
+}
 static HMENU BuildSoundMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_set.muted ? MF_CHECKED : 0),
                 ID_MENU_MUTE, L"음소거\tM");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioDeviceMenu(),
+                L"오디오 출력장치");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
     {
         HMENU d = CreatePopupMenu();
@@ -11280,6 +11614,13 @@ static void HandleMenuCommand(int id) {
     if (id >= ID_SPEED_BASE && id < ID_SPEED_BASE + kRateCount) {
         SetRate(kRates[id - ID_SPEED_BASE]);
         if (g_main) RefreshUi();
+        return;
+    }
+    if (id >= ID_AUDIO_DEVICE_BASE && id < ID_AUDIO_DEVICE_BASE + 100) {
+        int idx = id - ID_AUDIO_DEVICE_BASE;
+        if (idx < (int)g_menuAudioDevices.size() &&
+            !g_menuAudioDevices[idx].missing)
+            SelectAudioDevice(g_menuAudioDevices[idx]);
         return;
     }
     if (id >= ID_AUDIO_BASE && id < ID_AUDIO_BASE + 100) {
@@ -11875,7 +12216,7 @@ enum {
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
     SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_DEVICE,
     SID_HOTKEY_LIST, SID_HOTKEY_CHANGE, SID_HOTKEY_RESET,
-    SID_ICONSET
+    SID_ICONSET, SID_AUDIO_DEVICE
 };
 static const int kSettingsHotkeyTab = 9;
 static const int kSettingsInfoTab = 10;
@@ -11901,6 +12242,7 @@ struct SetCtls {
     HWND flipH = nullptr, flipV = nullptr, deinterlace = nullptr;
     HWND tone = nullptr, eq = nullptr, channel = nullptr;
     HWND tray = nullptr;
+    HWND audioDevice = nullptr;
     HWND loudnorm = nullptr;
     HWND audioDelay = nullptr, audioDelayVal = nullptr;
     HWND cc = nullptr, subAuto = nullptr;
@@ -11922,6 +12264,7 @@ struct SetCtls {
     HWND hotkeyList = nullptr, hotkeyStatus = nullptr;
 };
 static SetCtls g_ctl;
+static std::vector<AudioDevice> g_settingsAudioDevices;  // combo rows
 static HWND g_setCaption = nullptr;        // 자막 설정 열기 button
 static HWND g_setUpdateStatus = nullptr, g_setUpdateInstall = nullptr;
 static std::atomic<bool> g_captionOpening{false};
@@ -12088,6 +12431,13 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.flipV = CtlChecked(g_ctl.flipV);
     d.deinterlace = CtlChecked(g_ctl.deinterlace);
     d.toneMapping = CtlSel(g_ctl.tone, d.toneMapping);
+    {
+        int devSel = CtlSel(g_ctl.audioDevice, -1);
+        if (devSel >= 0 && devSel < (int)g_settingsAudioDevices.size()) {
+            d.audioDevice = g_settingsAudioDevices[devSel].name;
+            d.audioDeviceLabel = g_settingsAudioDevices[devSel].desc;
+        }
+    }
     d.eqPreset = CtlSel(g_ctl.eq, d.eqPreset);
     d.channelMix = CtlSel(g_ctl.channel, d.channelMix);
     d.trayMinimize = CtlChecked(g_ctl.tray);
@@ -12181,6 +12531,8 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(repeatMode);
     KEEP_LIVE(shuffle);
     KEEP_LIVE(alwaysOnTop);
+    KEEP_LIVE(audioDevice);
+    KEEP_LIVE(audioDeviceLabel);
     KEEP_LIVE(barAutoHide);
     KEEP_LIVE(keyMute);
     KEEP_LIVE(keyTop);
@@ -12200,6 +12552,11 @@ static void ApplySettingsDraft(const Settings& draft,
     ApplyTheme(ThemeIndexFromName(d.theme));  // 확인: preview becomes saved
     ApplyIconSet(IconSetIndexFromName(d.iconSet));
     ApplyMpvSettings();
+    if (d.audioDevice != old.audioDevice && !g_audioDeviceMissing) {
+        for (auto& dev : ListAudioDevices())
+            if (dev.name == d.audioDevice)
+                SetStatusNote(L"오디오 출력장치: " + dev.label);
+    }
     ApplyVolume();
     if (d.ccOn != old.ccOn || d.subAutoLoad != old.subAutoLoad) {
         RefreshTracks();
@@ -12462,10 +12819,33 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         group(3);
         {
             int y = 44;
-            // No sound-output choice (v2.0.30): sound always comes
-            // from the player; Chrome listens at minimum volume only
-            // while captions are on, and is not even launched while
-            // captions are off.
+            // 오디오 출력장치 (v2.0.32): real device names; the
+            // system-default entry shows the default device's
+            // name + 기본 표시, a disconnected saved device stays
+            // listed as such (playback falls back to the default).
+            g_settingsAudioDevices = ListAudioDevicesForUi();
+            {
+                std::vector<std::wstring> labels;
+                std::vector<const wchar_t*> items;
+                int sel = 0;
+                for (size_t i = 0; i < g_settingsAudioDevices.size();
+                     i++) {
+                    labels.push_back(g_settingsAudioDevices[i].label);
+                    if (g_settingsAudioDevices[i].name ==
+                        g_set.audioDevice)
+                        sel = (int)i;
+                }
+                for (auto& l : labels) items.push_back(l.c_str());
+                g_ctl.audioDevice = combo(3, L"오디오 출력장치:", y,
+                                          items, sel,
+                                          SID_AUDIO_DEVICE);
+                SendMessageW(g_ctl.audioDevice, CB_SETDROPPEDWIDTH,
+                             S(480), 0);
+            }
+            y += 44;
+            // Sound always comes from the player (v2.0.30); Chrome
+            // listens at minimum volume only while captions are
+            // on, and is not even launched while captions are off.
             g_ctl.loudnorm = check(3,
                 L"볼륨 정규화 (loudnorm) — 작은 소리도 자막이 듣게 맞춤",
                 y, g_set.loudnorm, SID_LOUDNORM);
@@ -12482,12 +12862,16 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 {L"원본 (스테레오)", L"모노로 합치기", L"좌우 바꾸기"},
                 g_set.channelMix, SID_CHANNEL);
             y += 44;
-            note(3, L"소리는 항상 플레이어에서 나옵니다. 크롬 자막이 "
+            note(3, L"오디오 출력장치는 확인을 누르면 재생 중에도 "
+                    L"바로 그 장치로 바뀝니다. 고른 장치가 사라지면 "
+                    L"시스템 기본 장치로 재생하고, 다시 연결되면 "
+                    L"돌아갑니다. 소리는 항상 플레이어에서 나옵니다. "
+                    L"크롬 자막이 "
                     L"켜져 있을 때만 크롬이 안 들리는 최소 볼륨(0.1%)으로 "
                     L"자막만 듣고, 꺼져 있으면 크롬을 시작하지 않습니다. "
                     L"양수면 소리가 영상보다 늦게, 음수면 먼저 나옵니다. "
                     L"정규화를 끄면 조용한 파일은 실시간 자막이 못 들을 "
-                    L"수 있습니다.", y, 56);
+                    L"수 있습니다.", y, 88);
         }
         // ---- 4 자막 (내장) ----
         group(4);
@@ -13639,8 +14023,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI Symbol");
         ApplyThemeChrome(hwnd);
+        DisableDwmTransitions(hwnd);  // maximize/restore fit at once
         g_video = CreateWindowExW(0, L"STATIC", L"",
-                                  WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY,
+                                  WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
+                                      WS_CLIPSIBLINGS | SS_BLACKRECT |
+                                      SS_NOTIFY,
                                   0, 0, 100, 100, hwnd, nullptr, inst, nullptr);
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                     WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -13782,6 +14169,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         tick++;
         if (tick % 2 == 0) SubclassVideoChildren();  // 1s: new mpv child drag-ready sooner (v2.0.27)
         if (tick % 2 == 0) EnsureChromeGhost();
+        if (tick % 10 == 0) CheckAudioDeviceHotplug();  // 5s (v2.0.32)
         RefreshUi();
         if (g_fullscreen && g_set.barAutoHide && g_barVisible &&
             !g_menuOpen && !g_settingsOpen &&
@@ -14269,7 +14657,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.31", std::wstring(kAppVersion) == L"2.0.31",
+    all &= check("version is 2.0.32", std::wstring(kAppVersion) == L"2.0.32",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -14283,6 +14671,8 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.brightness = 20; g_set.contrast = -10; g_set.saturation = 15;
         g_set.gamma = 7; g_set.flipH = true; g_set.deinterlace = true;
         g_set.toneMapping = 2; g_set.eqPreset = 3; g_set.channelMix = 1;
+        g_set.audioDevice = "wasapi/{11111111-2222-3333-4444-555555555555}";
+        g_set.audioDeviceLabel = L"테스트 스피커";
         g_set.loudnorm = false; g_set.audioDelayMs = 300;
         g_set.subAutoLoad = false; g_set.subFontSize = 70; g_set.subPos = 90;
         g_set.subColor = 1; g_set.subDelayMs = 250;
@@ -14314,7 +14704,11 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.saturation == 15 && g_set.gamma == 7 &&
                      g_set.flipH && !g_set.flipV && g_set.deinterlace &&
                      g_set.toneMapping == 2 && g_set.eqPreset == 3 &&
-                     g_set.channelMix == 1 && !g_set.loudnorm &&
+                     g_set.channelMix == 1 &&
+                     g_set.audioDevice ==
+                         "wasapi/{11111111-2222-3333-4444-555555555555}" &&
+                     g_set.audioDeviceLabel == L"테스트 스피커" &&
+                     !g_set.loudnorm &&
                      g_set.audioDelayMs == 300 && !g_set.subAutoLoad &&
                      g_set.subFontSize == 70 && g_set.subPos == 90 &&
                      g_set.subColor == 1 && g_set.subDelayMs == 250 &&
@@ -15675,6 +16069,9 @@ static int RunSelfTest(const std::wstring& file) {
                 checked(ID_REPEAT_BASE + 2) && checked(ID_ASPECT_BASE + 1) &&
                 checked(ID_ROTATE_BASE + 1) &&
                 !findText(L"소리 출력") && !findText(L"크롬에서 소리") &&
+                findText(L"오디오 출력장치") &&
+                findId(ID_AUDIO_DEVICE_BASE) &&
+                checked(ID_AUDIO_DEVICE_BASE) &&
                 checked(ID_MENU_CC_TOGGLE) &&
                 checked(ID_MENU_CAPTION_TOGGLE) &&
                 !checked(ID_MENU_SUB_OFF) &&
@@ -16331,9 +16728,9 @@ static int RunSelfTest(const std::wstring& file) {
         bool themePreviewOk = false, themeCancelOk = false,
              themeConfirmOk = false;
         if (created) {
-            // No sound-output option in any settings tab (v2.0.30):
-            // enumerate every child control text (all tabs exist,
-            // hidden ones included) and require the labels absent.
+            // No Chrome/player sound-routing option in any
+            // settings tab (v2.0.30), but the 오디오 출력장치
+            // device combo exists on the 소리 tab (v2.0.32).
             {
                 std::vector<std::wstring> texts;
                 EnumChildWindows(dlg, [](HWND c, LPARAM lp) -> BOOL {
@@ -16343,11 +16740,18 @@ static int RunSelfTest(const std::wstring& file) {
                         ((std::vector<std::wstring>*)lp)->push_back(buf);
                     return TRUE;
                 }, (LPARAM)&texts);
-                noSoundUi = !texts.empty();
-                for (auto& t : texts)
+                noSoundUi = !texts.empty() && g_ctl.audioDevice &&
+                            SendMessageW(g_ctl.audioDevice,
+                                         CB_GETCOUNT, 0, 0) >= 1;
+                bool deviceLabel = false;
+                for (auto& t : texts) {
                     if (t.find(L"소리 출력") != std::wstring::npos ||
                         t.find(L"크롬에서 소리") != std::wstring::npos)
                         noSoundUi = false;
+                    if (t.find(L"오디오 출력장치") != std::wstring::npos)
+                        deviceLabel = true;
+                }
+                noSoundUi = noSoundUi && deviceLabel;
             }
             ShowSettingsTab(2);  // 영상
             bool videoShown = visibleBit(g_ctl.bright) &&
@@ -17368,7 +17772,7 @@ static int RunSelfTest(const std::wstring& file) {
                  dragOk ? 1 : 0, dblDragOk ? 1 : 0, fsDragOk ? 1 : 0,
                  editorOk ? 1 : 0, editorDetail.c_str(),
                  iconDetail.c_str());
-        all &= check("editor/sync/drag/slider/icon sets (v2.0.31)",
+        all &= check("editor/sync/drag/slider/icon sets (v2.0.32)",
                      unitOk && iconOk && ghostOk && clickOk && invalOk &&
                          dragOk && dblDragOk && fsDragOk && editorOk,
                      b27);
@@ -17496,6 +17900,219 @@ static int RunSelfTest(const std::wstring& file) {
         RemoveDirectoryW(dir.c_str());
         all &= check("edited save name movie.smi + overwrite ask (v2.0.28)",
                      saveOk && askOk, WideToUtf8(saved));
+    }
+    {
+        // v2.0.32: 오디오 출력장치 선택 + maximize/restore video fit.
+        g_set = Settings();
+        SaveSettings();
+        // --- device enumeration (real system devices via mpv) ---
+        std::vector<AudioDevice> devs = ListAudioDevices();
+        bool enumOk = !devs.empty() && devs[0].name == "auto" &&
+                      !devs[0].label.empty() &&
+                      devs[0].label != L"기본";
+        std::string devDetail;
+        int wasapiCount = 0, defaultCount = 0;
+        std::string firstWasapi;
+        for (auto& d : devs) {
+            devDetail += d.name + "=" + WideToUtf8(d.label) + " | ";
+            if (d.name.rfind("wasapi/", 0) == 0) {
+                wasapiCount++;
+                if (firstWasapi.empty()) firstWasapi = d.name;
+                enumOk = enumOk && !d.desc.empty();
+            }
+            if (d.isDefault) defaultCount++;
+        }
+        // --- select a real device: mpv property + save/restore ---
+        bool selectOk = true, menuOk = true, settingsOk = true;
+        if (!firstWasapi.empty() && g_mpv.h) {
+            int idx = -1;
+            for (size_t i = 0; i < devs.size(); i++)
+                if (devs[i].name == firstWasapi) idx = (int)i;
+            SelectAudioDevice(devs[idx]);
+            selectOk = g_set.audioDevice == firstWasapi &&
+                       g_mpv.GetString("audio-device") == firstWasapi &&
+                       !g_audioDeviceMissing;
+            g_set = Settings();
+            LoadSettings();
+            selectOk = selectOk && g_set.audioDevice == firstWasapi &&
+                       !g_set.audioDeviceLabel.empty();
+            ApplyAudioDevice();
+            // Menu: device submenu lists it checked.
+            HMENU sm = BuildSoundMenu();
+            bool foundChecked = false;
+            std::function<void(HMENU)> walkM = [&](HMENU m) {
+                int n = GetMenuItemCount(m);
+                for (int i = 0; i < n; i++) {
+                    if ((int)GetMenuItemID(m, i) ==
+                            ID_AUDIO_DEVICE_BASE + idx &&
+                        (GetMenuState(m, i, MF_BYPOSITION) & MF_CHECKED))
+                        foundChecked = true;
+                    HMENU sub = GetSubMenu(m, i);
+                    if (sub) walkM(sub);
+                }
+            };
+            walkM(sm);
+            DestroyMenu(sm);
+            menuOk = foundChecked;
+            // Settings 소리 tab: combo shows it, 확인 to auto applies.
+            HWND dlg = CreateSettingsWindow(nullptr, 3, false);
+            settingsOk = dlg && g_ctl.audioDevice &&
+                         SendMessageW(g_ctl.audioDevice, CB_GETCOUNT,
+                                      0, 0) ==
+                             (LRESULT)ListAudioDevicesForUi().size() &&
+                         SendMessageW(g_ctl.audioDevice, CB_GETCURSEL,
+                                      0, 0) == idx;
+            if (dlg) {
+                SendMessageW(g_ctl.audioDevice, CB_SETCURSEL, 0, 0);
+                SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+                settingsOk = settingsOk &&
+                             g_set.audioDevice == "auto" &&
+                             g_mpv.GetString("audio-device") == "auto";
+            }
+        }
+        // --- missing device: fallback to default + shown ---
+        g_set.audioDevice =
+            "wasapi/{00000000-0000-0000-0000-000000000000}";
+        g_set.audioDeviceLabel = L"없는 테스트 장치";
+        SaveSettings();
+        bool fallbackOk = !ApplyAudioDevice() && g_audioDeviceMissing &&
+                          (!g_mpv.h ||
+                           g_mpv.GetString("audio-device") == "auto");
+        {
+            std::vector<AudioDevice> ui = ListAudioDevicesForUi();
+            fallbackOk = fallbackOk && !ui.empty() && ui.back().missing &&
+                         ui.back().label.find(L"연결 안 됨") !=
+                             std::wstring::npos &&
+                         ui.back().label.find(L"없는 테스트 장치") !=
+                             std::wstring::npos;
+        }
+        g_set = Settings();
+        SaveSettings();
+        ApplyAudioDevice();
+        fallbackOk = fallbackOk && !g_audioDeviceMissing;
+        char ab2[1024];
+        snprintf(ab2, sizeof ab2,
+                 "devs=%zu wasapi=%d default=%d select=%d menu=%d "
+                 "settings=%d fallback=%d [%s]",
+                 devs.size(), wasapiCount, defaultCount,
+                 selectOk ? 1 : 0, menuOk ? 1 : 0,
+                 settingsOk ? 1 : 0, fallbackOk ? 1 : 0,
+                 devDetail.c_str());
+        all &= check("audio output device list/select/save/fallback "
+                     "(v2.0.32)",
+                     enumOk && selectOk && menuOk && settingsOk &&
+                         fallbackOk,
+                     ab2);
+
+        // --- maximize/restore/resize/fullscreen video fit ---
+        // Real MainProc window + a fake mpv render child inside
+        // g_video. Sizes are read immediately after each size
+        // change returns (no message pump): the video area and
+        // the render child must already match the client area
+        // exactly, with no intermediate smaller size.
+        INITCOMMONCONTROLSEX icc2{sizeof(icc2), ICC_BAR_CLASSES};
+        InitCommonControlsEx(&icc2);
+        static bool mainReg = false;
+        if (!mainReg) {
+            mainReg = true;
+            WNDCLASSW wc{};
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = MainProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"EasyPlayerMain";
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+            RegisterClassW(&wc);
+        }
+        HWND prevMain2 = g_main, prevVideo = g_video;
+        HWND prevBtns[] = {g_btnPlay, g_btnSpeed, g_btnCc, g_btnMute,
+                           g_btnUpdate, g_btnCaption, g_seek, g_vol,
+                           g_status, g_time, g_musicLabel, g_tooltip};
+        int prevDpi = g_dpi;
+        bool prevFs = g_fullscreen, prevBar = g_barVisible;
+        bool prevMini = g_miniMode, prevMiniBar = g_miniBarShown;
+        g_miniMode = false;
+        g_miniBarShown = false;
+        g_barVisible = true;
+        g_fullscreen = false;
+        HWND main2 = CreateWindowExW(
+            0, L"EasyPlayerMain", L"EasyPlayer",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 50, 50, 1100, 720,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        bool resizeOk = main2 != nullptr && g_video != nullptr;
+        std::string resizeDetail;
+        HWND fakeMpv = nullptr;
+        if (resizeOk) {
+            fakeMpv = CreateWindowExW(
+                0, L"STATIC", L"",
+                WS_CHILD | WS_VISIBLE | SS_BLACKRECT, 0, 0, 100, 100,
+                g_video, nullptr, GetModuleHandleW(nullptr), nullptr);
+            auto measure = [&](const char* what, bool fs) {
+                RECT client{}, vr{}, cr{};
+                GetClientRect(main2, &client);
+                GetWindowRect(g_video, &vr);
+                GetWindowRect(fakeMpv, &cr);
+                int wantH = fs ? (int)client.bottom
+                               : (int)client.bottom - BarH();
+                bool ok = vr.right - vr.left == client.right &&
+                          vr.bottom - vr.top == wantH &&
+                          cr.left == vr.left && cr.top == vr.top &&
+                          cr.right == vr.right &&
+                          cr.bottom == vr.bottom;
+                char mb2[192];
+                snprintf(mb2, sizeof mb2,
+                         "%s client=%ldx%ld video=%ldx%ld "
+                         "child=%ldx%ld ok=%d; ",
+                         what, client.right, client.bottom,
+                         vr.right - vr.left, vr.bottom - vr.top,
+                         cr.right - cr.left, cr.bottom - cr.top,
+                         ok ? 1 : 0);
+                resizeDetail += mb2;
+                return ok;
+            };
+            ShowWindow(main2, SW_SHOWNOACTIVATE);
+            Layout();
+            resizeOk = measure("show", false) && resizeOk;
+            ShowWindow(main2, SW_MAXIMIZE);
+            resizeOk = measure("maximize", false) && resizeOk;
+            ShowWindow(main2, SW_RESTORE);
+            resizeOk = measure("restore", false) && resizeOk;
+            SetWindowPos(main2, nullptr, 50, 50, 1280, 800,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            resizeOk = measure("drag1280", false) && resizeOk;
+            SetWindowPos(main2, nullptr, 50, 50, 900, 600,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            resizeOk = measure("drag900", false) && resizeOk;
+            SetFullscreen(true);
+            resizeOk = measure("fullscreen", true) && resizeOk;
+            SetFullscreen(false);
+            resizeOk = measure("fs-restore", false) && resizeOk;
+            resizeOk = resizeOk && g_dwmTransitionsDisabled;
+            // Destroy without MainProc WM_DESTROY (it would shut
+            // down the selftest mpv / delete the instance file).
+            SetWindowLongPtrW(main2, GWLP_WNDPROC,
+                              (LONG_PTR)DefWindowProcW);
+            DestroyWindow(main2);
+        }
+        g_main = prevMain2;
+        g_video = prevVideo;
+        g_btnPlay = prevBtns[0]; g_btnSpeed = prevBtns[1];
+        g_btnCc = prevBtns[2]; g_btnMute = prevBtns[3];
+        g_btnUpdate = prevBtns[4]; g_btnCaption = prevBtns[5];
+        g_seek = prevBtns[6]; g_vol = prevBtns[7];
+        g_status = prevBtns[8]; g_time = prevBtns[9];
+        g_musicLabel = prevBtns[10]; g_tooltip = prevBtns[11];
+        g_dpi = prevDpi;
+        g_fullscreen = prevFs;
+        g_barVisible = prevBar;
+        g_miniMode = prevMini;
+        g_miniBarShown = prevMiniBar;
+        g_set = Settings();
+        SaveSettings();
+        if (g_mpv.h) ApplyMpvSettings();
+        all &= check("maximize/restore/resize/fullscreen video fit "
+                     "immediately (v2.0.32)",
+                     resizeOk, resizeDetail);
     }
     // update check against a fake local manifest
     {
