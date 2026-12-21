@@ -63,7 +63,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.32";
+static const wchar_t* kAppVersion = L"2.0.33";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -395,7 +395,7 @@ typedef void (*PFN_mpv_terminate_destroy)(mpv_handle*);
 typedef const char* (*PFN_mpv_error_string)(int);
 enum { MPV_FORMAT_STRING = 1, MPV_FORMAT_FLAG = 3, MPV_FORMAT_DOUBLE = 5,
        MPV_FORMAT_NODE = 6, MPV_FORMAT_NODE_ARRAY = 7,
-       MPV_FORMAT_NODE_MAP = 8 };
+       MPV_FORMAT_NODE_MAP = 8, MPV_FORMAT_BYTE_ARRAY = 9 };
 // mpv_node (client.h): audio-device-list is a node array of
 // {name, description} maps (v2.0.32, measured on the shipped DLL).
 struct mpv_node;
@@ -404,6 +404,10 @@ struct mpv_node_list {
     mpv_node* values;
     char** keys;  // only for MPV_FORMAT_NODE_MAP
 };
+struct mpv_byte_array {
+    void* data;
+    size_t size;
+};
 struct mpv_node {
     union {
         char* string;
@@ -411,11 +415,12 @@ struct mpv_node {
         long long int64;
         double double_;
         mpv_node_list* list;
-        void* ba;
+        mpv_byte_array* ba;
     } u;
     int format;
 };
 typedef void (*PFN_mpv_free_node_contents)(mpv_node*);
+typedef int (*PFN_mpv_command_node)(mpv_handle*, mpv_node*, mpv_node*);
 
 struct Mpv {
     HMODULE dll = nullptr;
@@ -432,6 +437,7 @@ struct Mpv {
     PFN_mpv_terminate_destroy destroy = nullptr;
     PFN_mpv_error_string error_string = nullptr;
     PFN_mpv_free_node_contents free_node_contents = nullptr;
+    PFN_mpv_command_node command_node = nullptr;  // screenshot-raw (v2.0.33)
 
     bool LoadDll(std::wstring& err) {
         std::wstring path = ExeDir() + L"\\libmpv-2.dll";
@@ -451,6 +457,8 @@ struct Mpv {
         error_string = (PFN_mpv_error_string)get("mpv_error_string");
         free_node_contents =
             (PFN_mpv_free_node_contents)get("mpv_free_node_contents");
+        command_node =
+            (PFN_mpv_command_node)get("mpv_command_node");
         if (!create || !initialize || !set_option || !set_prop || !get_prop ||
             !get_prop_string || !mpv_free_fn || !command || !wait_event || !destroy) {
             err = L"libmpv-2.dll에서 필요한 함수를 찾을 수 없음";
@@ -2271,6 +2279,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_WHISPER (WM_APP + 9)       // whisper generation progress/done
 #define WM_APP_BATCH (WM_APP + 10)        // batch subtitle translation progress/done
 #define WM_APP_CLIP_DONE (WM_APP + 12)    // A-B clip save done (note string)
+#define WM_APP_RESTORE_OVERLAY_HIDE (WM_APP + 13)  // v2.0.33 restore overlay
 
 // ---- modeless progress windows (v2.0.18) ----
 // BUG (user 2026-12-21 "추출중에 다른거 조작이 안되면 안되지", still
@@ -5804,6 +5813,357 @@ static bool UpdateButtonVisible() {
            g_update.state == "installing";
 }
 
+
+// v2.0.33 (user: maximize is fine, but on restore the video
+// width starts slightly small and then spreads): the geometry is
+// already final inside the WM_SIZE handler (measured: a single
+// WM_SIZE, video area and mpv child exactly client-minus-bar),
+// and mpv's own frame is letterboxed correctly -- but mpv's VO
+// presents a frame at the new size only 1-2 vsync later
+// (measured osd-width/height lag 18-31ms while playing, 4-15ms
+// paused). Until then DWM stretches the old maximized swapchain
+// buffer into the restored child window, so the video keeps the
+// maximized letterbox fraction (narrower than the restored one
+// on a wide maximized area) and spreads to the final width when
+// mpv presents. Fix: before a restore is applied (SC_RESTORE),
+// grab the current frame (mpv screenshot-raw "subtitles"; its
+// dimensions already follow aspect override/rotation), pre-scale
+// it to the restored video rect, and show it in a
+// mouse-transparent overlay child over the mpv window in the
+// same WM_SIZE handling, so the first composed restored frame
+// already has the final video width. The overlay hides once
+// mpv's osd size matches the restored area and two DWM
+// compositions have passed (600ms timeout fallback).
+// Drag-restore has no SC_RESTORE, so WM_SIZE grabs then instead.
+// Any failure (no video, screenshot error) restores as before.
+static HWND g_restoreOverlay = nullptr;
+static HBITMAP g_overlayBmp = nullptr;  // pending or active
+static int g_overlayBmpW = 0, g_overlayBmpH = 0;
+static int g_overlayAreaW = 0, g_overlayAreaH = 0;  // target area
+static RECT g_overlayVideoRect{};  // in g_video coordinates
+static bool g_overlayPending = false;
+static bool g_overlayActive = false;
+static bool g_wasZoomed = false;
+static std::atomic<int> g_overlayGen{0};
+static std::atomic<bool> g_overlayStop{false};
+
+// Letterboxed video rect inside an area, matching mpv's own
+// rounding (measured: 1280x720 in 884x467 -> x=27 w=830;
+// in 1024x651 -> y=37 h=576). fill = aspectMode 3 (stretch).
+static RECT VideoRectInArea(int areaW, int areaH, int imgW, int imgH,
+                            bool fill) {
+    RECT r{0, 0, areaW, areaH};
+    if (fill || areaW <= 0 || areaH <= 0 || imgW <= 0 || imgH <= 0)
+        return r;
+    double scale = std::min((double)areaW / imgW, (double)areaH / imgH);
+    int w = std::clamp((int)llround(imgW * scale), 1, areaW);
+    int h = std::clamp((int)llround(imgH * scale), 1, areaH);
+    r.left = (areaW - w) / 2;
+    r.top = (areaH - h) / 2;
+    r.right = r.left + w;
+    r.bottom = r.top + h;
+    return r;
+}
+static LRESULT CALLBACK RestoreOverlayProc(HWND hwnd, UINT msg, WPARAM wp,
+                                           LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;  // clicks/drag pass to the video below
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (g_overlayBmp) {
+            HDC mem = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(mem, g_overlayBmp);
+            BitBlt(dc, 0, 0, g_overlayBmpW, g_overlayBmpH, mem, 0, 0,
+                   SRCCOPY);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static bool EnsureRestoreOverlayWindow() {
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay)) return true;
+    if (!g_video) return false;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = RestoreOverlayProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"EasyPlayerRestoreOverlay";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        if (!RegisterClassW(&wc) &&
+            GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return false;
+        registered = true;
+    }
+    g_restoreOverlay = CreateWindowExW(
+        0, L"EasyPlayerRestoreOverlay", L"",
+        WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_video, nullptr,
+        GetModuleHandleW(nullptr), nullptr);
+    return g_restoreOverlay != nullptr;
+}
+static void HideRestoreOverlay() {
+    g_overlayGen++;
+    g_overlayActive = false;
+    g_overlayPending = false;
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay))
+        ShowWindow(g_restoreOverlay, SW_HIDE);
+    if (g_overlayBmp) {
+        DeleteObject(g_overlayBmp);
+        g_overlayBmp = nullptr;
+    }
+    g_overlayBmpW = g_overlayBmpH = 0;
+}
+static void DestroyRestoreOverlay() {
+    g_overlayStop = true;
+    HideRestoreOverlay();
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay))
+        DestroyWindow(g_restoreOverlay);
+    g_restoreOverlay = nullptr;
+}
+// Pre-scale the screenshot (bgr0/bgra, top-down) to the video
+// rect size. Two-step when shrinking a lot: COLORONCOLOR to at
+// most 2x the destination first (measured 4K->1043px: HALFTONE
+// alone 18ms, COLORONCOLOR 0.4ms), then HALFTONE.
+static HBITMAP ScaleScreenshotToBitmap(const unsigned char* data,
+                                       int stride, int srcW, int srcH,
+                                       int dstW, int dstH) {
+    HDC dc = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(dc);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = dstW;
+    bi.bmiHeader.biHeight = -dstH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits,
+                                   nullptr, 0);
+    if (!bmp) {
+        DeleteDC(mem);
+        ReleaseDC(nullptr, dc);
+        return nullptr;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BITMAPINFO sbi{};
+    sbi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    sbi.bmiHeader.biWidth = srcW;
+    sbi.bmiHeader.biHeight = -srcH;
+    sbi.bmiHeader.biPlanes = 1;
+    sbi.bmiHeader.biBitCount = 32;
+    sbi.bmiHeader.biCompression = BI_RGB;
+    // mpv stride may exceed srcW*4; StretchDIBits needs a packed
+    // source, so repack when padded.
+    std::vector<unsigned char> packed;
+    const unsigned char* src = data;
+    if (stride != srcW * 4) {
+        packed.resize((size_t)srcW * srcH * 4);
+        for (int y = 0; y < srcH; y++)
+            memcpy(packed.data() + (size_t)y * srcW * 4,
+                   data + (size_t)y * stride, (size_t)srcW * 4);
+        src = packed.data();
+    }
+    int midW = std::min(srcW, dstW * 2);
+    int midH = std::min(srcH, dstH * 2);
+    if (midW < srcW || midH < srcH) {
+        HDC midDc = CreateCompatibleDC(dc);
+        BITMAPINFO mbi = bi;
+        mbi.bmiHeader.biWidth = midW;
+        mbi.bmiHeader.biHeight = -midH;
+        void* midBits = nullptr;
+        HBITMAP midBmp = CreateDIBSection(midDc, &mbi, DIB_RGB_COLORS,
+                                          &midBits, nullptr, 0);
+        if (midBmp) {
+            HGDIOBJ midOld = SelectObject(midDc, midBmp);
+            SetStretchBltMode(midDc, COLORONCOLOR);
+            StretchDIBits(midDc, 0, 0, midW, midH, 0, 0, srcW, srcH,
+                          src, &sbi, DIB_RGB_COLORS, SRCCOPY);
+            SetStretchBltMode(mem, HALFTONE);
+            SetBrushOrgEx(mem, 0, 0, nullptr);
+            StretchBlt(mem, 0, 0, dstW, dstH, midDc, 0, 0, midW, midH,
+                       SRCCOPY);
+            SelectObject(midDc, midOld);
+            DeleteObject(midBmp);
+            DeleteDC(midDc);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+            ReleaseDC(nullptr, dc);
+            return bmp;
+        }
+        DeleteDC(midDc);
+    }
+    SetStretchBltMode(mem, HALFTONE);
+    SetBrushOrgEx(mem, 0, 0, nullptr);
+    StretchDIBits(mem, 0, 0, dstW, dstH, 0, 0, srcW, srcH, src, &sbi,
+                  DIB_RGB_COLORS, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, dc);
+    return bmp;
+}
+// Grab the current frame and pre-render it for the restored
+// area. Returns false (restore proceeds without overlay) when
+// there is no video or the screenshot fails.
+static bool PrepareRestoreOverlay(int areaW, int areaH) {
+    if (areaW <= 0 || areaH <= 0 || !g_mpv.h || !g_mpv.command_node ||
+        !g_mpv.free_node_contents)
+        return false;
+    if (g_mpv.GetDouble("dwidth", 0) <= 0 ||
+        g_mpv.GetDouble("dheight", 0) <= 0)
+        return false;  // idle / audio only: nothing to spread
+    mpv_node args[2]{};
+    args[0].format = MPV_FORMAT_STRING;
+    args[0].u.string = (char*)"screenshot-raw";
+    args[1].format = MPV_FORMAT_STRING;
+    args[1].u.string = (char*)"subtitles";
+    mpv_node_list list{2, args, nullptr};
+    mpv_node cmd{};
+    cmd.format = MPV_FORMAT_NODE_ARRAY;
+    cmd.u.list = &list;
+    mpv_node result{};
+    if (g_mpv.command_node(g_mpv.h, &cmd, &result) < 0) return false;
+    long long imgW = 0, imgH = 0, stride = 0;
+    std::string fmt;
+    const unsigned char* data = nullptr;
+    size_t dataSize = 0;
+    if (result.format == MPV_FORMAT_NODE_MAP && result.u.list) {
+        for (int i = 0; i < result.u.list->num; i++) {
+            const char* k = result.u.list->keys[i];
+            mpv_node& v = result.u.list->values[i];
+            if (!strcmp(k, "w")) imgW = v.u.int64;
+            else if (!strcmp(k, "h")) imgH = v.u.int64;
+            else if (!strcmp(k, "stride")) stride = v.u.int64;
+            else if (!strcmp(k, "format"))
+                fmt = v.u.string ? v.u.string : "";
+            else if (!strcmp(k, "data") &&
+                     v.format == MPV_FORMAT_BYTE_ARRAY && v.u.ba) {
+                data = (const unsigned char*)v.u.ba->data;
+                dataSize = v.u.ba->size;
+            }
+        }
+    }
+    bool ok = data && imgW > 0 && imgH > 0 && stride >= imgW * 4 &&
+              dataSize >= (size_t)stride * (size_t)imgH &&
+              (fmt == "bgr0" || fmt == "bgra");
+    HBITMAP bmp = nullptr;
+    RECT vr{};
+    if (ok) {
+        vr = VideoRectInArea(areaW, areaH, (int)imgW, (int)imgH,
+                             g_set.aspectMode == 3);
+        bmp = ScaleScreenshotToBitmap(data, (int)stride, (int)imgW,
+                                      (int)imgH, vr.right - vr.left,
+                                      vr.bottom - vr.top);
+        ok = bmp != nullptr;
+    }
+    g_mpv.free_node_contents(&result);
+    if (!ok) return false;
+    if (g_overlayBmp) DeleteObject(g_overlayBmp);
+    g_overlayBmp = bmp;
+    g_overlayBmpW = vr.right - vr.left;
+    g_overlayBmpH = vr.bottom - vr.top;
+    g_overlayAreaW = areaW;
+    g_overlayAreaH = areaH;
+    g_overlayVideoRect = vr;
+    g_overlayPending = true;
+    return true;
+}
+// Show the prepared overlay over the mpv window at the final
+// video rect and start the hide watcher. Grabs fresh when the
+// pending snapshot was prepared for a different area (e.g.
+// drag-restore, or DPI changed across monitors).
+static bool ActivateRestoreOverlay(int areaW, int areaH) {
+    if (!EnsureRestoreOverlayWindow()) return false;
+    if (!g_overlayPending || g_overlayAreaW != areaW ||
+        g_overlayAreaH != areaH) {
+        g_overlayPending = false;
+        if (!PrepareRestoreOverlay(areaW, areaH)) return false;
+    }
+    g_overlayPending = false;
+    g_overlayActive = true;
+    int gen = ++g_overlayGen;
+    SetWindowPos(g_restoreOverlay, HWND_TOP, g_overlayVideoRect.left,
+                 g_overlayVideoRect.top,
+                 g_overlayVideoRect.right - g_overlayVideoRect.left,
+                 g_overlayVideoRect.bottom - g_overlayVideoRect.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateWindow(g_restoreOverlay);  // paint before DWM composes
+    HWND main = g_main;
+    std::thread([gen, areaW, areaH, main]() {
+        // Hide once mpv presents at the restored size: osd size
+        // matches the area, then two compositions so the correct
+        // mpv frame is on screen before the overlay goes away.
+        // Deadline, not iteration count: Sleep(1) rounds up to
+        // the ~15.6ms timer granularity, so 600 iterations
+        // would keep the overlay up for ~9s when osd never
+        // matches (measured in selftest).
+        long long deadline = NowMs() + 600;
+        while (!g_overlayStop && NowMs() < deadline) {
+            if (gen != g_overlayGen) return;
+            if ((int)g_mpv.GetDouble("osd-width", 0) == areaW &&
+                (int)g_mpv.GetDouble("osd-height", 0) == areaH)
+                break;
+            Sleep(1);
+        }
+        using DwmFlushFn = HRESULT(WINAPI*)();
+        static DwmFlushFn flush = []() -> DwmFlushFn {
+            HMODULE m = LoadLibraryW(L"dwmapi.dll");
+            return m ? (DwmFlushFn)GetProcAddress(m, "DwmFlush")
+                     : nullptr;
+        }();
+        if (flush) {
+            flush();
+            flush();
+        }
+        if (!g_overlayStop && main && IsWindow(main))
+            PostMessageW(main, WM_APP_RESTORE_OVERLAY_HIDE, gen, 0);
+    }).detach();
+    return true;
+}
+// Called from Layout: an active overlay only matches the area it
+// was prepared for; any other layout (resize drag, bar toggle)
+// ends it instead of showing a wrong-sized frozen frame.
+static void RestoreOverlayLayoutSync(int w, int videoH) {
+    if (!g_overlayActive) return;
+    if (w != g_overlayAreaW || videoH != g_overlayAreaH) {
+        HideRestoreOverlay();
+        return;
+    }
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay))
+        SetWindowPos(g_restoreOverlay, HWND_TOP, g_overlayVideoRect.left,
+                     g_overlayVideoRect.top,
+                     g_overlayVideoRect.right - g_overlayVideoRect.left,
+                     g_overlayVideoRect.bottom - g_overlayVideoRect.top,
+                     SWP_NOACTIVATE);
+}
+// Restored video-area size predicted from the normal placement,
+// for grabbing the snapshot before SC_RESTORE is applied.
+static bool PredictRestoreArea(int& areaW, int& areaH) {
+    if (!g_main) return false;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (!GetWindowPlacement(g_main, &wp)) return false;
+    int outerW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    int outerH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    RECT r{0, 0, 1000, 1000};
+    DWORD style = (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE);
+    DWORD exStyle = (DWORD)GetWindowLongPtrW(g_main, GWL_EXSTYLE);
+    if (!AdjustWindowRectExForDpi(&r, style, FALSE, exStyle, g_dpi))
+        return false;
+    int clientW = outerW - ((r.right - r.left) - 1000);
+    int clientH = outerH - ((r.bottom - r.top) - 1000);
+    areaW = clientW;
+    areaH = clientH - (BarShown() ? BarH() : 0);
+    return areaW > 0 && areaH > 0;
+}
+
 // v2.0.32 (user: on maximize/restore the video first became a
 // smaller size, then fitted the window): the old Layout moved
 // ~20 children one by one with MoveWindow(..., TRUE), each
@@ -5904,7 +6264,7 @@ static void Layout() {
         std::vector<HWND> kids;
         for (HWND c = GetWindow(g_video, GW_CHILD); c;
              c = GetWindow(c, GW_HWNDNEXT))
-            kids.push_back(c);
+            if (c != g_restoreOverlay) kids.push_back(c);
         if (!kids.empty()) {
             HDWP hdwp = BeginDeferWindowPos((int)kids.size());
             bool ok = hdwp != nullptr;
@@ -5921,6 +6281,7 @@ static void Layout() {
                     MoveWindow(c, 0, 0, w, videoH, FALSE);
         }
     }
+    RestoreOverlayLayoutSync(w, videoH);
     if (g_musicLabel)
         SetWindowPos(g_musicLabel, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -13821,6 +14182,7 @@ static void SubclassVideoChildren() {
             (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
     }
     EnumChildWindows(g_video, [](HWND c, LPARAM) -> BOOL {
+        if (c == g_restoreOverlay) return TRUE;  // v2.0.33 overlay
         if (!g_subclassed.count(c)) {
             g_subclassed[c] =
                 (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)VideoProc);
@@ -14143,11 +14505,29 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout();
         return 0;
     }
-    case WM_SIZE:
+    case WM_SIZE: {
         Layout();
+        // v2.0.33: maximized -> restored transition. Show the
+        // pre-grabbed frame at the final video rect until mpv
+        // presents at the restored size (see overlay section).
+        bool zoomed = IsZoomed(hwnd);
+        if (wp != SIZE_MINIMIZED && !IsIconic(hwnd)) {
+            if (g_wasZoomed && !zoomed && !g_fullscreen) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                int areaH = std::max(
+                    0L, rc.bottom - (BarShown() ? BarH() : 0));
+                ActivateRestoreOverlay(rc.right, areaH);
+            }
+            g_wasZoomed = zoomed;
+        }
         if (g_playlistWnd && IsWindowVisible(g_playlistWnd) && g_dockSide &&
             !g_fullscreen && !IsZoomed(hwnd) && !IsIconic(hwnd))
             DockPlaylistToMain();
+        return 0;
+    }
+    case WM_APP_RESTORE_OVERLAY_HIDE:
+        if ((int)wp == g_overlayGen) HideRestoreOverlay();
         return 0;
     case WM_MOVE:
         if (g_playlistWnd && IsWindowVisible(g_playlistWnd) && g_dockSide &&
@@ -14544,6 +14924,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SYSCOMMAND:
+        // v2.0.33: grab the restore overlay frame before the
+        // restore is applied, so it can be shown in the same
+        // WM_SIZE handling with the final video width.
+        if ((wp & 0xFFF0) == SC_RESTORE && IsZoomed(hwnd) &&
+            !IsIconic(hwnd) && !g_fullscreen) {
+            int areaW = 0, areaH = 0;
+            if (PredictRestoreArea(areaW, areaH))
+                PrepareRestoreOverlay(areaW, areaH);
+        }
         if ((wp & 0xFFF0) == SC_MINIMIZE && g_set.trayMinimize &&
             !g_fullscreen) {
             if (AddTrayIcon()) {
@@ -14598,6 +14987,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY: {
+        DestroyRestoreOverlay();
         g_running = false;
         if (g_settingsWnd && IsWindow(g_settingsWnd))
             DestroyWindow(g_settingsWnd);
@@ -14657,7 +15047,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.32", std::wstring(kAppVersion) == L"2.0.32",
+    all &= check("version is 2.0.33", std::wstring(kAppVersion) == L"2.0.33",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18088,6 +18478,168 @@ static int RunSelfTest(const std::wstring& file) {
             SetFullscreen(false);
             resizeOk = measure("fs-restore", false) && resizeOk;
             resizeOk = resizeOk && g_dwmTransitionsDisabled;
+            // v2.0.33 restore overlay: letterbox math matches
+            // mpv's own rounding (measured screenshot bboxes),
+            // a prepared frame shows at the exact final video
+            // rect, Layout does not resize/subclass it, and it
+            // hides cleanly. (Real screenshot grab needs a VO;
+            // selftest mpv is vo=null, so Prepare must fail soft.)
+            {
+                RECT a = VideoRectInArea(884, 467, 1280, 720, false);
+                RECT b = VideoRectInArea(1024, 651, 1280, 720, false);
+                RECT c = VideoRectInArea(600, 800, 1280, 720, false);
+                RECT d = VideoRectInArea(884, 467, 1280, 720, true);
+                bool mathOk =
+                    a.left == 27 && a.top == 0 && a.right == 857 &&
+                    a.bottom == 467 && b.left == 0 && b.top == 37 &&
+                    b.right == 1024 && b.bottom == 613 &&
+                    c.left == 0 && c.top == 231 && c.right == 600 &&
+                    c.bottom == 569 && d.left == 0 && d.top == 0 &&
+                    d.right == 884 && d.bottom == 467;
+                bool prepSoftFail = !PrepareRestoreOverlay(884, 467);
+                if (!prepSoftFail) HideRestoreOverlay();
+                // Fake prepared frame at the restored size.
+                RECT client{};
+                GetClientRect(main2, &client);
+                int areaW = client.right;
+                int areaH = client.bottom - BarH();
+                RECT vr = VideoRectInArea(areaW, areaH, 1280, 720,
+                                          false);
+                HDC dc = GetDC(nullptr);
+                HDC mem = CreateCompatibleDC(dc);
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = vr.right - vr.left;
+                bi.bmiHeader.biHeight = -(vr.bottom - vr.top);
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                void* bits = nullptr;
+                g_overlayBmp = CreateDIBSection(
+                    mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                DeleteDC(mem);
+                ReleaseDC(nullptr, dc);
+                g_overlayBmpW = vr.right - vr.left;
+                g_overlayBmpH = vr.bottom - vr.top;
+                g_overlayAreaW = areaW;
+                g_overlayAreaH = areaH;
+                g_overlayVideoRect = vr;
+                g_overlayPending = g_overlayBmp != nullptr;
+                bool shown = ActivateRestoreOverlay(areaW, areaH);
+                RECT orc{};
+                if (g_restoreOverlay)
+                    GetWindowRect(g_restoreOverlay, &orc);
+                RECT vrc{};
+                GetWindowRect(g_video, &vrc);
+                bool rectOk =
+                    shown && g_restoreOverlay &&
+                    (GetWindowLongPtrW(g_restoreOverlay, GWL_STYLE) &
+                     WS_VISIBLE) &&
+                    orc.left - vrc.left == vr.left &&
+                    orc.top - vrc.top == vr.top &&
+                    orc.right - orc.left == vr.right - vr.left &&
+                    orc.bottom - orc.top == vr.bottom - vr.top;
+                Layout();  // must not resize the overlay to area
+                RECT orc2{};
+                if (g_restoreOverlay)
+                    GetWindowRect(g_restoreOverlay, &orc2);
+                bool layoutOk = orc2.left == orc.left &&
+                                orc2.top == orc.top &&
+                                orc2.right == orc.right &&
+                                orc2.bottom == orc2.bottom &&
+                                orc2.bottom == orc.bottom;
+                SubclassVideoChildren();
+                bool subclassOk =
+                    !g_subclassed.count(g_restoreOverlay);
+                HideRestoreOverlay();
+                bool hideOk = g_restoreOverlay &&
+                              !(GetWindowLongPtrW(g_restoreOverlay,
+                                                  GWL_STYLE) &
+                                WS_VISIBLE) &&
+                              !g_overlayActive && !g_overlayBmp;
+                char ob[256];
+                snprintf(ob, sizeof ob,
+                         "math=%d prepSoftFail=%d shown=%d rect=%d "
+                         "layout=%d subclass=%d hide=%d area=%dx%d "
+                         "vr=%ld,%ld-%ld,%ld",
+                         mathOk ? 1 : 0, prepSoftFail ? 1 : 0,
+                         shown ? 1 : 0, rectOk ? 1 : 0,
+                         layoutOk ? 1 : 0, subclassOk ? 1 : 0,
+                         hideOk ? 1 : 0, areaW, areaH, vr.left, vr.top,
+                         vr.right, vr.bottom);
+                all &= check("restore overlay final-width frame "
+                             "(v2.0.33)",
+                             mathOk && rectOk &&
+                                 layoutOk && subclassOk && hideOk,
+                             ob);
+                DestroyRestoreOverlay();
+                g_overlayStop = false;  // selftest only; app exits
+            }
+            // v2.0.33 integration: SC_MAXIMIZE -> SC_RESTORE on
+            // the real MainProc window must show the overlay at
+            // the final video rect right after restore returns,
+            // then hide it by itself (mpv osd match or timeout).
+            {
+                SendMessageW(main2, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+                bool maxOk = IsZoomed(main2) != 0;
+                SendMessageW(main2, WM_SYSCOMMAND, SC_RESTORE, 0);
+                bool restoredOk = !IsZoomed(main2);
+                RECT client{}, vrc{}, orc{};
+                GetClientRect(main2, &client);
+                GetWindowRect(g_video, &vrc);
+                bool overlayShown =
+                    g_restoreOverlay && g_overlayActive &&
+                    (GetWindowLongPtrW(g_restoreOverlay, GWL_STYLE) &
+                     WS_VISIBLE);
+                if (g_restoreOverlay)
+                    GetWindowRect(g_restoreOverlay, &orc);
+                int areaW = client.right;
+                int areaH = client.bottom - BarH();
+                bool rectOk =
+                    overlayShown && g_overlayAreaW == areaW &&
+                    g_overlayAreaH == areaH &&
+                    orc.left - vrc.left == g_overlayVideoRect.left &&
+                    orc.top - vrc.top == g_overlayVideoRect.top &&
+                    orc.right - orc.left ==
+                        g_overlayVideoRect.right -
+                            g_overlayVideoRect.left &&
+                    orc.bottom - orc.top ==
+                        g_overlayVideoRect.bottom -
+                            g_overlayVideoRect.top &&
+                    g_overlayBmpW == orc.right - orc.left &&
+                    g_overlayBmpH == orc.bottom - orc.top;
+                // Pump until the watcher hides it (<=2s).
+                long long deadline = NowMs() + 2000;
+                MSG msg;
+                while (g_overlayActive && NowMs() < deadline) {
+                    while (PeekMessageW(&msg, nullptr, 0, 0,
+                                        PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    Sleep(5);
+                }
+                bool autoHideOk =
+                    !g_overlayActive && g_restoreOverlay &&
+                    !(GetWindowLongPtrW(g_restoreOverlay, GWL_STYLE) &
+                      WS_VISIBLE);
+                char ib[256];
+                snprintf(ib, sizeof ib,
+                         "max=%d restored=%d shown=%d rect=%d "
+                         "autoHide=%d area=%dx%d overlay=%ldx%ld@%ld,%ld",
+                         maxOk ? 1 : 0, restoredOk ? 1 : 0,
+                         overlayShown ? 1 : 0, rectOk ? 1 : 0,
+                         autoHideOk ? 1 : 0, areaW, areaH,
+                         orc.right - orc.left, orc.bottom - orc.top,
+                         orc.left - vrc.left, orc.top - vrc.top);
+                all &= check("restore overlay SC_RESTORE integration "
+                             "(v2.0.33)",
+                             maxOk && restoredOk && rectOk &&
+                                 autoHideOk,
+                             ib);
+                DestroyRestoreOverlay();
+                g_overlayStop = false;  // selftest only; app exits
+            }
             // Destroy without MainProc WM_DESTROY (it would shut
             // down the selftest mpv / delete the instance file).
             SetWindowLongPtrW(main2, GWLP_WNDPROC,
