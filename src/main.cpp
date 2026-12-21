@@ -63,7 +63,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.34";
+static const wchar_t* kAppVersion = L"2.0.35";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -5851,7 +5851,9 @@ static bool UpdateButtonVisible() {
 static HWND g_restoreOverlay = nullptr;
 static HBITMAP g_overlayBmp = nullptr;  // pending or active
 static int g_overlayBmpW = 0, g_overlayBmpH = 0;
-static int g_overlayAreaW = 0, g_overlayAreaH = 0;  // target area
+// Target area; atomic because the hide watcher reads it while
+// Layout may retarget it mid-transition (v2.0.35 fullscreen).
+static std::atomic<int> g_overlayAreaW{0}, g_overlayAreaH{0};
 static RECT g_overlayVideoRect{};  // in g_video coordinates
 static bool g_overlayPending = false;
 static bool g_overlayActive = false;
@@ -5903,13 +5905,21 @@ static LRESULT CALLBACK RestoreOverlayProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static bool EnsureRestoreOverlayWindow() {
+static bool EnsureRestoreOverlayWindow(bool topLevel = false) {
     // Parent must be the MAIN window, not g_video: mpv's
     // swapchain plane sits above sibling windows inside g_video
     // (measured, see overlay section comment), so a g_video
     // child overlay is invisible over the video.
+    // Fullscreen ENTER uses a top-level overlay instead
+    // (v2.0.35, DXGI-measured): as a child sized to the
+    // monitor inside the still-windowed parent it composed
+    // clipped (red width 764px in the windowed window), then
+    // stretched through intermediate sizes (2167px) before
+    // settling at 1920px. A top-level window at the monitor
+    // rect shows the final frame at once while the main
+    // window resizes underneath it.
     if (g_restoreOverlay && IsWindow(g_restoreOverlay) &&
-        GetParent(g_restoreOverlay) == g_main)
+        GetParent(g_restoreOverlay) == (topLevel ? nullptr : g_main))
         return true;
     if (g_restoreOverlay && IsWindow(g_restoreOverlay)) {
         DestroyWindow(g_restoreOverlay);
@@ -5929,8 +5939,10 @@ static bool EnsureRestoreOverlayWindow() {
         registered = true;
     }
     g_restoreOverlay = CreateWindowExW(
-        0, L"EasyPlayerRestoreOverlay", L"",
-        WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_main, nullptr,
+        topLevel ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : 0,
+        L"EasyPlayerRestoreOverlay", L"",
+        topLevel ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS),
+        0, 0, 10, 10, topLevel ? nullptr : g_main, nullptr,
         GetModuleHandleW(nullptr), nullptr);
     return g_restoreOverlay != nullptr;
 }
@@ -6154,8 +6166,22 @@ static bool PrepareRestoreOverlay(int areaW, int areaH) {
 // video rect and start the hide watcher. Grabs fresh when the
 // pending snapshot was prepared for a different area (e.g.
 // drag-restore, or DPI changed across monitors).
-static bool ActivateRestoreOverlay(int areaW, int areaH) {
-    if (!EnsureRestoreOverlayWindow()) return false;
+static bool ActivateRestoreOverlay(int areaW, int areaH,
+                                   bool topLevel = false,
+                                   int screenX = 0, int screenY = 0) {
+    if (!EnsureRestoreOverlayWindow(topLevel)) return false;
+    // Rapid retarget (e.g. Enter pressed again while the enter
+    // overlay is still up): the active bitmap was composed for
+    // the old area, so stretching it to the new area would show
+    // exactly the wrong letterbox fraction. Re-grab for the new
+    // area; the old overlay stays visible (mpv hidden) during
+    // the grab, so no stretched frame can compose meanwhile.
+    // A few px of prediction error keeps the pending bitmap
+    // (re-grabbing then only adds latency, measured v2.0.34).
+    if (g_overlayActive &&
+        (abs(areaW - g_overlayAreaW.load()) > 8 ||
+         abs(areaH - g_overlayAreaH.load()) > 8))
+        PrepareRestoreOverlay(areaW, areaH);
     if (!g_overlayActive && !g_overlayPending) {
         if (!PrepareRestoreOverlay(areaW, areaH)) return false;
     }
@@ -6170,65 +6196,99 @@ static bool ActivateRestoreOverlay(int areaW, int areaH) {
     g_overlayAreaH = areaH;
     int gen = ++g_overlayGen;
     SetMpvKidsVisible(false);
-    SetWindowPos(g_restoreOverlay, HWND_TOP, 0, 0, areaW, areaH,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Top-level (fullscreen enter) stays topmost so the main
+    // window's own HWND_TOP resize cannot cover it mid-way.
+    SetWindowPos(g_restoreOverlay,
+                 topLevel ? HWND_TOPMOST : HWND_TOP,
+                 topLevel ? screenX : 0, topLevel ? screenY : 0,
+                 areaW, areaH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     UpdateWindow(g_restoreOverlay);  // paint before DWM composes
     HWND main = g_main;
-    std::thread([gen, areaW, areaH, main]() {
-        // Hide once mpv presents at the restored size: osd size
-        // matches the area, then two compositions so the correct
-        // mpv frame is on screen before the overlay goes away.
-        // Deadline, not iteration count: Sleep(1) rounds up to
-        // the ~15.6ms timer granularity, so 600 iterations
-        // would keep the overlay up for ~9s when osd never
-        // matches (measured in selftest).
-        long long deadline = NowMs() + 600;
-        while (!g_overlayStop && NowMs() < deadline) {
-            if (gen != g_overlayGen) return;
-            if ((int)g_mpv.GetDouble("osd-width", 0) == areaW &&
-                (int)g_mpv.GetDouble("osd-height", 0) == areaH)
-                break;
-            Sleep(1);
-        }
+    std::thread([gen, main]() {
+        // Hide once mpv presents at the target size: osd size
+        // matches the (possibly retargeted) overlay area, then
+        // compositions so the correct mpv frame is on screen
+        // before the overlay goes away. The area is re-read
+        // every poll: Layout retargets it when the actual area
+        // differs from the prediction, and fullscreen exit
+        // passes through intermediate sizes (style restore,
+        // then placement) whose osd match must not end the
+        // cover early -- after the flushes the match is
+        // rechecked, and a mismatch keeps waiting with mpv
+        // hidden again. Deadline, not iteration count:
+        // Sleep(1) rounds up to the ~15.6ms timer granularity,
+        // so counting iterations would keep the overlay up for
+        // seconds when osd never matches (measured in selftest).
         using DwmFlushFn = HRESULT(WINAPI*)();
         static DwmFlushFn flush = []() -> DwmFlushFn {
             HMODULE m = LoadLibraryW(L"dwmapi.dll");
             return m ? (DwmFlushFn)GetProcAddress(m, "DwmFlush")
                      : nullptr;
         }();
-        // Give mpv a few compositions to present a new-size
-        // frame while still hidden: unhiding as soon as the osd
-        // size matched let its plane reappear with the stretched
-        // old buffer for one frame (measured on maximize).
-        if (flush) {
-            flush();
-            flush();
-            flush();
-            flush();
+        auto osdMatches = []() {
+            return (int)g_mpv.GetDouble("osd-width", 0) ==
+                       g_overlayAreaW.load() &&
+                   (int)g_mpv.GetDouble("osd-height", 0) ==
+                       g_overlayAreaH.load();
+        };
+        long long deadline = NowMs() + 1000;
+        while (!g_overlayStop && NowMs() < deadline) {
+            if (gen != g_overlayGen) return;
+            if (!osdMatches()) { Sleep(1); continue; }
+            // Give mpv a few compositions to present a new-size
+            // frame while still hidden: unhiding as soon as the
+            // osd size matched let its plane reappear with the
+            // stretched old buffer for one frame (measured on
+            // maximize, v2.0.34).
+            if (flush) { flush(); flush(); flush(); flush(); }
+            if (gen != g_overlayGen) return;
+            if (!osdMatches()) continue;  // retargeted meanwhile
+            SetMpvKidsVisible(true);
+            if (flush) { flush(); flush(); }
+            if (gen != g_overlayGen) return;
+            if (osdMatches()) break;
+            SetMpvKidsVisible(false);  // area moved again; re-cover
         }
         if (gen == g_overlayGen) SetMpvKidsVisible(true);
-        if (flush) {
-            flush();
-            flush();
-        }
         if (!g_overlayStop && main && IsWindow(main))
             PostMessageW(main, WM_APP_RESTORE_OVERLAY_HIDE, gen, 0);
     }).detach();
     return true;
 }
-// Called from Layout: an active overlay only matches the area it
-// was prepared for; any other layout (resize drag, bar toggle)
-// ends it instead of showing a wrong-sized frozen frame.
+// Called from Layout: an active overlay follows the actual
+// video area. v2.0.34 dropped the cover (and unhid mpv) on any
+// size mismatch, which is exactly what a transition produces
+// when the predicted area is off or intermediate sizes pass
+// through (fullscreen exit: style restore, then placement) --
+// the stretched old buffer then composed before any re-grab
+// could cover it. Stretching the composed bitmap to the actual
+// area keeps the final letterbox fraction (a few px of error
+// at most), and the watcher retargets to the new area.
 static void RestoreOverlayLayoutSync(int w, int videoH) {
     if (!g_overlayActive) return;
-    if (w != g_overlayAreaW || videoH != g_overlayAreaH) {
-        HideRestoreOverlay();
+    // Top-level overlay (fullscreen enter) already sits at the
+    // final monitor rect; intermediate Layout sizes must not
+    // retarget or resize it.
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay) &&
+        !GetParent(g_restoreOverlay))
         return;
-    }
-    if (g_restoreOverlay && IsWindow(g_restoreOverlay))
-        SetWindowPos(g_restoreOverlay, HWND_TOP, 0, 0,
-                     g_overlayAreaW, g_overlayAreaH,
+    g_overlayAreaW = w;
+    g_overlayAreaH = videoH;
+    if (g_restoreOverlay && IsWindow(g_restoreOverlay)) {
+        SetWindowPos(g_restoreOverlay, HWND_TOP, 0, 0, w, videoH,
                      SWP_NOACTIVATE);
+        // Repaint synchronously: entering fullscreen/maximize,
+        // the overlay was shown at the target size inside the
+        // smaller window, so its surface only holds the clipped
+        // portion; after the parent expands, the newly exposed
+        // region composed black for one frame before the
+        // pending WM_PAINT landed (measured enter: red width
+        // 764px for one sample, then 1920px). Painting here,
+        // inside the WM_SIZE handling, fills it before DWM
+        // composes the expanded window.
+        InvalidateRect(g_restoreOverlay, nullptr, FALSE);
+        UpdateWindow(g_restoreOverlay);
+    }
 }
 // Restored video-area size predicted from the normal placement,
 // for grabbing the snapshot before SC_RESTORE is applied.
@@ -6277,6 +6337,50 @@ static bool PredictMaximizeArea(int& areaW, int& areaH) {
                   2 * borderB - frameH;
     areaW = clientW;
     areaH = clientH - (BarShown() ? BarH() : 0);
+    return areaW > 0 && areaH > 0;
+}
+// Video-area size after leaving fullscreen, for grabbing the
+// snapshot before the style/placement restore is applied
+// (v2.0.35: Enter fullscreen had no overlay at all, so the old
+// buffer stretched on both enter and exit -- measured enter
+// 2463px -> 1920px, exit 812px -> 1043px for 16:9). The saved
+// placement may be maximized, and the frame thickness comes
+// from the saved style (the current style is WS_POPUP). Bar
+// state after exit: g_barVisible is forced true, so the bar
+// shows unless mini mode hides it.
+static bool PredictFullscreenExitArea(int& areaW, int& areaH) {
+    if (!g_main) return false;
+    bool barAfter = !g_miniMode || g_miniBarShown;
+    RECT r{0, 0, 1000, 1000};
+    if (!AdjustWindowRectExForDpi(&r, (DWORD)g_savedStyle, FALSE,
+                                  (DWORD)GetWindowLongPtrW(
+                                      g_main, GWL_EXSTYLE),
+                                  g_dpi))
+        return false;
+    int frameW = (r.right - r.left) - 1000;
+    int frameH = (r.bottom - r.top) - 1000;
+    int clientW = 0, clientH = 0;
+    if (g_savedPlacement.showCmd == SW_SHOWMAXIMIZED) {
+        HMONITOR mon =
+            MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+        int borderX = -r.left;
+        int borderB = r.bottom - 1000;
+        clientW = (mi.rcWork.right - mi.rcWork.left) + 2 * borderX -
+                  frameW;
+        clientH = (mi.rcWork.bottom - mi.rcWork.top) + 2 * borderB -
+                  frameH;
+    } else {
+        clientW = (g_savedPlacement.rcNormalPosition.right -
+                   g_savedPlacement.rcNormalPosition.left) -
+                  frameW;
+        clientH = (g_savedPlacement.rcNormalPosition.bottom -
+                   g_savedPlacement.rcNormalPosition.top) -
+                  frameH;
+    }
+    areaW = clientW;
+    areaH = clientH - (barAfter ? BarH() : 0);
     return areaW > 0 && areaH > 0;
 }
 
@@ -6431,6 +6535,19 @@ static void SetFullscreen(bool on) {
         HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(mon, &mi);
+        // v2.0.35: cover the transition like maximize/restore
+        // (Enter/F/F11/double-click all land here). Without it
+        // DWM stretched the windowed buffer into the fullscreen
+        // area for 1-2 frames (measured 2463px -> 1920px).
+        // Video area in fullscreen is the whole monitor (the
+        // bar overlays it; auto-hide does not resize the area).
+        {
+            int areaW = mi.rcMonitor.right - mi.rcMonitor.left;
+            int areaH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            ActivateRestoreOverlay(areaW, areaH, true,
+                                   mi.rcMonitor.left,
+                                   mi.rcMonitor.top);
+        }
         // Flag first (v2.0.32): WM_SIZE during SetWindowPos runs
         // Layout, and it must already compute the fullscreen
         // video height -- otherwise the video is first laid out
@@ -6445,6 +6562,14 @@ static void SetFullscreen(bool on) {
         g_playlistWasOpen = g_playlistWnd && IsWindowVisible(g_playlistWnd);
         if (g_playlistWasOpen) ShowWindow(g_playlistWnd, SW_HIDE);
     } else {
+        // v2.0.35: cover the exit too (measured 812px ->
+        // 1043px spread without it), grabbing before the
+        // style/placement restore resizes anything.
+        {
+            int areaW = 0, areaH = 0;
+            if (PredictFullscreenExitArea(areaW, areaH))
+                ActivateRestoreOverlay(areaW, areaH);
+        }
         // Flag first, same reason as entering fullscreen.
         g_fullscreen = false;
         g_barVisible = true;
@@ -11488,6 +11613,17 @@ static std::wstring CurrentFilePath() {
 }
 static void ToggleMiniMode() {
     if (g_fullscreen) return;
+    // Mini toggle changes the video-area height by the bar
+    // height; cover it like the other transitions (v2.0.35).
+    // (Fullscreen bar auto-hide does not resize the area --
+    // the bar overlays the video -- so it needs no cover.)
+    {
+        RECT client{};
+        GetClientRect(g_main, &client);
+        int areaH = client.bottom - (!g_miniMode ? 0 : BarH());
+        if (client.right > 0 && areaH > 0)
+            ActivateRestoreOverlay(client.right, areaH);
+    }
     g_miniMode = !g_miniMode;
     g_miniBarShown = false;
     Layout();
@@ -15171,7 +15307,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.34", std::wstring(kAppVersion) == L"2.0.34",
+    all &= check("version is 2.0.35", std::wstring(kAppVersion) == L"2.0.35",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18762,6 +18898,97 @@ static int RunSelfTest(const std::wstring& file) {
                              maxOk && restoredOk && rectOk &&
                                  autoHideOk,
                              ib);
+                DestroyRestoreOverlay();
+                g_overlayStop = false;  // selftest only; app exits
+            }
+            // v2.0.35 integration: Enter fullscreen enter/exit
+            // must show the overlay at the target area with mpv
+            // hidden (fake prepared frame; selftest mpv is
+            // vo=null so a real grab fails soft and the pending
+            // frame is used), then hide by itself.
+            {
+                auto fakeFrame = []() {
+                    HDC dc = GetDC(nullptr);
+                    HDC mem = CreateCompatibleDC(dc);
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = 100;
+                    bi.bmiHeader.biHeight = -100;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = BI_RGB;
+                    void* bits = nullptr;
+                    if (g_overlayBmp) DeleteObject(g_overlayBmp);
+                    g_overlayBmp = CreateDIBSection(
+                        mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    DeleteDC(mem);
+                    ReleaseDC(nullptr, dc);
+                    g_overlayBmpW = 100;
+                    g_overlayBmpH = 100;
+                    g_overlayPending = g_overlayBmp != nullptr;
+                };
+                fakeFrame();
+                SetFullscreen(true);
+                RECT client{}, orc{};
+                GetClientRect(main2, &client);
+                if (g_restoreOverlay)
+                    GetWindowRect(g_restoreOverlay, &orc);
+                bool fsInOk =
+                    g_fullscreen && g_overlayActive &&
+                    g_restoreOverlay &&
+                    (GetWindowLongPtrW(g_restoreOverlay, GWL_STYLE) &
+                     WS_VISIBLE) &&
+                    GetParent(g_restoreOverlay) == nullptr &&
+                    g_overlayAreaW.load() == client.right &&
+                    g_overlayAreaH.load() == client.bottom &&
+                    orc.right - orc.left == client.right &&
+                    orc.bottom - orc.top == client.bottom &&
+                    !(GetWindowLongPtrW(fakeMpv, GWL_STYLE) &
+                      WS_VISIBLE);
+                // Exit re-grabs (fails soft, vo=null) and keeps
+                // the active cover retargeted to the restored
+                // area; seed a pending frame only if it dropped.
+                SetFullscreen(false);
+                GetClientRect(main2, &client);
+                if (g_restoreOverlay)
+                    GetWindowRect(g_restoreOverlay, &orc);
+                int exitAreaH = client.bottom - BarH();
+                bool fsOutOk =
+                    !g_fullscreen && g_overlayActive &&
+                    g_restoreOverlay &&
+                    (GetWindowLongPtrW(g_restoreOverlay, GWL_STYLE) &
+                     WS_VISIBLE) &&
+                    g_overlayAreaW.load() == client.right &&
+                    g_overlayAreaH.load() == exitAreaH &&
+                    orc.right - orc.left == client.right &&
+                    orc.bottom - orc.top == exitAreaH &&
+                    !(GetWindowLongPtrW(fakeMpv, GWL_STYLE) &
+                      WS_VISIBLE);
+                long long deadline = NowMs() + 3000;
+                MSG msg;
+                while (g_overlayActive && NowMs() < deadline) {
+                    while (PeekMessageW(&msg, nullptr, 0, 0,
+                                        PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    Sleep(5);
+                }
+                bool fsHideOk =
+                    !g_overlayActive &&
+                    (GetWindowLongPtrW(fakeMpv, GWL_STYLE) &
+                     WS_VISIBLE);
+                char fb[256];
+                snprintf(fb, sizeof fb,
+                         "fsIn=%d fsOut=%d autoHide=%d client=%ldx%ld "
+                         "area=%dx%d",
+                         fsInOk ? 1 : 0, fsOutOk ? 1 : 0,
+                         fsHideOk ? 1 : 0, client.right,
+                         client.bottom, g_overlayAreaW.load(),
+                         g_overlayAreaH.load());
+                all &= check("fullscreen overlay enter/exit "
+                             "(v2.0.35)",
+                             fsInOk && fsOutOk && fsHideOk, fb);
                 DestroyRestoreOverlay();
                 g_overlayStop = false;  // selftest only; app exits
             }
