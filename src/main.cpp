@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -38,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.18";
+static const wchar_t* kAppVersion = L"2.0.19";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -4243,7 +4244,9 @@ static bool g_settingsOpen = false;
 static bool g_cursorHidden = false;
 static std::wstring g_statusNote;
 static long long g_statusNoteMs = 0;
-static const int BAR_H = 88;
+static const int BAR_H = 88;  // at 96 DPI; scaled by g_dpi in Layout
+static int g_dpi = 96;
+static int BarH() { return DpiScale(BAR_H, g_dpi); }
 static HFONT g_font = nullptr;
 static HFONT g_iconFont = nullptr;
 
@@ -4323,7 +4326,8 @@ static void Layout() {
     RECT rc;
     GetClientRect(g_main, &rc);
     int w = rc.right, h = rc.bottom;
-    int barH = g_barVisible ? BAR_H : 0;
+    auto S = [](int v) { return DpiScale(v, g_dpi); };
+    int barH = g_barVisible ? BarH() : 0;
     if (g_video) {
         if (g_fullscreen) MoveWindow(g_video, 0, 0, w, h, TRUE);
         else MoveWindow(g_video, 0, 0, w, std::max(0, h - barH), TRUE);
@@ -4332,11 +4336,14 @@ static void Layout() {
     auto mv = [&](HWND c, int x, int cy, int cw, int ch) {
         if (c) MoveWindow(c, x, y + cy, cw, ch, TRUE);
     };
-    if (g_seek) mv(g_seek, 8, 2, std::max(50, w - 150), 24);
-    if (g_time) mv(g_time, w - 138, 6, 130, 20);
-    const int by = 30, bh = 32;
-    int x = 8;
-    auto btn = [&](HWND c, int cw) { mv(c, x, by, cw, bh); x += cw + 4; };
+    if (g_seek) mv(g_seek, S(8), S(2), std::max(S(50), w - S(150)), S(24));
+    if (g_time) mv(g_time, w - S(138), S(6), S(130), S(20));
+    const int by = S(30), bh = S(32);
+    int x = S(8);
+    auto btn = [&](HWND c, int cw) {
+        mv(c, x, by, S(cw), bh);
+        x += S(cw) + S(4);
+    };
     btn(GetDlgItem(g_main, ID_OPEN), 36);
     btn(g_btnPlay, 40);
     btn(GetDlgItem(g_main, ID_BACK), 36);
@@ -4345,30 +4352,33 @@ static void Layout() {
     // speed, audio, CC (embedded subs), playlist, mute, volume(84px),
     // update?, chrome caption toggle, fullscreen, settings
     bool upd = UpdateButtonVisible();
-    int rightW = 52 + 4 + 36 + 4 + 44 + 4 + 36 + 4 + 32 + 4 + 84 + 4 +
-                 (upd ? 36 + 4 : 0) + 44 + 4 + 36 + 4 + 36;
-    int rx = std::max(x + 8, w - 8 - rightW);
-    auto rbtn = [&](HWND c, int cw) { mv(c, rx, by, cw, bh); rx += cw + 4; };
+    int rightW = S(52 + 4 + 36 + 4 + 44 + 4 + 36 + 4 + 32 + 4 + 84 + 4 +
+                   (upd ? 36 + 4 : 0) + 44 + 4 + 36 + 4 + 36);
+    int rx = std::max(x + S(8), w - S(8) - rightW);
+    auto rbtn = [&](HWND c, int cw) {
+        mv(c, rx, by, S(cw), bh);
+        rx += S(cw) + S(4);
+    };
     rbtn(g_btnSpeed, 52);
     rbtn(GetDlgItem(g_main, ID_AUDIO), 36);
     rbtn(g_btnCc, 44);
     rbtn(GetDlgItem(g_main, ID_PLAYLIST), 36);
     rbtn(g_btnMute, 32);
-    if (g_vol) mv(g_vol, rx, by + 3, 84, 26);
-    rx += 84 + 4;
+    if (g_vol) mv(g_vol, rx, by + S(3), S(84), S(26));
+    rx += S(84) + S(4);
     if (g_btnUpdate) {
-        mv(g_btnUpdate, rx, by, 36, bh);
+        mv(g_btnUpdate, rx, by, S(36), bh);
         ShowWindow(g_btnUpdate, (g_barVisible && upd) ? SW_SHOW : SW_HIDE);
-        if (upd) rx += 36 + 4;
+        if (upd) rx += S(36) + S(4);
     }
     rbtn(g_btnCaption, 44);
     rbtn(GetDlgItem(g_main, ID_FULL), 36);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 36);
-    if (g_status) mv(g_status, 8, 66, std::max(50, w - 16), 20);
+    if (g_status) mv(g_status, S(8), S(66), std::max(S(50), w - S(16)), S(20));
     if (g_musicLabel) {
         int videoH = g_fullscreen ? h : std::max(0, h - barH);
-        MoveWindow(g_musicLabel, 40, std::max(0, videoH - 64),
-                   std::max(50, w - 80), 52, TRUE);
+        MoveWindow(g_musicLabel, S(40), std::max(0, videoH - S(64)),
+                   std::max(S(50), w - S(80)), S(52), TRUE);
         SetWindowPos(g_musicLabel, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
@@ -4391,7 +4401,6 @@ static void Layout() {
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
-
 static void SetFullscreen(bool on) {
     if (on == g_fullscreen || !g_main) return;
     if (on) {
@@ -10475,30 +10484,57 @@ static void ClearRunningFlag(const std::wstring& path) {
 static bool g_prevCrash = false;
 
 // ---------- main window ----------
+// SetWindowText only when the text actually changed: RefreshUi runs
+// every 500ms and unconditional sets repaint controls forever
+// (v2.0.19 performance pass).
+static void SetTextIfChanged(HWND hwnd, const wchar_t* text) {
+    if (!hwnd) return;
+    wchar_t cur[512];
+    int n = GetWindowTextW(hwnd, cur, 512);
+    if (n >= 0 && wcscmp(cur, text) == 0) return;
+    SetWindowTextW(hwnd, text);
+}
 static void RefreshUi() {
     double pos = g_mpv.GetDouble("time-pos", 0);
     double dur = g_mpv.GetDouble("duration", 0);
     bool paused = g_mpv.GetFlag("pause", false);
-    if (g_btnPlay) SetWindowTextW(g_btnPlay, paused ? L"▶" : L"⏸");
+    if (g_btnPlay) SetTextIfChanged(g_btnPlay, paused ? L"▶" : L"⏸");
     if (g_btnSpeed) {
         wchar_t b[32];
         swprintf(b, 32, L"%.2gx", g_rate);
-        SetWindowTextW(g_btnSpeed, b);
+        SetTextIfChanged(g_btnSpeed, b);
     }
     if (g_btnCc) {
         // CC state is visible: bracketed when on.
-        SetWindowTextW(g_btnCc, g_set.ccOn ? L"[CC]" : L"CC");
+        SetTextIfChanged(g_btnCc, g_set.ccOn ? L"[CC]" : L"CC");
     }
-    if (g_btnMute) SetWindowTextW(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
-    InvalidateBarButtons();  // toggle accent colors follow state
+    if (g_btnMute) SetTextIfChanged(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
+    {
+        // Toggle accent colors follow state; repaint the bar only
+        // when a toggle actually flipped (was: every 500ms).
+        static int lastSig = -1;
+        int sig = (g_set.captionOn ? 1 : 0) | (g_set.ccOn ? 2 : 0) |
+                  ((g_playlistWnd && IsWindowVisible(g_playlistWnd)) ? 4 : 0) | (g_set.muted ? 8 : 0) |
+                  ((int)std::hash<std::string>{}(g_set.theme) << 4) | (paused ? 128 : 0);
+        if (sig != lastSig) {
+            lastSig = sig;
+            InvalidateBarButtons();
+        }
+    }
     if (g_time) {
         std::string t = FmtTime(pos) + " / " + FmtTime(dur);
-        SetWindowTextW(g_time, Utf8ToWide(t).c_str());
+        SetTextIfChanged(g_time, Utf8ToWide(t).c_str());
     }
     if (g_seek && !g_seekDragging && dur > 0) {
-        SendMessageW(g_seek, TBM_SETPOS, TRUE, (LPARAM)(pos / dur * 1000.0));
+        long want = (long)(pos / dur * 1000.0);
+        if (SendMessageW(g_seek, TBM_GETPOS, 0, 0) != want)
+            SendMessageW(g_seek, TBM_SETPOS, TRUE, (LPARAM)want);
     }
-    if (g_vol) SendMessageW(g_vol, TBM_SETPOS, TRUE, (LPARAM)(g_set.volume * 100));
+    if (g_vol) {
+        long want = (long)(g_set.volume * 100);
+        if (SendMessageW(g_vol, TBM_GETPOS, 0, 0) != want)
+            SendMessageW(g_vol, TBM_SETPOS, TRUE, (LPARAM)want);
+    }
     if (g_status) {
         bool hasFile, connected, chromePaused;
         double chromePos; int corrections;
@@ -10532,7 +10568,7 @@ static void RefreshUi() {
         }
         if (!g_statusNote.empty() && NowMs() - g_statusNoteMs < 8000)
             s += L" / " + g_statusNote;
-        SetWindowTextW(g_status, s.c_str());
+        SetTextIfChanged(g_status, s.c_str());
     }
     if (g_musicLabel) {
         std::wstring file;
@@ -10560,11 +10596,21 @@ static void RefreshUi() {
                 meta += Utf8ToWide(album);
             }
             if (!meta.empty()) text += L"\n" + meta;
-            SetWindowTextW(g_musicLabel, text.c_str());
+            SetTextIfChanged(g_musicLabel, text.c_str());
         }
-        ShowWindow(g_musicLabel, music ? SW_SHOW : SW_HIDE);
+        bool vis = IsWindowVisible(g_musicLabel) != FALSE;
+        if (vis != music) ShowWindow(g_musicLabel, music ? SW_SHOW : SW_HIDE);
     }
-    Layout();  // update button visibility may have changed
+    {
+        // Layout moves every control; only needed when the update
+        // button appears/disappears (was: every 500ms).
+        static bool lastUpd = false;
+        bool upd = UpdateButtonVisible();
+        if (upd != lastUpd) {
+            lastUpd = upd;
+            Layout();
+        }
+    }
 }
 
 // Mouse handling over the video area. mpv renders into a child window
@@ -10701,11 +10747,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
         g_main = hwnd;
+        g_dpi = DpiForAnchor(hwnd);
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        g_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        g_font = CreateFontW(-DpiScale(14, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                              DEFAULT_PITCH, L"Malgun Gothic");
-        g_iconFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI Symbol");
         g_video = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
@@ -10755,9 +10802,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_vol, GWLP_WNDPROC, (LONG_PTR)SliderProc);
         SendMessageW(g_vol, TBM_SETPOS, TRUE, (LPARAM)(g_set.volume * 100));
         AddTooltip(g_vol, L"볼륨 (마우스 휠)");
-        g_time = CreateWindowExW(0, L"STATIC", L"0:00 / 0:00", WS_CHILD | WS_VISIBLE,
+        g_time = CreateWindowExW(0, L"STATIC", L"0:00 / 0:00", WS_CHILD | WS_VISIBLE | SS_RIGHT,
                                  0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_TIME, inst, nullptr);
-        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
                                    0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_STATUS, inst, nullptr);
         SendMessageW(g_time, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -10767,6 +10814,45 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
         DragAcceptFiles(hwnd, TRUE);
         SetTimer(hwnd, 1, 500, nullptr);
+        Layout();
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        g_dpi = HIWORD(wp) ? HIWORD(wp) : 96;
+        HFONT oldFont = g_font, oldIcon = g_iconFont;
+        g_font = CreateFontW(-DpiScale(14, g_dpi), 0, 0, 0, FW_NORMAL,
+                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             DEFAULT_QUALITY, DEFAULT_PITCH,
+                             L"Malgun Gothic");
+        g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL,
+                                 FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 DEFAULT_QUALITY, DEFAULT_PITCH,
+                                 L"Segoe UI Symbol");
+        // Re-font bar controls (icon buttons keep the icon font).
+        int iconIds[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_AUDIO,
+                         ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL,
+                         ID_SETTINGS};
+        for (int id : iconIds) {
+            HWND c = GetDlgItem(hwnd, id);
+            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_iconFont, TRUE);
+        }
+        int textIds[] = {ID_SPEED, ID_CC, ID_CAPTION_TOGGLE, ID_TIME,
+                         ID_STATUS, ID_MUSIC};
+        for (int id : textIds) {
+            HWND c = GetDlgItem(hwnd, id);
+            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+        }
+        if (g_playlistList)
+            SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
+        if (oldFont) DeleteObject(oldFont);
+        if (oldIcon) DeleteObject(oldIcon);
+        RECT* sug = (RECT*)lp;
+        if (sug && !g_fullscreen)
+            SetWindowPos(hwnd, nullptr, sug->left, sug->top,
+                         sug->right - sug->left, sug->bottom - sug->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
         Layout();
         return 0;
     }
@@ -10789,15 +10875,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         SyncTick();
-        SubclassVideoChildren();
-        EnsureChromeGhost();
+        // Throttled housekeeping (v2.0.19): enumerating video child
+        // windows and re-checking ghost attributes every 500ms was
+        // pure overhead once steady. 5s/1s is still responsive.
+        static int tick = 0;
+        tick++;
+        if (tick % 10 == 0) SubclassVideoChildren();
+        if (tick % 2 == 0) EnsureChromeGhost();
         RefreshUi();
         if (g_fullscreen && g_set.barAutoHide && g_barVisible &&
             !g_menuOpen && !g_settingsOpen &&
             !g_mpv.GetFlag("pause", false) && NowMs() - g_lastMouseMs > 2500) {
             POINT pt; GetCursorPos(&pt);
             RECT rc; GetWindowRect(hwnd, &rc);
-            if (pt.y < rc.bottom - BAR_H) {
+            if (pt.y < rc.bottom - BarH()) {
                 g_barVisible = false;
                 SetCursorHidden(true);
                 Layout();
@@ -10828,7 +10919,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         if (g_barVisible) {
             RECT bar = rc;
-            bar.top = std::max(0L, rc.bottom - BAR_H);
+            bar.top = std::max(0L, rc.bottom - BarH());
             FillRect((HDC)wp, &bar, BarBrush());
         }
         return 1;
@@ -11230,7 +11321,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.18", std::wstring(kAppVersion) == L"2.0.18",
+    all &= check("version is 2.0.19", std::wstring(kAppVersion) == L"2.0.19",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13391,6 +13482,161 @@ static int RunSaveSubtitleCli(const std::wstring& input,
     return 0;
 }
 
+// ---------- bench (performance measurement, no GUI) ----------
+// EasyPlayer.exe --bench <media-file>
+// Measures the hot paths a user feels: mpv init, file open to
+// duration, seek settle, menu build, folder collect/sort of 1000
+// files, settings save/load, and whisper tiny/small transcription
+// of the given file. Writes D:\tmp\easyplayer_bench.log. Uses a
+// temp settings file; user settings are untouched.
+static int RunBench(const std::wstring& file) {
+    g_selfTest = true;
+    g_settingsPathOverride = L"D:\\tmp\\easyplayer_bench_settings.ini";
+    DeleteFileW(g_settingsPathOverride.c_str());
+    g_set = Settings();
+    std::string log;
+    auto line = [&](const std::string& s) { log += s + "\n"; };
+    auto ms = [](long long a, long long b) { return b - a; };
+    char b[512];
+    long long t0 = NowMs();
+    std::wstring err;
+    bool dllOk = g_mpv.LoadDll(err);
+    long long t1 = NowMs();
+    bool initOk = dllOk && g_mpv.Init(nullptr, true, err);
+    long long t2 = NowMs();
+    snprintf(b, sizeof b, "mpv_load_dll_ms=%lld mpv_init_ms=%lld ok=%d",
+             ms(t0, t1), ms(t1, t2), initOk ? 1 : 0);
+    line(b);
+    if (initOk && !file.empty()) {
+        long long a = NowMs();
+        g_mpv.Cmd({"loadfile", WideToUtf8(file)});
+        double dur = 0;
+        while (NowMs() - a < 10000) {
+            dur = g_mpv.GetDouble("duration", 0);
+            if (dur > 0) break;
+            Sleep(5);
+        }
+        long long openMs = NowMs() - a;
+        snprintf(b, sizeof b, "file_open_to_duration_ms=%lld duration=%.2f",
+                 openMs, dur);
+        line(b);
+        g_mpv.SetProp("pause", "yes");
+        double seeks[] = {5.0, 15.0, 25.0, 3.0, 20.0};
+        long long total = 0;
+        int n = 0;
+        for (double target : seeks) {
+            if (target >= dur) continue;
+            char tb[64];
+            snprintf(tb, sizeof tb, "%.3f", target);
+            long long sa = NowMs();
+            g_mpv.Cmd({"seek", tb, "absolute"});
+            while (NowMs() - sa < 5000) {
+                double pos = g_mpv.GetDouble("time-pos", 0);
+                if (std::fabs(pos - target) < 0.25) break;
+                Sleep(2);
+            }
+            total += NowMs() - sa;
+            n++;
+        }
+        snprintf(b, sizeof b, "seek_settle_avg_ms=%lld seeks=%d",
+                 n ? total / n : -1, n);
+        line(b);
+    }
+    {
+        long long a = NowMs();
+        for (int i = 0; i < 200; i++) {
+            HMENU m = BuildContextMenu();
+            DestroyMenu(m);
+        }
+        snprintf(b, sizeof b, "context_menu_build_avg_us=%lld",
+                 (NowMs() - a) * 1000 / 200);
+        line(b);
+    }
+    {
+        std::wstring dir = L"D:\\tmp\\easyplayer_bench_files";
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        for (int i = 0; i < 1000; i++) {
+            std::wstring path = dir + L"\\ep" + std::to_wstring(i) + L".mkv";
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        }
+        long long a = NowMs();
+        auto collected = CollectFolderMediaRecursive(dir);
+        long long collectMs = NowMs() - a;
+        g_playlist = collected;
+        g_playIndex = 0;
+        a = NowMs();
+        SortPlaylist(false);
+        long long sortMs = NowMs() - a;
+        snprintf(b, sizeof b,
+                 "folder_collect_1000_ms=%lld count=%zu sort_1000_ms=%lld",
+                 collectMs, collected.size(), sortMs);
+        line(b);
+        for (auto& f : collected) DeleteFileW(f.c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+    {
+        long long a = NowMs();
+        for (int i = 0; i < 100; i++) {
+            SaveSettings();
+            LoadSettings();
+        }
+        snprintf(b, sizeof b, "settings_save_load_avg_us=%lld",
+                 (NowMs() - a) * 1000 / 100);
+        line(b);
+    }
+    if (!file.empty()) {
+        for (const char* model : {"tiny", "small"}) {
+            if (!WhisperModelDownloaded(WhisperModelById(model))) {
+                line(std::string("whisper_") + model + "_ms=skipped");
+                continue;
+            }
+            WhisperJob job;
+            job.mediaPath = file;
+            job.modelId = model;
+            job.langSetting = "auto";
+            job.subFormat = "smi";
+            job.outputOverride =
+                L"D:\\tmp\\easyplayer_bench_" + Utf8ToWide(model) + L".smi";
+            long long a = NowMs();
+            bool ok = RunWhisperJob(job);
+            snprintf(b, sizeof b, "whisper_%s_ms=%lld ok=%d cues=%d",
+                     model, NowMs() - a, ok ? 1 : 0, job.cueCount);
+            line(b);
+            DeleteFileW(job.outputOverride.c_str());
+        }
+    }
+    {
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+            snprintf(b, sizeof b, "working_set_mb=%zu peak_mb=%zu",
+                     pmc.WorkingSetSize / (1024 * 1024),
+                     pmc.PeakWorkingSetSize / (1024 * 1024));
+            line(b);
+        }
+    }
+    HANDLE f = CreateFileW(L"D:\\tmp\\easyplayer_bench.log", GENERIC_WRITE,
+                           0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(f, log.data(), (DWORD)log.size(), &w, nullptr);
+        CloseHandle(f);
+    }
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        DWORD w = 0;
+        WriteConsoleA(GetStdHandle(STD_OUTPUT_HANDLE), log.c_str(),
+                      (DWORD)log.size(), &w, nullptr);
+    }
+    g_running = false;
+    g_mpv.Shutdown();
+    DeleteFileW(g_settingsPathOverride.c_str());
+    g_settingsPathOverride.clear();
+    return 0;
+}
+
 // ---------- entry ----------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::wstring cmd = cmdLine ? cmdLine : L"";
@@ -13409,6 +13655,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     std::vector<std::wstring> files;
     bool selftest = false;
     std::wstring selftestFile;
+    bool bench = false;
+    std::wstring benchFile;
     std::vector<std::wstring> translateArgs;
     std::vector<std::wstring> whisperArgs;
     std::vector<std::wstring> batchArgs;
@@ -13418,6 +13666,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         if (a == L"--selftest") {
             selftest = true;
             if (i + 1 < argc && argv[i + 1][0] != L'-') selftestFile = argv[++i];
+        } else if (a == L"--bench") {
+            bench = true;
+            if (i + 1 < argc && argv[i + 1][0] != L'-') benchFile = argv[++i];
         } else if (a == L"--translate-subtitle") {
             while (i + 1 < argc && translateArgs.size() < 4)
                 translateArgs.push_back(argv[++i]);
@@ -13436,6 +13687,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         }
     }
     if (selftest) return RunSelfTest(selftestFile);
+    if (bench) return RunBench(benchFile);
     if (!whisperArgs.empty())
         return RunWhisperSubtitleCli(
             whisperArgs[0],
