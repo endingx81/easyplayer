@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.21";
+static const wchar_t* kAppVersion = L"2.0.22";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -526,6 +526,7 @@ struct Settings {
     // 스킨·화면
     std::string theme = "dark";  // kThemes id, saved by name
     bool barAutoHide = true;   // fullscreen menu bar auto-hide
+    bool mouseGesture = true;  // right-drag gestures (v2.0.22)
     bool alwaysOnTop = false;
     // 기록
     std::wstring lastFile;
@@ -632,6 +633,7 @@ static void LoadSettings() {
     g_set.theme = kThemes[ThemeIndexFromName(getS("theme", "dark"))].id;
     g_themeIndex = ThemeIndexFromName(g_set.theme);  // applied at startup
     g_set.barAutoHide = getB("barAutoHide", true);
+    g_set.mouseGesture = getB("mouseGesture", true);
     g_set.alwaysOnTop = getB("alwaysOnTop", false);
     g_set.lastFile = Utf8ToWide(getS("lastFile", ""));
     g_set.lastPos = getD("lastPos", 0);
@@ -719,6 +721,7 @@ static void SaveSettings() {
     boolean("whisperAutoTranslate", g_set.whisperAutoTranslate);
     s += "theme=" + g_set.theme + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
+    boolean("mouseGesture", g_set.mouseGesture);
     boolean("alwaysOnTop", g_set.alwaysOnTop);
     s += "lastFile=" + WideToUtf8(g_set.lastFile) + "\n";
     num("lastPos", g_set.lastPos);
@@ -3804,6 +3807,7 @@ static std::wstring HotkeyHelpText() {
         L"M\t음소거\n"
         L"T\t항상 위에 켜기/끄기\n"
         L"마우스 휠\t볼륨 (표시는 슬라이더로만)\n"
+        L"우클릭 드래그\t제스처: ←→ 탐색, ↑↓ 볼륨 (영상 메뉴에서 끄기)\n"
         L"Enter / F / F11 / 더블클릭\t전체화면 켜기/끄기\n"
         L"Esc\t전체화면 끄기\n"
         L"Ctrl+O / O\t파일 열기\n"
@@ -4213,6 +4217,7 @@ enum {
     ID_MENU_SUB_EDIT = 3311, ID_MENU_WHISPER_FILE = 3390,
     ID_MENU_PROGRESS_SHOW = 3391,
     ID_MENU_OPEN_URL = 3392, ID_MENU_MINI = 3393, ID_MENU_CLIP_SAVE = 3394,
+    ID_MENU_GESTURE = 3395,
     ID_MENU_AB_A = 3312, ID_MENU_AB_B, ID_MENU_AB_CLEAR,
     ID_MENU_FRAME_BACK, ID_MENU_FRAME_FWD,
     ID_MENU_SPEED_DOWN, ID_MENU_SPEED_UP, ID_MENU_SPEED_RESET,
@@ -8926,6 +8931,9 @@ static HMENU BuildVideoMenu() {
                 ID_MENU_FULL, L"전체화면\tEnter");
     AppendMenuW(m, MF_STRING | (g_miniMode ? MF_CHECKED : 0),
                 ID_MENU_MINI, L"미니 모드 (아래 바 숨기기)");
+    AppendMenuW(m, MF_STRING | (g_set.mouseGesture ? MF_CHECKED : 0),
+                ID_MENU_GESTURE,
+                L"마우스 제스처 (우클릭 드래그 ←→탐색 ↑↓볼륨)");
     AppendMenuW(m, MF_STRING | (g_set.alwaysOnTop ? MF_CHECKED : 0),
                 ID_MENU_ALWAYS_TOP, L"항상 위에\tT");
     {
@@ -9363,6 +9371,10 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_OPEN_URL: OpenUrlDialog(); break;
     case ID_MENU_MINI: ToggleMiniMode(); break;
     case ID_MENU_CLIP_SAVE: StartClipSave(); break;
+    case ID_MENU_GESTURE:
+        g_set.mouseGesture = !g_set.mouseGesture;
+        SaveSettings();
+        break;
     case ID_MENU_FRAME_BACK: FrameStep(-1); break;
     case ID_MENU_FRAME_FWD: FrameStep(1); break;
     case ID_MENU_SPEED_DOWN: AdjustRate(-0.1); break;
@@ -10857,6 +10869,32 @@ static void RefreshUi() {
 // Clicks never pause; drag moves the window; double-click toggles
 // fullscreen; right-click opens the program menu; wheel is volume.
 static std::map<HWND, WNDPROC> g_subclassed;
+// Mouse gestures (v2.0.22): right-button drag on the video area.
+// A plain right-click still opens the menu; only a drag past the
+// threshold becomes a gesture, so nothing existing changes.
+//   ←/→ seek by skipSec, ↑/↓ volume. Toggle in 영상 menu.
+static POINT g_rDownPt{};
+static bool g_rDown = false;
+static bool HandleRightDragGesture(POINT up) {
+    if (!g_rDown) return false;
+    g_rDown = false;
+    if (!g_set.mouseGesture) return false;
+    int dx = up.x - g_rDownPt.x, dy = up.y - g_rDownPt.y;
+    if (std::abs(dx) < 48 && std::abs(dy) < 48) return false;
+    if (std::abs(dx) >= std::abs(dy)) {
+        SeekRel(dx > 0 ? g_set.skipSec : -g_set.skipSec);
+        SetStatusNote(dx > 0 ? L"제스처 → 앞으로" : L"제스처 ← 뒤로");
+    } else {
+        g_set.volume = std::clamp(
+            g_set.volume + (dy < 0 ? 0.1 : -0.1), 0.0, 1.0);
+        if (g_set.volume > 0) g_set.muted = false;
+        SaveSettings();
+        ApplyVolume();
+        SetStatusNote(dy < 0 ? L"제스처 ↑ 볼륨 +" : L"제스처 ↓ 볼륨 -");
+    }
+    RefreshUi();
+    return true;
+}
 static POINT g_dragStart{};
 static bool g_dragDown = false;
 static bool g_dragMoved = false;
@@ -10910,11 +10948,14 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: {
         POINT pt;
         GetCursorPos(&pt);
-        PostMessageW(g_main, WM_APP_CONTEXT, 0, MAKELPARAM(pt.x, pt.y));
+        if (!HandleRightDragGesture(pt))
+            PostMessageW(g_main, WM_APP_CONTEXT, 0, MAKELPARAM(pt.x, pt.y));
         return 0;
     }
     case WM_RBUTTONDOWN:
         SetFocus(g_main);
+        GetCursorPos(&g_rDownPt);
+        g_rDown = true;
         return 0;
     }
     return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
@@ -11452,10 +11493,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_RBUTTONDOWN:
+        GetCursorPos(&g_rDownPt);
+        g_rDown = true;
+        return 0;
     case WM_RBUTTONUP: {
         POINT pt;
         GetCursorPos(&pt);
-        ShowContextMenu(pt.x, pt.y);
+        if (!HandleRightDragGesture(pt)) ShowContextMenu(pt.x, pt.y);
         return 0;
     }
     case WM_DROPFILES: {
@@ -11584,7 +11629,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.21", std::wstring(kAppVersion) == L"2.0.21",
+    all &= check("version is 2.0.22", std::wstring(kAppVersion) == L"2.0.22",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
