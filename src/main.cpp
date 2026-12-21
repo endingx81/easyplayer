@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.25";
+static const wchar_t* kAppVersion = L"2.0.26";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -4537,7 +4537,7 @@ enum {
     ID_MENU_SUB_EXPLORER = 3305, ID_MENU_BATCH_FILES = 3306,
     ID_MENU_BATCH_FOLDER = 3307, ID_MENU_SUB_SAVE_SMI = 3308,
     ID_MENU_SUB_SAVE_SRT = 3309, ID_MENU_SUB_SAVE_AS = 3310,
-    ID_MENU_SUB_EDIT = 3311, ID_MENU_WHISPER_FILE = 3390,
+    ID_MENU_SUB_EDIT = 3311,
     ID_MENU_PROGRESS_SHOW = 3391,
     ID_MENU_OPEN_URL = 3392, ID_MENU_MINI = 3393, ID_MENU_CLIP_SAVE = 3394,
     ID_MENU_GESTURE = 3395, ID_MENU_HOTKEY_EDIT = 3396,
@@ -4560,11 +4560,11 @@ enum {
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
-    ID_THEME_BASE = 3550, ID_WHISPER_MODEL_BASE = 3560,
+    ID_THEME_BASE = 3550,
     ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700,
     ID_EQ_BASE = 3730, ID_CHANNEL_BASE = 3740, ID_TONE_BASE = 3750,
     ID_COLOR_PRESET_BASE = 3760, ID_SUBSTYLE_BASE = 3770,
-    ID_SECONDARY_BASE = 3780, ID_WHISPER_LANG_BASE = 3900
+    ID_SECONDARY_BASE = 3780
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -5910,7 +5910,7 @@ static LRESULT CALLBACK SubTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
         if (id == ID_PROGRESS_HIDE) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"자막 번역은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'번역 진행 창 다시 열기'로 볼 수 있습니다.");
         } else if (id == IDCANCEL) {
             if (ui->summaryShown) {
                 DestroyWindow(hwnd);
@@ -5927,7 +5927,7 @@ static LRESULT CALLBACK SubTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
         if (ui && !ui->summaryShown) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"자막 번역은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'번역 진행 창 다시 열기'로 볼 수 있습니다.");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -7546,37 +7546,18 @@ static const Track* SelectedAudioTrack() {
         if (t.type == "audio" && t.selected) return &t;
     return nullptr;
 }
-static bool HasAudioTrack() {
-    for (auto& t : g_tracks)
-        if (t.type == "audio") return true;
-    return false;
-}
-// Menu/settings label + enabled state for the generate item.
-// Current-file extraction item label + enabled state. The 영상 자막
-// 추출 submenu itself is NEVER grayed (v2.0.18, user: right-click
-// menu에서 안 보임): a grayed popup cannot be opened, so the model/
-// language/file-pick items inside were invisible whenever no file
-// was playing. Reasons live on the items, not on the popup.
+// Single extraction entry label (v2.0.26, user: "현재파일 추출,
+// 선택해서 추출이 필요없이 추출창에서 시작만 있으면 되는데. 현재
+// 재생중인 영상이 선택된 상태이기만 하면되지나, 옵션 조종 후 이후에
+// 하면 되고"): menus/settings have ONE "영상 자막 추출…" item that
+// opens the extraction window with the playing file preselected;
+// options and the start button live in that window. The item is
+// always enabled (the window opens even with no file playing, in
+// file-pick state); while a job runs it reopens the progress window.
 static void WhisperMenuState(std::wstring& label, bool& enabled) {
-    label = L"현재 재생 파일에서 추출";
-    enabled = false;
-    if (g_whisperRunning) {
-        label += L" (생성 중…)";
-        return;
-    }
-    if (g_subTranslating) {
-        label += L" (번역 중…)";
-        return;
-    }
-    if (!HasFileNow()) {
-        label += L" (재생 파일 없음)";
-        return;
-    }
-    RefreshTracks();
-    if (!HasAudioTrack()) {
-        label += L" (오디오 트랙 없음)";
-        return;
-    }
+    label = g_whisperRunning
+                ? L"영상 자막 추출 (생성 중… 진행 창 열기)"
+                : L"영상 자막 추출…";
     enabled = true;
 }
 static void WhisperUiLog(WhisperUi& ui, const std::wstring& line) {
@@ -7616,7 +7597,7 @@ static void WhisperUiSetControlsEnabled(WhisperUi& ui, bool running) {
         EnableWindow(ui.startBtn,
                      (!running && !ui.files.empty()) ? TRUE : FALSE);
         SetWindowTextW(ui.startBtn,
-                       ui.runCount > 0 ? L"다시 변환" : L"변환 시작");
+                       ui.runCount > 0 ? L"다시 추출" : L"추출 시작");
     }
 }
 // Fill option combos from saved settings (model override wins).
@@ -7650,6 +7631,33 @@ static void WhisperUiSyncControls(WhisperUi& ui,
         SendMessageW(ui.autoTrCheck, BM_SETCHECK,
                      g_set.whisperAutoTranslate ? BST_CHECKED
                                                 : BST_UNCHECKED, 0);
+}
+// Idle state before the first run (v2.0.26): the window opens with
+// the playing file preselected (or empty for file-pick), options
+// editable, and nothing runs until 추출 시작 is pressed.
+// summaryShown=true makes X/닫기 close the window (nothing to hide).
+static void WhisperUiShowIdle(WhisperUi& ui) {
+    ui.summaryShown = true;
+    ui.finished = false;
+    ui.percent = 0;
+    if (ui.bar) SendMessageW(ui.bar, PBM_SETPOS, 0, 0);
+    if (ui.translateBtn) ShowWindow(ui.translateBtn, SW_HIDE);
+    if (ui.hideBtn) ShowWindow(ui.hideBtn, SW_HIDE);
+    if (ui.cancelBtn) {
+        SetWindowTextW(ui.cancelBtn, L"닫기");
+        EnableWindow(ui.cancelBtn, TRUE);
+    }
+    if (ui.label)
+        SetWindowTextW(
+            ui.label,
+            ui.files.empty()
+                ? L"파일 바꾸기로 영상/음성 파일을 고르고 옵션을 확인한 "
+                  L"뒤 '추출 시작'을 누르세요.\n파일 처음부터 끝까지 "
+                  L"음성을 추출해 자막을 만듭니다 (재생 위치와 무관)."
+                : L"선택된 파일을 파일 처음부터 끝까지 추출합니다. "
+                  L"옵션을 확인하고 '추출 시작'을 누르세요.\n재생/"
+                  L"일시정지/탐색을 해도 추출에는 영향이 없습니다.");
+    WhisperUiSetControlsEnabled(ui, false);
 }
 // Read the window options back into saved settings (so the menu and
 // settings tab agree with what the window last ran).
@@ -7723,7 +7731,7 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
                 WhisperUiLog(*ui, L"현재 재생 파일 선택: " + playing);
             } else if (ui->label) {
                 SetWindowTextW(ui->label,
-                               L"재생 중인 파일이 없습니다. 파일 선택으로 "
+                               L"재생 중인 파일이 없습니다. 파일 바꾸기로 "
                                L"골라주세요.");
             }
         } else if (id == ID_WHISPER_START && !g_whisperRunning &&
@@ -7733,7 +7741,7 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
         } else if (id == ID_PROGRESS_HIDE) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"자막 추출은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'영상 자막 추출…'으로 볼 수 있습니다.");
         } else if (id == ID_PROGRESS_TRANSLATE) {
             std::wstring saved = ui->offerSavedPath;
             std::wstring media = ui->offerMediaPath;
@@ -7758,7 +7766,7 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
         if (ui && !ui->summaryShown) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"자막 추출은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'영상 자막 추출…'으로 볼 수 있습니다.");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -7996,9 +8004,10 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
 }
 static void StartWhisperForFiles(HWND owner,
                                  const std::vector<std::wstring>& files,
-                                 const std::string& modelOverride = "") {
+                                 const std::string& modelOverride = "",
+                                 bool autoStart = true) {
     HWND anchor = owner ? owner : g_main;
-    if (files.empty()) return;
+    if (autoStart && files.empty()) return;
     if (g_whisperRunning || g_subTranslating) {
         ShowProgressWindow();
         SetStatusNote(g_whisperRunning
@@ -8017,7 +8026,12 @@ static void StartWhisperForFiles(HWND owner,
         WhisperUiRefreshFiles(*g_whisperUi);
         WhisperUiSyncControls(*g_whisperUi, modelOverride);
         g_progressWnd = g_whisperUi->dlg;
-        LaunchWhisperRun(g_whisperUiPtr);
+        if (autoStart) {
+            LaunchWhisperRun(g_whisperUiPtr);
+        } else {
+            WhisperUiShowIdle(*g_whisperUi);
+            ShowModelessWindow(g_whisperUi->dlg);
+        }
         return;
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
@@ -8068,7 +8082,7 @@ static void StartWhisperForFiles(HWND owner,
     // File row: current selection + pick / playing-file buttons.
     ui->fileEdit = mk(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 16, 80,
                       356, 28, 0, WS_EX_CLIENTEDGE);
-    ui->pickBtn = mk(L"BUTTON", L"파일 선택…",
+    ui->pickBtn = mk(L"BUTTON", L"파일 바꾸기…",
                      WS_TABSTOP | BS_PUSHBUTTON, 380, 80, 120, 28,
                      ID_WHISPER_PICK);
     ui->playingBtn = mk(L"BUTTON", L"현재 재생 파일",
@@ -8127,7 +8141,7 @@ static void StartWhisperForFiles(HWND owner,
     ui->hideBtn = mk(L"BUTTON", L"숨기기 (계속 진행)",
                      WS_TABSTOP | BS_PUSHBUTTON, cw - 436, ch - 48, 150, 32,
                      ID_PROGRESS_HIDE);
-    ui->startBtn = mk(L"BUTTON", L"변환 시작",
+    ui->startBtn = mk(L"BUTTON", L"추출 시작",
                       WS_TABSTOP | BS_PUSHBUTTON, cw - 276, ch - 48, 150, 32,
                       ID_WHISPER_START);
     ui->cancelBtn = mk(L"BUTTON", L"취소", WS_TABSTOP | BS_PUSHBUTTON,
@@ -8138,7 +8152,14 @@ static void StartWhisperForFiles(HWND owner,
     SetTimer(dlg, 1, 1000, nullptr);
     WhisperUiRefreshFiles(*ui);
     WhisperUiSyncControls(*ui, modelOverride);
-    LaunchWhisperRun(ui);
+    if (autoStart) {
+        LaunchWhisperRun(ui);
+    } else {
+        // Opened from the single menu/settings entry (v2.0.26):
+        // preselected file + options, run only on 추출 시작.
+        WhisperUiShowIdle(*ui);
+        ShowModelessWindow(dlg);
+    }
 }
 // Completion on the UI thread: apply the subtitle if it belongs to
 // the file playing NOW (the user may have switched files meanwhile),
@@ -8205,7 +8226,7 @@ static void FinishWhisperUi(WhisperUi& ui) {
         std::to_wstring(done) + L"개, 실패 " + std::to_wstring(failed) +
         L"개 (전체 " + std::to_wstring(ui.files.size()) + L"개)" + detail;
     if (applied) summary += L"\n재생 중인 파일이라 바로 적용했습니다.";
-    summary += L"\n파일/옵션을 바꿔 '다시 변환'으로 다시 진행할 수 "
+    summary += L"\n파일/옵션을 바꿔 '다시 추출'로 다시 진행할 수 "
                L"있습니다.";
     WhisperUiLog(ui, summary);
     if (ui.label) SetWindowTextW(ui.label, summary.c_str());
@@ -8247,53 +8268,41 @@ static void FinishWhisperUi(WhisperUi& ui) {
         ShowWindow(ui.dlg, SW_SHOWNOACTIVATE);
     MaybeCloseAfterJobs();
 }
-static void StartWhisperSubtitle(HWND owner,
-                                 const std::string& modelOverride = "") {
-    RefreshTracks();
-    std::wstring mediaPath;
-    bool hasFile;
-    {
-        std::lock_guard<std::mutex> lk(g_st.mu);
-        mediaPath = g_st.file;
-        hasFile = g_st.hasFile;
-    }
-    if (!hasFile || mediaPath.empty()) {
-        SetStatusNote(L"먼저 영상 파일을 열어주세요. 재생 중이 아닌 "
-                      L"파일은 자막 메뉴 > 영상 자막 추출 > '파일 "
-                      L"선택해서 추출'로 골라 변환할 수 있습니다.");
-        return;
-    }
-    if (!HasAudioTrack()) {
-        SetStatusNote(L"오디오 트랙이 없는 파일이라 영상 자막 추출을 "
-                      L"할 수 없습니다.");
-        return;
-    }
-    StartWhisperForFiles(owner, {mediaPath}, modelOverride);
-}
-// Pick separate media file(s) and queue them for extraction, whether
-// or not they are playing. Results are saved next to each file.
-static void StartWhisperPickFiles(HWND owner) {
+// The one extraction entry (v2.0.26): open the extraction window
+// with the currently playing file preselected (empty selection when
+// nothing is playing, so the user picks a file there), adjust
+// options in the window, and press 추출 시작. No separate
+// current-file / pick-file / per-model menu items anymore. While a
+// job runs this just reopens its progress window; an already-open
+// idle window is brought forward without clobbering the selection
+// or options the user set there.
+static void OpenWhisperWindow(HWND owner) {
     if (g_whisperRunning || g_subTranslating) {
         ShowProgressWindow();
-        SetStatusNote(L"자막 번역/생성이 진행 중입니다.");
+        SetStatusNote(g_whisperRunning
+                          ? L"음성인식 자막을 이미 생성 중입니다."
+                          : L"자막 번역이 진행 중입니다. 끝난 뒤 추출할 "
+                            L"수 있습니다.");
         return;
     }
-    auto files = OpenFilesDialog(false, true);
-    // Drop playlists/subtitles picked by mistake; keep media only.
-    std::vector<std::wstring> media;
-    for (auto& f : files) {
-        std::wstring ext = FileExtLower(f);
-        if (ext == L".m3u8" || ext == L".m3u" || IsSubtitleFile(f))
-            continue;
-        if (std::find(media.begin(), media.end(), f) == media.end())
-            media.push_back(f);
-    }
-    if (media.empty()) {
-        if (!files.empty())
-            SetStatusNote(L"영상/음성 파일을 골라주세요.");
+    if (g_whisperUi && g_whisperUi->dlg &&
+        IsWindow(g_whisperUi->dlg) && IsWindowVisible(g_whisperUi->dlg)) {
+        ShowModelessWindow(g_whisperUi->dlg);
         return;
     }
-    StartWhisperForFiles(owner, media);
+    std::wstring playing;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        if (g_st.hasFile) playing = g_st.file;
+    }
+    std::vector<std::wstring> files;
+    if (!playing.empty()) {
+        files = {playing};
+    } else if (g_whisperUi && g_whisperUi->dlg &&
+               IsWindow(g_whisperUi->dlg)) {
+        files = g_whisperUi->files;  // keep hidden window's selection
+    }
+    StartWhisperForFiles(owner, files, "", false);
 }
 
 // ---------- subtitle menu expansion (v2.0.13) ----------
@@ -8833,7 +8842,7 @@ static LRESULT CALLBACK BatchTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
         if (id == ID_PROGRESS_HIDE) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"일괄 번역은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'번역 진행 창 다시 열기'로 볼 수 있습니다.");
         } else if (id == IDCANCEL) {
             if (ui->summaryShown) {
                 DestroyWindow(hwnd);
@@ -8852,7 +8861,7 @@ static LRESULT CALLBACK BatchTranslateProc(HWND hwnd, UINT msg, WPARAM wp,
         if (ui && !ui->summaryShown) {
             ShowWindow(hwnd, SW_HIDE);
             SetStatusNote(L"일괄 번역은 계속 진행 중입니다. 자막 메뉴의 "
-                          L"'진행 창 다시 열기'로 볼 수 있습니다.");
+                          L"'번역 진행 창 다시 열기'로 볼 수 있습니다.");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -9344,69 +9353,6 @@ static HMENU BuildAudioMenu() {
     return m;
 }
 
-// 영상 자막 추출 submenu (right-click 자막 + CC menu): current-file
-// extraction, file-pick extraction (always available, even with no
-// file playing), model choice, speech language (자동인식 default).
-// The popup is always openable; unavailable actions are grayed with
-// the reason on the item itself.
-static HMENU BuildWhisperMenu() {
-    HMENU m = CreatePopupMenu();
-    if (AnyJobRunning()) {
-        AppendMenuW(m, MF_STRING, ID_MENU_PROGRESS_SHOW,
-                    L"진행 창 다시 열기 (생성/번역 중…)");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    }
-    {
-        std::wstring label;
-        bool enabled = false;
-        WhisperMenuState(label, enabled);
-        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
-                    ID_MENU_WHISPER, label.c_str());
-    }
-    AppendMenuW(m,
-                MF_STRING |
-                    ((g_subTranslating || g_whisperRunning) ? MF_GRAYED : 0),
-                ID_MENU_WHISPER_FILE,
-                L"파일 선택해서 추출… (여러 개 대기열, 재생 파일 없어도 가능)");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    {
-        std::wstring curLabel;
-        bool curEnabled = false;
-        WhisperMenuState(curLabel, curEnabled);
-        for (int i = 0; i < kWhisperModelCount; i++) {
-            const WhisperModelSpec& spec = kWhisperModels[i];
-            std::wstring label = std::wstring(spec.label) +
-                                 L" 모델로 현재 파일 추출";
-            if (WhisperModelDownloaded(spec)) label += L" (다운로드됨)";
-            AppendMenuW(m,
-                        MF_STRING | (curEnabled ? 0 : MF_GRAYED) |
-                            (g_set.whisperModel == spec.id ? MF_CHECKED : 0),
-                        ID_WHISPER_MODEL_BASE + i, label.c_str());
-        }
-    }
-    // Speech language for extraction (default: auto-recognition).
-    // Separate from Chrome live caption's 말하는 언어. Always
-    // changeable, even with no file playing.
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    HMENU lang = CreatePopupMenu();
-    AppendMenuW(lang,
-                MF_STRING |
-                    (WhisperLangCode(g_set.whisperLang) == "auto"
-                         ? MF_CHECKED
-                         : 0),
-                ID_WHISPER_LANG_BASE, L"자동인식 (기본값)");
-    for (int i = 0; i < kLangCount; i++) {
-        bool checked = g_set.whisperLang != "auto" &&
-                       WhisperLangCode(g_set.whisperLang) ==
-                           WhisperLangCode(kLangOptions[i].targetCode);
-        AppendMenuW(lang, MF_STRING | (checked ? MF_CHECKED : 0),
-                    ID_WHISPER_LANG_BASE + 1 + i, kLangOptions[i].label);
-    }
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)lang,
-                (L"추출 음성 언어: " + WhisperLangLabel(g_set.whisperLang))
-                    .c_str());
-    return m;
-}
 static HMENU BuildBatchMenu() {
     HMENU m = CreatePopupMenu();
     UINT flags = MF_STRING |
@@ -9433,13 +9379,13 @@ static HMENU BuildSubSaveMenu() {
 }
 // Shared 자막 도구 items for the CC menu and the right-click 자막 menu:
 // file open (탐색기), folder in Explorer, translate, batch translate,
-// 소리로 자막 추출 (model submenu), 수정된 자막 저장 (submenu).
+// 영상 자막 추출 (single item, v2.0.26), 수정된 자막 저장 (submenu).
 static void AppendSubtitleTools(HMENU m) {
-    if (AnyJobRunning()) {
+    // While extraction runs, the single 영상 자막 추출 item below
+    // reopens its window, so only translation needs this item.
+    if (g_subTranslating) {
         AppendMenuW(m, MF_STRING, ID_MENU_PROGRESS_SHOW,
-                    g_whisperRunning
-                        ? L"추출 진행 창 다시 열기 (생성 중…)"
-                        : L"번역 진행 창 다시 열기 (번역 중…)");
+                    L"번역 진행 창 다시 열기 (번역 중…)");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
@@ -9464,9 +9410,16 @@ static void AppendSubtitleTools(HMENU m) {
                              : 0),
                     (UINT_PTR)BuildBatchMenu(), label.c_str());
     }
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildWhisperMenu(),
-                g_whisperRunning ? L"영상 자막 추출 (음성인식, 생성 중…)"
-                                 : L"영상 자막 추출 (음성인식)");
+    {
+        // One entry only (v2.0.26): opens the extraction window
+        // with the playing file preselected; file change, model,
+        // language, device, format and start all live there.
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED),
+                    ID_MENU_WHISPER, label.c_str());
+    }
     {
         std::wstring label;
         bool enabled = false;
@@ -10163,23 +10116,6 @@ static void HandleMenuCommand(int id) {
         SetStatusNote(std::wstring(L"스킨: ") + kThemes[idx].label);
         return;
     }
-    if (id >= ID_WHISPER_MODEL_BASE &&
-        id < ID_WHISPER_MODEL_BASE + kWhisperModelCount) {
-        StartWhisperSubtitle(g_main,
-                             kWhisperModels[id - ID_WHISPER_MODEL_BASE].id);
-        return;
-    }
-    if (id >= ID_WHISPER_LANG_BASE &&
-        id < ID_WHISPER_LANG_BASE + 1 + kLangCount) {
-        int idx = id - ID_WHISPER_LANG_BASE;
-        g_set.whisperLang =
-            idx == 0 ? "auto" : kLangOptions[idx - 1].targetCode;
-        SaveSettings();
-        SetStatusNote(L"추출 음성 언어: " +
-                      WhisperLangLabel(g_set.whisperLang) +
-                      L" (크롬 자막 언어와 별개)");
-        return;
-    }
     if (id >= ID_CHAPTER_BASE && id < ID_CHAPTER_BASE + 100) {
         GoChapter(id - ID_CHAPTER_BASE);
         return;
@@ -10302,8 +10238,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_SUB_TRANSLATE: StartSubtitleTranslation(g_main); break;
     case ID_MENU_BATCH_FILES: StartBatchTranslateFiles(g_main); break;
     case ID_MENU_BATCH_FOLDER: StartBatchTranslateFolder(g_main); break;
-    case ID_MENU_WHISPER: StartWhisperSubtitle(g_main); break;
-    case ID_MENU_WHISPER_FILE: StartWhisperPickFiles(g_main); break;
+    case ID_MENU_WHISPER: OpenWhisperWindow(g_main); break;
     case ID_MENU_PROGRESS_SHOW: ShowProgressWindow(); break;
     case ID_MENU_SUB_SAVE_SMI: SaveEditedSubtitle(g_main, "smi"); break;
     case ID_MENU_SUB_SAVE_SRT: SaveEditedSubtitle(g_main, "srt"); break;
@@ -10674,7 +10609,7 @@ enum {
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
     SID_WHISPER_GENERATE, SID_SUB_FORMAT,
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
-    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_PICK, SID_WHISPER_DEVICE
+    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_DEVICE
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -10738,19 +10673,14 @@ static std::wstring UpdateStatusText() {
 }
 static void RefreshSettingsUpdate() {
     if (g_ctl.whisperBtn) {
-        if (g_whisperRunning) {
-            EnableWindow(g_ctl.whisperBtn, TRUE);
-            SetWindowTextW(g_ctl.whisperBtn,
-                           L"영상 자막 추출 (생성 중… 진행 창 열기)");
-        } else {
-            std::wstring label;
-            bool enabled = false;
-            WhisperMenuState(label, enabled);
-            EnableWindow(g_ctl.whisperBtn, enabled);
-            SetWindowTextW(g_ctl.whisperBtn,
-                           enabled ? L"영상 자막 추출 (현재 재생 파일)"
-                                   : label.c_str());
-        }
+        // Single entry (v2.0.26): always enabled; opens the
+        // extraction window (playing file preselected), or the
+        // progress window while a job runs.
+        std::wstring label;
+        bool enabled = false;
+        WhisperMenuState(label, enabled);
+        EnableWindow(g_ctl.whisperBtn, enabled);
+        SetWindowTextW(g_ctl.whisperBtn, label.c_str());
     }
     if (g_setUpdateStatus) SetWindowTextW(g_setUpdateStatus, UpdateStatusText().c_str());
     if (g_setUpdateInstall) {
@@ -11305,9 +11235,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"켜기/끄기입니다.", y, 36);
             y += 40;
             // 음성인식 자막 생성 (whisper.cpp, stage 5)
-            note(5, L"영상 자막 추출: 파일 처음부터 끝까지 인식합니다. "
-                    L"재생 위치와 무관하고 음성 언어 기본값은 자동인식"
-                    L"입니다 (위 크롬 자막 언어와 별개).",
+            note(5, L"영상 자막 추출: 아래 버튼으로 추출 창을 열면 "
+                    L"현재 재생 파일이 선택된 상태로 나옵니다. 파일 "
+                    L"처음부터 끝까지 인식하고 음성 언어 기본값은 "
+                    L"자동인식입니다 (위 크롬 자막 언어와 별개).",
                  y, 36);
             y += 44;
             {
@@ -11357,10 +11288,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
                 g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
             y += 30;
-            g_ctl.whisperBtn = button(5, L"영상 자막 추출 (현재 파일, 처음부터)", IX, y, 320,
+            g_ctl.whisperBtn = button(5, L"영상 자막 추출…", IX, y, 320,
                                       SID_WHISPER_GENERATE);
-            button(5, L"파일 선택해서 추출…", IX + 330, y, 206,
-                   SID_WHISPER_PICK);
         }
         // ---- 6/7 파일 연결 ----
         for (int cat = 0; cat < 2; cat++) {
@@ -11541,9 +11470,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             StartSubtitleTranslation(hwnd);
-        } else if (id == SID_WHISPER_GENERATE || id == SID_WHISPER_PICK) {
-            // Action button: save the whisper choices shown now, then
-            // generate with this dialog as the modal owner.
+        } else if (id == SID_WHISPER_GENERATE) {
+            // Single entry (v2.0.26): save the whisper choices shown
+            // now so the extraction window opens with them, then
+            // open that window (playing file preselected).
             int modelSel = CtlSel(g_ctl.whisperModel, 0);
             if (modelSel >= 0 && modelSel < kWhisperModelCount)
                 g_set.whisperModel = kWhisperModels[modelSel].id;
@@ -11553,14 +11483,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     ? "auto"
                     : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
                           .targetCode;
+            int devSel = CtlSel(g_ctl.whisperDevice, 0);
+            g_set.whisperDevice =
+                devSel == 1 ? "gpu" : devSel == 2 ? "cpu" : "auto";
             g_set.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
             g_set.subFileFormat =
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
-            if (id == SID_WHISPER_PICK)
-                StartWhisperPickFiles(hwnd);
-            else
-                StartWhisperSubtitle(hwnd);
+            OpenWhisperWindow(hwnd);
         } else if (id == SID_CAPTION) {
             OpenCaptionSettingsUi(hwnd);
         } else if (id == SID_PROGRAMS_LINK) {
@@ -12618,7 +12548,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.25", std::wstring(kAppVersion) == L"2.0.25",
+    all &= check("version is 2.0.26", std::wstring(kAppVersion) == L"2.0.26",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -13726,6 +13656,10 @@ static int RunSelfTest(const std::wstring& file) {
                 const MItem* it = findId(id);
                 return it && (it->state & MF_CHECKED);
             };
+            int whisperEntries = 0;
+            for (auto& it : items)
+                if (it.text.find(L"영상 자막 추출") != std::wstring::npos)
+                    whisperEntries++;
             bool structureOk =
                 top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|단축키 목록\tF1|단축키 바꾸기…|설정…|정보|종료|" &&
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
@@ -13752,18 +13686,14 @@ static int RunSelfTest(const std::wstring& file) {
                 subTr && subTr->text.find(L"번역") != std::wstring::npos &&
                 !(subTr->state & MF_GRAYED) &&
                 whisperItem &&
-                whisperItem->text.find(L"음성인식") != std::wstring::npos &&
+                whisperItem->text == L"영상 자막 추출…" &&
+                whisperItem->id == ID_MENU_WHISPER &&
                 !(whisperItem->state & MF_GRAYED) &&
-                findId(ID_WHISPER_MODEL_BASE) &&
-                findId(ID_WHISPER_MODEL_BASE + kWhisperModelCount - 1) &&
-                findId(ID_WHISPER_LANG_BASE) &&
-                checked(ID_WHISPER_LANG_BASE) &&  // 자동인식 기본값
-                findText(L"추출 음성 언어") &&
-                findId(ID_MENU_WHISPER) &&
-                findText(L"현재 재생 파일에서 추출") &&
-                findId(ID_MENU_WHISPER_FILE) &&
-                findText(L"파일 선택해서 추출") &&
-                checked(ID_WHISPER_MODEL_BASE + 2) &&  // small saved
+                whisperEntries == 1 &&  // single entry (v2.0.26)
+                !findText(L"현재 재생 파일에서 추출") &&
+                !findText(L"파일 선택해서 추출") &&
+                !findText(L"모델로 현재 파일 추출") &&
+                !findText(L"추출 음성 언어") &&
                 explorerItem &&
                 explorerItem->text.find(L"탐색기") != std::wstring::npos &&
                 !(explorerItem->state & MF_GRAYED) &&
@@ -13808,9 +13738,10 @@ static int RunSelfTest(const std::wstring& file) {
                          recentOff && (recentOff->state & MF_GRAYED) &&
                          !findId(ID_RECENT_BASE));
             g_set.recentOn = true;
-            // No file playing: 영상 자막 추출 popup must still open
-            // (not grayed), file-pick extraction stays available, and
-            // only the current-file item is grayed with its reason.
+            // No file playing: the single 영상 자막 추출… item stays
+            // enabled (the window opens in file-pick state) and no
+            // split current-file/pick-file/model items remain, in
+            // both the right-click 자막 menu and the CC menu.
             {
                 bool savedHasFile;
                 {
@@ -13818,27 +13749,37 @@ static int RunSelfTest(const std::wstring& file) {
                     savedHasFile = g_st.hasFile;
                     g_st.hasFile = false;
                 }
+                auto singleWhisperEntry = [&]() {
+                    int count = 0;
+                    const MItem* only = nullptr;
+                    for (auto& it : items)
+                        if (it.text.find(L"영상 자막 추출") !=
+                            std::wstring::npos) {
+                            count++;
+                            only = &it;
+                        }
+                    return count == 1 && only &&
+                           only->id == ID_MENU_WHISPER &&
+                           only->text == L"영상 자막 추출…" &&
+                           !(only->state & MF_GRAYED) &&
+                           !findText(L"현재 재생 파일에서 추출") &&
+                           !findText(L"파일 선택해서 추출");
+                };
                 items.clear();
                 menu = BuildContextMenu();
                 walk(menu, 0);
                 DestroyMenu(menu);
-                const MItem* pop = findText(L"영상 자막 추출");
-                const MItem* cur = findId(ID_MENU_WHISPER);
-                const MItem* pick = findId(ID_MENU_WHISPER_FILE);
-                bool noFileOk =
-                    pop && !(pop->state & MF_GRAYED) && cur &&
-                    (cur->state & MF_GRAYED) &&
-                    cur->text.find(L"재생 파일 없음") !=
-                        std::wstring::npos &&
-                    pick && !(pick->state & MF_GRAYED) &&
-                    findId(ID_WHISPER_MODEL_BASE) &&
-                    findId(ID_WHISPER_LANG_BASE) &&
-                    checked(ID_WHISPER_LANG_BASE);
+                bool noFileOk = singleWhisperEntry();
+                items.clear();
+                menu = BuildSubMenu();
+                walk(menu, 0);
+                DestroyMenu(menu);
+                noFileOk = noFileOk && singleWhisperEntry();
                 {
                     std::lock_guard<std::mutex> lk(g_st.mu);
                     g_st.hasFile = savedHasFile;
                 }
-                all &= check("whisper menu visible with no file",
+                all &= check("single whisper entry, no file (ctx+CC)",
                              noFileOk);
             }
 
@@ -14353,7 +14294,11 @@ static int RunSelfTest(const std::wstring& file) {
             tabSwitch = videoShown &&
                 SendMessageW(g_ctl.skip, CB_GETCURSEL, 0, 0) == 2 &&
                 SendMessageW(g_ctl.bright, TBM_GETPOS, 0, 0) == 33;
+            wchar_t whisperBtnText[128] = {};
+            if (g_ctl.whisperBtn)
+                GetWindowTextW(g_ctl.whisperBtn, whisperBtnText, 128);
             bool subTrCtlOk =
+                std::wstring(whisperBtnText) == L"영상 자막 추출…" &&
                 g_ctl.subTrSource &&
                 SendMessageW(g_ctl.subTrSource, CB_GETCOUNT, 0, 0) ==
                     kLangCount + 1 &&
@@ -14560,16 +14505,60 @@ static int RunSelfTest(const std::wstring& file) {
             if (!WhisperModelDownloaded(kWhisperModels[i])) continue;
             g_set.whisperModel = kWhisperModels[i].id;
             whisperNote = kWhisperModels[i].id;
-            StartWhisperForFiles(
-                fakeMain, {L"D:\\tmp\\easyplayer_selftest_missing.mkv"});
+            // Single entry (v2.0.26): opening preselects the playing
+            // file and stays idle until 추출 시작 is pressed.
+            std::wstring savedFile;
+            bool savedHasFile2;
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                savedFile = g_st.file;
+                savedHasFile2 = g_st.hasFile;
+                g_st.file =
+                    L"D:\\tmp\\easyplayer_selftest_missing.mkv";
+                g_st.hasFile = true;
+            }
+            OpenWhisperWindow(fakeMain);
             pump(200);
-            bool wStarted = g_progressWnd != nullptr;
+            wchar_t idleFileText[256] = {};
+            wchar_t startText[64] = {};
+            if (g_whisperUi && g_whisperUi->fileEdit)
+                GetWindowTextW(g_whisperUi->fileEdit, idleFileText, 256);
+            if (g_whisperUi && g_whisperUi->startBtn)
+                GetWindowTextW(g_whisperUi->startBtn, startText, 64);
+            bool idleOk =
+                g_progressWnd && g_whisperUi && !g_whisperRunning &&
+                g_whisperUi->files.size() == 1 &&
+                g_whisperUi->files[0].find(L"missing.mkv") !=
+                    std::wstring::npos &&
+                std::wstring(idleFileText).find(L"missing.mkv") !=
+                    std::wstring::npos &&
+                std::wstring(startText) == L"추출 시작" &&
+                IsWindowEnabled(g_whisperUi->startBtn) &&
+                IsWindowEnabled(g_whisperUi->pickBtn) &&
+                SendMessageW(g_whisperUi->modelCombo, CB_GETCOUNT, 0,
+                             0) == kWhisperModelCount &&
+                SendMessageW(g_whisperUi->langCombo, CB_GETCURSEL, 0,
+                             0) == 0 &&  // 자동인식 기본값
+                SendMessageW(g_whisperUi->deviceCombo, CB_GETCOUNT, 0,
+                             0) == 3 &&
+                SendMessageW(g_whisperUi->formatCombo, CB_GETCOUNT, 0,
+                             0) == 2;
+            if (g_progressWnd)
+                SendMessageW(g_progressWnd, WM_COMMAND,
+                             ID_WHISPER_START, 0);
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                g_st.file = savedFile;
+                g_st.hasFile = savedHasFile2;
+            }
+            pump(200);
+            bool wStarted = idleOk && g_progressWnd != nullptr;
             for (int j = 0; j < 100 && g_whisperRunning; j++) pump(100);
             bool wDone = !g_whisperRunning && g_whisperUi &&
                          g_whisperUi->summaryShown &&
                          IsWindowEnabled(fakeMain);
             // Rerun from the same window (v2.0.25): controls back on,
-            // change format to SRT + other file, press 다시 변환.
+            // change format to SRT + other file, press 다시 추출.
             bool rerunOk = false;
             if (wDone && g_whisperUi->startBtn &&
                 IsWindowEnabled(g_whisperUi->startBtn) &&
@@ -14636,8 +14625,34 @@ static int RunSelfTest(const std::wstring& file) {
             }
             if (g_progressWnd) SendMessageW(g_progressWnd, WM_CLOSE, 0, 0);
             pump(100);
-            whisperOk = wStarted && wDone && rerunOk && !g_progressWnd;
+            bool closedAfterRerun = !g_progressWnd;
+            // No file playing: window opens in file-pick state.
+            bool noFileIdleOk = false;
+            {
+                bool savedHasFile3;
+                {
+                    std::lock_guard<std::mutex> lk(g_st.mu);
+                    savedHasFile3 = g_st.hasFile;
+                    g_st.hasFile = false;
+                }
+                OpenWhisperWindow(fakeMain);
+                pump(200);
+                noFileIdleOk =
+                    g_progressWnd && g_whisperUi && !g_whisperRunning &&
+                    g_whisperUi->files.empty() &&
+                    !IsWindowEnabled(g_whisperUi->startBtn) &&
+                    IsWindowEnabled(g_whisperUi->pickBtn);
+                if (g_progressWnd)
+                    SendMessageW(g_progressWnd, WM_COMMAND, IDCANCEL, 0);
+                pump(100);
+                noFileIdleOk = noFileIdleOk && !g_progressWnd;
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                g_st.hasFile = savedHasFile3;
+            }
+            whisperOk = wStarted && wDone && rerunOk &&
+                        closedAfterRerun && noFileIdleOk;
             whisperNote += rerunOk ? "+rerun" : "+rerunFAIL";
+            whisperNote += noFileIdleOk ? "+idle" : "+idleFAIL";
             break;
         }
         // Batch window with a missing subtitle file.
