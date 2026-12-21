@@ -41,7 +41,7 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "dwmapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.29";
+static const wchar_t* kAppVersion = L"2.0.30";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -925,7 +925,10 @@ struct Settings {
     bool muted = false;
     int skipSec = 10;          // 5 / 10 / 30
     bool captionOn = true;     // Chrome live caption on/off (main-bar toggle)
-    int soundOutput = 0;       // 0 chrome audible, 1 native audible (chrome at caption-minimum volume)
+    // No sound-output option (v2.0.30, user): sound always comes from
+    // the player (native mpv); Chrome only listens at caption-minimum
+    // volume while captions are on. A legacy "soundOutput" key in
+    // settings.ini is ignored on load and dropped on the next save.
     bool ccOn = true;
     int fileAssoc = -1;        // legacy: -1 never chosen, 0 none, 1 some registered
     // 일반
@@ -1033,7 +1036,7 @@ static void LoadSettings() {
     g_set.skipSec = getI("skipSec", 10);
     if (g_set.skipSec != 5 && g_set.skipSec != 10 && g_set.skipSec != 30) g_set.skipSec = 10;
     g_set.captionOn = getB("captionOn", true);
-    g_set.soundOutput = std::clamp(getI("soundOutput", 0), 0, 1);
+    // legacy soundOutput key deliberately not read (v2.0.30)
     g_set.ccOn = getB("ccOn", true);
     g_set.fileAssoc = getI("fileAssoc", -1);
     g_set.startMode = std::clamp(getI("startMode", 0), 0, 2);
@@ -1146,7 +1149,6 @@ static void SaveSettings() {
     boolean("muted", g_set.muted);
     integer("skipSec", g_set.skipSec);
     boolean("captionOn", g_set.captionOn);
-    integer("soundOutput", g_set.soundOutput);
     boolean("ccOn", g_set.ccOn);
     integer("fileAssoc", g_set.fileAssoc);
     integer("startMode", g_set.startMode);
@@ -1443,24 +1445,26 @@ static bool g_eofHandled = false;
 // (mpv's own ab-loop would loop only the video side).
 static double g_abA = -1, g_abB = -1;
 static double g_pendingStartPos = -1;  // bookmark jump into another file
+// Intended playback start position while the Chrome handshake is
+// pending. If Chrome was launched lazily and its audio page connects
+// after SendLoadCmd was broadcast, the /events handler loads the
+// stream at this position instead of mpv's not-yet-seeked position.
+static std::atomic<double> g_pendingChromeStartPos{-1};
 static long long g_pendingChromeSyncMs = 0;  // sub-seek chrome resync due
 
-// Chrome is never muted (muted media gets no live captions, user
-// 2026-12-21). When native (mpv) is the audible output, Chrome keeps
-// playing at this caption-minimum volume instead: 0.001 = -60dB,
-// inaudible under the native sound, while the caption engine still
-// hears the stream (measured 2026-12-21, see GEMINI.md).
+// Sound always comes from the player (native mpv); there is no
+// sound-output option anymore (v2.0.30, user: the caption-minimum
+// volume was verified in v2.0.24, so Chrome never needs to be the
+// audible output). Chrome is never muted (muted media gets no live
+// captions, user 2026-12-21): while captions are on it keeps playing
+// at this caption-minimum volume, 0.001 = -60dB, inaudible under the
+// native sound, while the caption engine still hears the stream
+// (measured 2026-12-21, see GEMINI.md). User volume/mute only affect
+// the native sound, never this feed.
 static const double kChromeCaptionVolume = 0.001;
 static bool ChromeMuted() { return false; }
 static double ChromeAudioVolume() {
-    if (g_set.soundOutput == 1)
-        return g_set.captionOn ? kChromeCaptionVolume : 0.0;
-    double v = g_set.muted ? 0.0 : g_set.volume;
-    // Even at user volume 0 / mute, keep the caption feed alive at
-    // the inaudible minimum while captions are on.
-    if (g_set.captionOn && v < kChromeCaptionVolume)
-        v = kChromeCaptionVolume;
-    return v;
+    return g_set.captionOn ? kChromeCaptionVolume : 0.0;
 }
 extern std::atomic<bool> g_pendingStart;  // defined in playback/sync section
 
@@ -1555,8 +1559,8 @@ static std::string GetQueryParam(const std::string& path, const std::string& key
 }
 
 // Equalizer / channel-mix filters (v2.0.15). The same ffmpeg filter
-// syntax is used for the Chrome audio stream (-af) and for native
-// playback (mpv af=lavfi=[...]), so both sound outputs match.
+// syntax is used for the Chrome caption stream (-af) and for native
+// playback (mpv af=lavfi=[...]), so captions hear what the user hears.
 static std::string EqFilter(int preset) {
     auto band = [](int f, int g) {
         return "equalizer=f=" + std::to_string(f) +
@@ -1723,6 +1727,7 @@ static void MaybeCloseAfterJobs() {
 // Bubble window state for /state diagnostics (defined with the
 // bubble hide/show code below).
 static void BubbleStateForReport(int& count, int& alpha, long long& ex);
+static bool ChromeRunning();  // defined in the Chrome section below
 static void HandleConn(SOCKET s) {
     std::string req;
     char buf[8192];
@@ -1810,7 +1815,10 @@ static void HandleConn(SOCKET s) {
         std::wstring file;
         { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
         if (!file.empty()) {
-            double pos = std::max(0.0, g_mpv.GetDouble("time-pos", 0) -
+            double base = g_pendingStart && g_pendingChromeStartPos.load() >= 0
+                              ? g_pendingChromeStartPos.load()
+                              : g_mpv.GetDouble("time-pos", 0);
+            double pos = std::max(0.0, base -
                                            g_set.audioDelayMs / 1000.0);
             bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
             char j[256];
@@ -1857,7 +1865,7 @@ static void HandleConn(SOCKET s) {
             snprintf(b, sizeof b,
                      "{\"hasFile\":%s,\"chromeConnected\":%s,\"chromePos\":%.3f,\"chromePaused\":%s,"
                      "\"chromeMuted\":%s,\"chromeVolume\":%.4f,\"volume\":%.3f,\"corrections\":%d,\"mpvPos\":%.3f,\"mpvPaused\":%s,"
-                     "\"captionOn\":%s,\"mpvMuted\":%s,"
+                     "\"captionOn\":%s,\"mpvMuted\":%s,\"chromeRunning\":%s,"
                      "\"bubbleCount\":%d,\"bubbleAlpha\":%d,\"bubbleEx\":%lld,"
                      "\"playlist\":%zu,\"playIndex\":%d,\"version\":\"%s\",\"chromeVis\":\"%s\"}",
                      g_st.hasFile ? "true" : "false", g_st.chromeConnected ? "true" : "false",
@@ -1867,6 +1875,7 @@ static void HandleConn(SOCKET s) {
                      g_mpv.GetDouble("time-pos", 0), g_mpv.GetFlag("pause", false) ? "true" : "false",
                      g_set.captionOn ? "true" : "false",
                      g_mpv.GetFlag("mute", false) ? "true" : "false",
+                     ChromeRunning() ? "true" : "false",
                      bubbleCount, bubbleAlpha, bubbleEx,
                      g_playlist.size(), g_playIndex, WideToUtf8(kAppVersion).c_str(),
                      g_st.chromeVis.c_str());
@@ -2066,6 +2075,27 @@ static void SeedChromeProfile() {
 static std::atomic<DWORD> g_chromePid{0};
 static std::atomic<HWND> g_chromeHwnd{nullptr};
 static std::atomic<bool> g_captionSettingsOpen{false};
+// True once this process has launched the dedicated Chrome and has not
+// closed it since. Chrome is launched lazily (v2.0.30): only while
+// captions are on, or when the user explicitly opens the caption
+// settings page. With captions saved off, startup and playback never
+// start Chrome at all.
+static std::atomic<bool> g_chromeLaunched{false};
+static bool ChromeRunning() {
+    if (!g_chromeLaunched) return false;
+    DWORD pid = g_chromePid.load();
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+// Pure launch decision, unit-checked in selftest.
+static bool ShouldLaunchChromeForCaptions(bool captionOn, bool chromeRunning) {
+    return captionOn && !chromeRunning;
+}
 
 static bool LaunchChrome(std::wstring& err) {
     std::wstring chrome = FindChrome();
@@ -2096,6 +2126,7 @@ static bool LaunchChrome(std::wstring& err) {
     }
     g_chromePid = pi.dwProcessId;
     g_chromeHwnd = nullptr;
+    g_chromeLaunched = true;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
@@ -2254,6 +2285,25 @@ static void ApplyChromeWindowModeSoon() {
         Sleep(300);
         ApplyChromeWindowMode();  // Chrome may reset styles during startup
     }).detach();
+}
+
+// Close the dedicated Chrome (graceful window close, same as app
+// exit). Used when the caption settings page was opened explicitly
+// while captions are off: once its tab closes, Chrome goes away again
+// instead of lingering as a ghost the user never asked for. Toggling
+// captions off during playback deliberately keeps Chrome running
+// (bubble hidden) so re-enabling is instant; a restart with captions
+// saved off never launches it.
+static void CloseChromeIfCaptionOff() {
+    if (g_set.captionOn || !ChromeRunning()) return;
+    HWND hwnd = FindChromeWindow();
+    if (!hwnd) hwnd = FindChromeWindowEarly();
+    if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    g_chromeLaunched = false;
+    g_chromePid = 0;
+    g_chromeHwnd = nullptr;
+    std::lock_guard<std::mutex> lk(g_st.mu);
+    g_st.chromeConnected = false;
 }
 
 // ---------- caption bubble window hide/show (the caption toggle) ----------
@@ -3258,6 +3308,14 @@ static CaptionPrefs g_captionPrevPrefs;
 static void RequestCaptionPrefApply(const CaptionPrefs& prefs,
                                     const CaptionPrefs& prev,
                                     bool restartOnDone) {
+    // Captions off + Chrome not running: do not launch Chrome just to
+    // write prefs (v2.0.30). The saved settings are the desired state;
+    // EnsureChromeForCaptions syncs them when captions are turned on.
+    if (g_selfTest ||
+        (!g_set.captionOn && !ChromeRunning() && !g_captionSettingsOpen)) {
+        CaptionToggleLog("pref apply skipped: captions off, chrome not running");
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_captionApplyMu);
         g_captionApplyPending = CaptionApplyRequest{prefs, prev, restartOnDone};
@@ -3314,10 +3372,9 @@ static void RequestCaptionPrefApply(const CaptionPrefs& prefs,
         if (again) RequestCaptionPrefApply(req.prefs, req.prev, req.restartOnDone);
     }).detach();
 }
-// Apply the caption toggle state: hide/show the bubble window now;
-// the guard thread keeps applying it to bubbles created later. The
-// engine, audio feed, sound routing and prefs are not touched, so
-// toggling is instant and cannot lose the bubble.
+// Apply the caption toggle state (definition below): turning on
+// launches Chrome lazily if needed, then hide/show the bubble window;
+// the guard thread keeps applying it to bubbles created later.
 static void ApplyCaptionToggleState(bool prevCaptionOn);
 static void SetChromeCaption(bool on) {
     bool prev = g_set.captionOn;
@@ -3349,6 +3406,33 @@ static void SyncCaptionPrefOnStartup() {
         prev.captionOn = g_set.captionOn;
         RequestCaptionPrefApply(want, prev, false);
     }
+}
+
+// Launch Chrome if captions are on and it is not running yet.
+// Returns true when Chrome is running (already or newly launched).
+// With captions off this is a no-op and never starts Chrome: startup,
+// playback and the toggle-off state all stay Chrome-free until the
+// user turns captions on (v2.0.30, user request). A newly launched
+// audio page connects over /events and the server sends it a load
+// command at the current playback position, so turning captions on
+// mid-playback attaches the stream in sync; the window is ghosted
+// before first paint like any other launch.
+static bool EnsureChromeForCaptions() {
+    // Selftest never launches the real Chrome (user profile); the
+    // launch decision is unit-checked there and the actual launch is
+    // verified on the GUI surface.
+    if (g_selfTest) return false;
+    if (!ShouldLaunchChromeForCaptions(g_set.captionOn, ChromeRunning()))
+        return ChromeRunning();
+    std::wstring err;
+    if (!LaunchChrome(err)) {
+        CaptionToggleLog("chrome launch for captions failed");
+        return false;
+    }
+    ApplyChromeWindowModeSoon();  // always ghost-hidden
+    SyncCaptionPrefOnStartup();   // re-arm pref / apply saved language
+    CaptionToggleLog("chrome launched for captions");
+    return true;
 }
 
 // ---------- file association (user opt-in only, per extension) ----------
@@ -3703,16 +3787,10 @@ static long long g_lastSeekMs = 0;
 // reloaded so recognition restarts in the new language (the caption
 // toggle itself never reloads anything). Due time (ms), 0 = none.
 static long long g_captionRestartDueMs = 0;
-// While the audio page reloads for a language change, native (mpv)
-// sound covers the gap so the user hears no dropout; SyncTick hands
-// sound back to Chrome once its audio is playing in sync again.
-static bool g_captionCoverActive = false;
-static long long g_captionCoverUntilMs = 0;
-// mpv is muted only while Chrome is the audible output. The caption
-// toggle does not affect sound routing: off only hides the bubble.
-static bool MpvMuted() {
-    return g_set.soundOutput == 0 && !g_captionCoverActive;
-}
+// Sound always comes from the player (v2.0.30): mpv is never muted
+// for routing. The caption toggle does not affect sound at all.
+static bool MpvMuted() { return false; }
+static bool EnsureChromeForCaptions();  // defined in the caption section
 static void RefreshPlaylistUi();  // fwd
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
@@ -3725,8 +3803,9 @@ static double ChromePosFor(double videoPos) {
     return std::max(0.0, videoPos - g_set.audioDelayMs / 1000.0);
 }
 static void SendLoadCmd(double pos, bool playing) {
-    // Audio is always fed to Chrome, toggle on or off: off only
-    // hides the bubble window, the engine keeps listening.
+    // Feed the stream to Chrome when it is running. With captions off
+    // and Chrome never launched this broadcast simply has no clients;
+    // playback and native sound do not depend on it.
     char j[256];
     snprintf(j, sizeof j, "{\"cmd\":\"load\",\"pos\":%.3f,\"playing\":%s,\"volume\":%.3f,\"muted\":%s,\"rate\":%.3f}",
              ChromePosFor(pos), playing ? "true" : "false",
@@ -3955,13 +4034,31 @@ static void LoadFileAt(int index) {
     snprintf(rb, sizeof rb, "%.3f", g_rate);
     g_mpv.SetProp("speed", rb);
     ApplyMpvSettings();
+    // Chrome only exists while captions are on (v2.0.30). Captions
+    // off: never launch it for playback; mpv starts right away with
+    // native sound. Captions on: launch now if needed (e.g. Chrome
+    // died) and keep the handshake so captions start in sync.
+    bool chromeReady = g_set.captionOn && EnsureChromeForCaptions();
     SendLoadCmd(startPos, true);
     // Ghost-hidden window is "visible" to Chrome from the start, so
     // Live Caption attaches without ever showing the window. Just make
     // sure the ghost attributes are still in place.
     EnsureChromeGhost();
-    g_pendingStart = true;
-    g_pendingStartMs = NowMs();
+    if (chromeReady) {
+        g_pendingStart = true;
+        g_pendingStartMs = NowMs();
+        g_pendingChromeStartPos = startPos;
+    } else {
+        // No Chrome handshake: seek + play immediately (native sound).
+        g_pendingStart = false;
+        g_pendingChromeStartPos = -1;
+        if (startPos > 0) {
+            char sb[64];
+            snprintf(sb, sizeof sb, "%.3f", startPos);
+            g_mpv.Cmd({"seek", sb, "absolute"});
+        }
+        g_mpv.SetProp("pause", "no");
+    }
     g_captionRestartDueMs = 0;  // this load supersedes a pending reload
     g_lastCorrectionMs = NowMs();
     g_pendingSubApply = true;
@@ -4560,12 +4657,20 @@ static void ApplyVolume() {
     BroadcastCmd(j);
 }
 // Caption toggle apply (see SetChromeCaption): hide/show the bubble
-// window itself. Engine, audio feed, sound routing and prefs are
-// untouched; the guard thread applies the same state to bubble
+// window itself; the guard thread applies the same state to bubble
 // windows created later (first caption, new file, Chrome restart).
+// Turning captions ON launches Chrome first if it is not running
+// (v2.0.30 lazy launch): the audio page then connects and is sent a
+// load command at the current playback position. Turning OFF keeps
+// Chrome running with the bubble hidden, so re-enabling is instant
+// and cannot lose the bubble; a restart with captions saved off
+// never launches Chrome. Sound is always native either way.
 static void ApplyCaptionToggleState(bool prevCaptionOn) {
     (void)prevCaptionOn;
-    ApplyVolume();  // native mode: Chrome volume 0 <-> caption minimum
+    if (g_set.captionOn && !EnsureChromeForCaptions())
+        SetStatusNote(L"크롬을 시작하지 못해 실시간 자막을 받을 수 "
+                      L"없습니다. 소리는 플레이어에서 나옵니다.");
+    ApplyVolume();  // Chrome volume 0 <-> caption minimum (0.001)
     int acted = ApplyCaptionBubbleVisibility(true);
     CaptionToggleLog(std::string("caption toggle ") +
                      (g_set.captionOn ? "on: bubble shown" : "off: bubble hidden") +
@@ -4649,10 +4754,12 @@ static void SyncTick() {
             g_mpv.Cmd({"seek", b, "absolute"});
             g_mpv.SetProp("pause", "no");
             g_pendingStart = false;
+            g_pendingChromeStartPos = -1;
             g_lastCorrectionMs = now;
         } else if (now - g_pendingStartMs > 12000) {
             g_mpv.SetProp("pause", "no");
             g_pendingStart = false;
+            g_pendingChromeStartPos = -1;
             g_lastCorrectionMs = now;
         }
         return;
@@ -4661,36 +4768,16 @@ static void SyncTick() {
     // Language/translate change: reload the whole audio page so
     // recognition restarts in the new language. The page reconnects
     // over /events and the server sends load at the current position.
-    // Video keeps playing; native sound covers the reload gap when
-    // Chrome is the audible output. The bubble guard keeps the bubble
+    // Sound is always native, so the reload gap is inaudible; only
+    // captions pause briefly. The bubble guard keeps the bubble
     // hidden across the reload when the toggle is off. (The caption
     // toggle itself never schedules this.)
     if (g_captionRestartDueMs && now >= g_captionRestartDueMs) {
         g_captionRestartDueMs = 0;
-        if (!g_mpv.GetFlag("eof-reached", false)) {
+        if (ChromeRunning() && !g_mpv.GetFlag("eof-reached", false)) {
             BroadcastCmd("{\"cmd\":\"reload\"}");
-            if (!mpvPaused && g_set.soundOutput == 0) {
-                g_captionCoverActive = true;
-                g_captionCoverUntilMs = now + 10000;
-                g_mpv.SetProp("mute", "no");
-            }
             g_lastCorrectionMs = now;
             CaptionToggleLog("audio page reload for language change");
-        }
-    }
-    // Hand sound back to Chrome once its reloaded audio is playing
-    // near the video position (or after the cover timeout).
-    if (g_captionCoverActive) {
-        double diff = (chromePos - mpvPos) + g_set.audioDelayMs / 1000.0;
-        bool chromeBack = connected && !chromePaused &&
-                          now - reportMs < 1500 && chromePos > 0 &&
-                          std::fabs(diff) < 2.5;
-        if (chromeBack || now >= g_captionCoverUntilMs) {
-            g_captionCoverActive = false;
-            g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
-            CaptionToggleLog(chromeBack
-                ? "native cover ended: chrome audio back in sync"
-                : "native cover ended: timeout");
         }
     }
 
@@ -4808,7 +4895,7 @@ enum {
     ID_MENU_WINSIZE_FIT, ID_PL_PLAY, ID_PL_REMOVE, ID_PL_EXPLORER,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
-    ID_ROTATE_BASE = 3520, ID_SOUND_BASE = 3530, ID_SUBDELAY_BASE = 3540,
+    ID_ROTATE_BASE = 3520, ID_SUBDELAY_BASE = 3540,
     ID_THEME_BASE = 3550,
     ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700,
     ID_EQ_BASE = 3730, ID_CHANNEL_BASE = 3740, ID_TONE_BASE = 3750,
@@ -10458,23 +10545,14 @@ static HMENU BuildVideoMenu() {
     }
     return m;
 }
-static HMENU BuildSoundOutputMenu() {
-    static const wchar_t* labels[] = {
-        L"크롬에서 소리 (자막이 확실히 들음)",
-        L"플레이어에서 소리 (크롬은 최소 볼륨으로 자막만)"};
-    HMENU m = CreatePopupMenu();
-    for (int i = 0; i < 2; i++)
-        AppendMenuW(m, MF_STRING | (g_set.soundOutput == i ? MF_CHECKED : 0),
-                    ID_SOUND_BASE + i, labels[i]);
-    return m;
-}
+// No sound-output menu (v2.0.30): sound always comes from the
+// player; Chrome only listens at caption-minimum volume.
 static HMENU BuildSoundMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_set.muted ? MF_CHECKED : 0),
                 ID_MENU_MUTE, L"음소거\tM");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildAudioMenu(), L"오디오 트랙");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSoundOutputMenu(), L"소리 출력");
     {
         HMENU d = CreatePopupMenu();
         AppendMenuW(d, MF_STRING, ID_MENU_AUDIO_DELAY_DOWN,
@@ -10688,13 +10766,6 @@ static void HandleMenuCommand(int id) {
         g_set.rotation = (id - ID_ROTATE_BASE) * 90;
         SaveSettings();
         ApplyMpvSettings();
-        return;
-    }
-    if (id >= ID_SOUND_BASE && id < ID_SOUND_BASE + 2) {
-        g_set.soundOutput = id - ID_SOUND_BASE;
-        SaveSettings();
-        ApplyVolume();  // mpv mute + Chrome mute follow immediately
-        if (g_main) RefreshUi();
         return;
     }
     if (id >= ID_THEME_BASE && id < ID_THEME_BASE + kThemeCount) {
@@ -11224,7 +11295,7 @@ enum {
     SID_SKIP, SID_RATE, SID_RESUME, SID_REPEAT,
     SID_ASPECT, SID_ROTATION, SID_BRIGHT, SID_CONTRAST, SID_SATURATION,
     SID_VIDEO_RESET,
-    SID_SOUND, SID_LOUDNORM, SID_AUDIO_DELAY,
+    SID_LOUDNORM, SID_AUDIO_DELAY,
     SID_CC, SID_SUB_AUTO, SID_SUB_SIZE, SID_SUB_POS, SID_SUB_COLOR,
     SID_SUB_DELAY,
     SID_CAPTION_TOGGLE, SID_TRANSLATE_TOGGLE, SID_CAPTION_LANG,
@@ -11266,7 +11337,7 @@ struct SetCtls {
     HWND flipH = nullptr, flipV = nullptr, deinterlace = nullptr;
     HWND tone = nullptr, eq = nullptr, channel = nullptr;
     HWND tray = nullptr;
-    HWND sound = nullptr, loudnorm = nullptr;
+    HWND loudnorm = nullptr;
     HWND audioDelay = nullptr, audioDelayVal = nullptr;
     HWND cc = nullptr, subAuto = nullptr;
     HWND subSize = nullptr, subSizeVal = nullptr;
@@ -11455,7 +11526,6 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.eqPreset = CtlSel(g_ctl.eq, d.eqPreset);
     d.channelMix = CtlSel(g_ctl.channel, d.channelMix);
     d.trayMinimize = CtlChecked(g_ctl.tray);
-    d.soundOutput = CtlSel(g_ctl.sound, d.soundOutput);
     d.loudnorm = CtlChecked(g_ctl.loudnorm);
     d.audioDelayMs = CtlSlider(g_ctl.audioDelay, d.audioDelayMs);
     d.ccOn = CtlChecked(g_ctl.cc);
@@ -11593,8 +11663,10 @@ static void ApplySettingsDraft(const Settings& draft,
     if (newPrefs != oldPrefs) {
         // Language/translate change (independent of the toggle):
         // re-assert prefs; reload the audio page so recognition
-        // restarts with the new language. Runs even when the toggle
-        // is off; the bubble guard keeps the bubble hidden.
+        // restarts with the new language. With the toggle off and
+        // Chrome not running this is skipped inside
+        // RequestCaptionPrefApply (no Chrome launch just for prefs);
+        // the saved values apply when captions are turned on.
         CaptionPrefs prev = oldPrefs;
         prev.captionOn = d.captionOn;  // revert must not undo the toggle
         RequestCaptionPrefApply(newPrefs, prev, true);
@@ -11820,11 +11892,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         group(3);
         {
             int y = 44;
-            g_ctl.sound = combo(3, L"소리 출력:", y,
-                {L"크롬에서 소리 (자막이 확실히 들음)",
-                 L"플레이어에서 소리 (크롬은 최소 볼륨으로 자막만)"},
-                g_set.soundOutput, SID_SOUND);
-            y += 44;
+            // No sound-output choice (v2.0.30): sound always comes
+            // from the player; Chrome listens at minimum volume only
+            // while captions are on, and is not even launched while
+            // captions are off.
             g_ctl.loudnorm = check(3,
                 L"볼륨 정규화 (loudnorm) — 작은 소리도 자막이 듣게 맞춤",
                 y, g_set.loudnorm, SID_LOUDNORM);
@@ -11841,9 +11912,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 {L"원본 (스테레오)", L"모노로 합치기", L"좌우 바꾸기"},
                 g_set.channelMix, SID_CHANNEL);
             y += 44;
-            note(3, L"양수면 소리가 영상보다 늦게, 음수면 먼저 나옵니다. "
-                    L"플레이어 소리 모드에서도 크롬은 음소거하지 않고 "
-                    L"안 들리는 최소 볼륨(0.1%)으로 자막만 듣습니다. "
+            note(3, L"소리는 항상 플레이어에서 나옵니다. 크롬 자막이 "
+                    L"켜져 있을 때만 크롬이 안 들리는 최소 볼륨(0.1%)으로 "
+                    L"자막만 듣고, 꺼져 있으면 크롬을 시작하지 않습니다. "
+                    L"양수면 소리가 영상보다 늦게, 음수면 먼저 나옵니다. "
                     L"정규화를 끄면 조용한 파일은 실시간 자막이 못 들을 "
                     L"수 있습니다.", y, 56);
         }
@@ -12562,7 +12634,7 @@ static void RefreshUi() {
                 s += L" / 구간 반복 " + ClockText(g_abA) + L"~" + ClockText(g_abB);
             else if (g_abA >= 0)
                 s += L" / 구간 반복 A " + ClockText(g_abA);
-            s += ChromeMuted() ? L" / 플레이어 소리" : L" / 크롬 소리";
+            s += L" / 플레이어 소리";
             if (!cvis.empty() && cvis != "visible")
                 s += L" / 크롬 창 " + Utf8ToWide(cvis);
             if (!cerr.empty()) s += L" / " + Utf8ToWide(cerr);
@@ -13282,7 +13354,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshSettingsUpdate();
         return 0;
     case WM_APP_REAPPLY_CHROME:
-        ApplyChromeWindowMode();
+        // Caption settings tab closed. Captions on: back to ghost.
+        // Captions off: Chrome was only opened for the settings page,
+        // so close it again instead of leaving a ghost running.
+        if (g_set.captionOn) ApplyChromeWindowMode();
+        else CloseChromeIfCaptionOff();
         return 0;
     case WM_APP_OPEN_FILES: {
         auto* files = (std::vector<std::wstring>*)lp;
@@ -13596,12 +13672,12 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.29", std::wstring(kAppVersion) == L"2.0.29",
+    all &= check("version is 2.0.30", std::wstring(kAppVersion) == L"2.0.30",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
         g_set.volume = 0.42; g_set.skipSec = 30; g_set.captionOn = false;
-        g_set.soundOutput = 1; g_set.ccOn = false; g_set.fileAssoc = 0;
+        g_set.ccOn = false; g_set.fileAssoc = 0;
         g_set.startMode = 1; g_set.recentOn = false; g_set.updateAuto = false;
         g_set.singleInstance = false; g_set.defaultRate = 1.5;
         g_set.trayMinimize = true; g_set.shuffle = true;
@@ -13629,7 +13705,7 @@ static int RunSelfTest(const std::wstring& file) {
         LoadSettings();
         all &= check("settings save/load roundtrip (all tabs)",
                      std::fabs(g_set.volume - 0.42) < 0.01 && g_set.skipSec == 30 &&
-                     !g_set.captionOn && g_set.soundOutput == 1 &&
+                     !g_set.captionOn &&
                      !g_set.ccOn && g_set.fileAssoc == 0 &&
                      g_set.startMode == 1 && !g_set.recentOn &&
                      !g_set.updateAuto && !g_set.singleInstance &&
@@ -13661,6 +13737,46 @@ static int RunSelfTest(const std::wstring& file) {
                      std::fabs(g_set.resume[0].pos - 100) < 0.01 &&
                      g_set.bookmarks.size() == 1 &&
                      std::fabs(g_set.bookmarks[0].pos - 42) < 0.01);
+        {
+            // Legacy soundOutput=0 (Chrome audible) must be ignored:
+            // sound is always native, and the key is dropped on save.
+            Settings keep = g_set;
+            HANDLE lf = CreateFileW(g_settingsPathOverride.c_str(),
+                                    GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                    nullptr);
+            const char* legacy = "captionOn=0\nsoundOutput=0\nvolume=0.5\n";
+            DWORD lw = 0;
+            if (lf != INVALID_HANDLE_VALUE) {
+                WriteFile(lf, legacy, (DWORD)strlen(legacy), &lw, nullptr);
+                CloseHandle(lf);
+            }
+            g_set = Settings();
+            LoadSettings();
+            bool legacyOk = lf != INVALID_HANDLE_VALUE &&
+                            !g_set.captionOn && !MpvMuted() &&
+                            ChromeAudioVolume() == 0.0;
+            SaveSettings();
+            std::string savedText;
+            HANDLE rf = CreateFileW(g_settingsPathOverride.c_str(),
+                                    GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                    nullptr);
+            if (rf != INVALID_HANDLE_VALUE) {
+                char rbuf[65536];
+                DWORD rgot = 0;
+                while (ReadFile(rf, rbuf, sizeof rbuf, &rgot, nullptr) &&
+                       rgot > 0)
+                    savedText.append(rbuf, rgot);
+                CloseHandle(rf);
+            }
+            legacyOk = legacyOk &&
+                       savedText.find("soundOutput") == std::string::npos;
+            g_set = keep;
+            SaveSettings();
+            all &= check("legacy soundOutput ignored/dropped (v2.0.30)",
+                         legacyOk);
+        }
         {
             double minRatio = 99, minBorder = 99;
             bool purple = false;
@@ -14862,7 +14978,7 @@ static int RunSelfTest(const std::wstring& file) {
             }
             // Preset every checked state the menu must reflect.
             g_set.repeatMode = 2; g_set.aspectMode = 1; g_set.rotation = 90;
-            g_set.soundOutput = 1; g_set.muted = true; g_set.ccOn = true;
+            g_set.muted = true; g_set.ccOn = true;
             g_set.captionOn = true; g_set.subDelayMs = 500;
             g_set.recentOn = true; g_set.recent = {file};
             g_set.skipSec = 10;
@@ -14948,7 +15064,8 @@ static int RunSelfTest(const std::wstring& file) {
                 speedItems == 6 && speedChecked == 1 &&
                 checked(ID_SPEED_BASE + 2) &&  // 1.0x
                 checked(ID_REPEAT_BASE + 2) && checked(ID_ASPECT_BASE + 1) &&
-                checked(ID_ROTATE_BASE + 1) && checked(ID_SOUND_BASE + 1) &&
+                checked(ID_ROTATE_BASE + 1) &&
+                !findText(L"소리 출력") && !findText(L"크롬에서 소리") &&
                 checked(ID_MENU_CC_TOGGLE) &&
                 checked(ID_MENU_CAPTION_TOGGLE) &&
                 !checked(ID_MENU_SUB_OFF) &&
@@ -15087,11 +15204,16 @@ static int RunSelfTest(const std::wstring& file) {
                            std::fabs(g_mpv.GetDouble("video-rotate", -1) - 180) < 0.5;
             HandleMenuCommand(ID_ASPECT_BASE + 0);
             HandleMenuCommand(ID_ROTATE_BASE + 0);
-            HandleMenuCommand(ID_SOUND_BASE + 0);  // Chrome audible
-            bool soundOk = g_set.soundOutput == 0 && !ChromeMuted() &&
-                           g_mpv.GetFlag("mute", false);
+            // Sound always native (v2.0.30): mpv never routing-muted,
+            // Chrome never muted and only at caption-minimum volume.
+            ApplyVolume();
+            bool soundOk = !MpvMuted() && !ChromeMuted() &&
+                           !g_mpv.GetFlag("mute", true) &&
+                           std::fabs(ChromeAudioVolume() -
+                                     kChromeCaptionVolume) < 1e-9;
             HandleMenuCommand(ID_MENU_MUTE);  // was muted -> unmute
-            soundOk = soundOk && !g_set.muted;
+            soundOk = soundOk && !g_set.muted &&
+                      !g_mpv.GetFlag("mute", true);
             HandleMenuCommand(ID_SUBDELAY_BASE + 5);  // +500: 500 -> 1000
             bool delayOk = g_set.subDelayMs == 1000 &&
                            std::fabs(g_mpv.GetDouble("sub-delay", 0) - 1.0) < 0.01;
@@ -15153,7 +15275,7 @@ static int RunSelfTest(const std::wstring& file) {
             // Menu changes persisted to the settings file.
             LoadSettings();
             bool persistOk = g_set.repeatMode == 1 && g_set.aspectMode == 0 &&
-                             g_set.rotation == 0 && g_set.soundOutput == 0 &&
+                             g_set.rotation == 0 &&
                              g_set.subDelayMs == 0 && !g_set.muted &&
                              std::fabs(g_set.defaultRate - 1.0) < 0.01;
             // Skin menu command: applies at once and saves the name.
@@ -15442,22 +15564,50 @@ static int RunSelfTest(const std::wstring& file) {
         all &= check("audio stream mp3 (ffmpeg loudnorm)", ok, detail);
     }
     {
-        // Caption toggle = bubble window hide/show only. The engine,
-        // audio feed, sound routing and prefs are untouched.
+        // Caption toggle = bubble hide/show; turning on launches
+        // Chrome lazily if needed, turning off keeps it running with
+        // the bubble hidden. Sound is always native (v2.0.30).
         g_pendingStart = false;  // handshake already covered above
+        g_pendingChromeStartPos = -1;
         // Language-change reload is consumed by SyncTick even while
-        // the toggle is off (bubble hidden across the reload).
+        // the toggle is off (no Chrome running here, so no broadcast).
         g_set.captionOn = false;
         g_captionRestartDueMs = 1;
         SyncTick();
         bool reloadConsumedOff = g_captionRestartDueMs == 0;
-        g_captionCoverActive = false;
         g_set.captionOn = true;
         g_captionRestartDueMs = 1;
         SyncTick();
-        g_captionCoverActive = false;
         all &= check("language-change page reload scheduling",
                      reloadConsumedOff && g_captionRestartDueMs == 0);
+        // Lazy launch: captions off must never start Chrome.
+        {
+            bool decisionOk =
+                ShouldLaunchChromeForCaptions(true, false) &&
+                !ShouldLaunchChromeForCaptions(true, true) &&
+                !ShouldLaunchChromeForCaptions(false, false) &&
+                !ShouldLaunchChromeForCaptions(false, true);
+            g_set.captionOn = false;
+            bool ensureOff = !EnsureChromeForCaptions() &&
+                             !g_chromeLaunched && g_chromePid.load() == 0 &&
+                             !ChromeRunning();
+            // Pref apply while off must not launch Chrome either.
+            RequestCaptionPrefApply(CaptionPrefsFromSettings(),
+                                    CaptionPrefsFromSettings(), true);
+            bool prefSkipped = !g_captionApplyBusy && !g_chromeLaunched &&
+                               g_chromePid.load() == 0;
+            char lb[160];
+            snprintf(lb, sizeof lb,
+                     "decision=%d ensureOff=%d prefSkipped=%d launched=%d "
+                     "pid=%lu busy=%d settingsOpen=%d",
+                     decisionOk ? 1 : 0, ensureOff ? 1 : 0,
+                     prefSkipped ? 1 : 0, g_chromeLaunched ? 1 : 0,
+                     (unsigned long)g_chromePid.load(),
+                     g_captionApplyBusy ? 1 : 0,
+                     g_captionSettingsOpen ? 1 : 0);
+            all &= check("chrome lazy launch: off never launches (v2.0.30)",
+                         decisionOk && ensureOff && prefSkipped, lb);
+        }
         std::string page = AudioPageHtml();
         all &= check("audio page has reload but no feed-stop command",
                      page.find("c.cmd === 'reload'") != std::string::npos &&
@@ -15465,33 +15615,32 @@ static int RunSelfTest(const std::wstring& file) {
         // Pref stays armed regardless of the toggle state.
         g_set.captionOn = false;
         bool prefArmed = CaptionPrefsFromSettings().captionOn;
-        // Sound routing does not depend on the toggle.
-        int oldSound = g_set.soundOutput;
-        g_set.soundOutput = 0;
+        // Sound is always native, independent of the toggle.
         bool mutedOff = MpvMuted();
         g_set.captionOn = true;
         bool mutedOn = MpvMuted();
-        g_set.soundOutput = oldSound;
         all &= check("caption pref stays on when toggle off", prefArmed);
-        all &= check("sound routing independent of caption toggle",
-                     mutedOff && mutedOn);
-        // Chrome never muted; native mode keeps caption-minimum volume.
+        all &= check("sound always native (no routing option)",
+                     !mutedOff && !mutedOn);
+        // Chrome never muted; caption-minimum volume while on,
+        // regardless of user volume/mute; 0 while off.
         {
             Settings keep = g_set;
-            g_set.soundOutput = 1; g_set.captionOn = true;
+            g_set.captionOn = true;
             g_set.muted = true; g_set.volume = 0.8;
-            bool nativeMin = !ChromeMuted() &&
+            bool minMuted = !ChromeMuted() &&
+                std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
+            g_set.muted = false; g_set.volume = 0.0;
+            bool minVol0 =
+                std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
+            g_set.volume = 1.0;
+            bool minVol1 =
                 std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
             g_set.captionOn = false;
-            bool nativeOff = ChromeAudioVolume() == 0.0;
-            g_set.soundOutput = 0; g_set.captionOn = true;
-            bool chromeFloor =
-                std::fabs(ChromeAudioVolume() - kChromeCaptionVolume) < 1e-9;
-            g_set.muted = false;
-            bool chromeVol = std::fabs(ChromeAudioVolume() - 0.8) < 1e-9;
+            bool offZero = ChromeAudioVolume() == 0.0 && !ChromeMuted();
             g_set = keep;
             all &= check("chrome caption-minimum volume (never muted)",
-                         nativeMin && nativeOff && chromeFloor && chromeVol);
+                         minMuted && minVol0 && minVol1 && offZero);
         }
         // Bubble identification + hide/show on a fake bubble window
         // (measured identity: Chrome_WidgetWin_1, title 실시간 자막,
@@ -15569,9 +15718,28 @@ static int RunSelfTest(const std::wstring& file) {
         bool created = dlg != nullptr && g_setTabList &&
             tabCount == kSettingsTabCount;
         bool tabSwitch = false, cancelOk = false, confirmOk = false;
+        bool noSoundUi = false;
         bool themePreviewOk = false, themeCancelOk = false,
              themeConfirmOk = false;
         if (created) {
+            // No sound-output option in any settings tab (v2.0.30):
+            // enumerate every child control text (all tabs exist,
+            // hidden ones included) and require the labels absent.
+            {
+                std::vector<std::wstring> texts;
+                EnumChildWindows(dlg, [](HWND c, LPARAM lp) -> BOOL {
+                    wchar_t buf[512] = {};
+                    GetWindowTextW(c, buf, 512);
+                    if (buf[0])
+                        ((std::vector<std::wstring>*)lp)->push_back(buf);
+                    return TRUE;
+                }, (LPARAM)&texts);
+                noSoundUi = !texts.empty();
+                for (auto& t : texts)
+                    if (t.find(L"소리 출력") != std::wstring::npos ||
+                        t.find(L"크롬에서 소리") != std::wstring::npos)
+                        noSoundUi = false;
+            }
             ShowSettingsTab(2);  // 영상
             bool videoShown = visibleBit(g_ctl.bright) &&
                               !visibleBit(g_ctl.skip);
@@ -15685,7 +15853,8 @@ static int RunSelfTest(const std::wstring& file) {
                  (void*)dlg, tabCount, (unsigned long)dlgErr);
         all &= check("settings dialog tabs/cancel/confirm + skin preview",
                      created && tabSwitch && cancelOk && confirmOk &&
-                         themePreviewOk && themeCancelOk && themeConfirmOk,
+                         themePreviewOk && themeCancelOk && themeConfirmOk &&
+                         noSoundUi,
                      db);
         g_set = Settings();
         SaveSettings();
@@ -17230,18 +17399,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         return 1;
     }
     WriteInstanceFile();
-    std::wstring chromeErr;
-    if (!LaunchChrome(chromeErr)) {
-        SetStatusNote(chromeErr +
-                      L" 영상은 재생되지만 실시간 자막은 받을 수 "
-                      L"없습니다.");
-    } else {
-        ApplyChromeWindowModeSoon();  // always ghost-hidden
-        SyncCaptionPrefOnStartup();
+    // Chrome is launched lazily (v2.0.30): only when captions are
+    // saved on. With captions off, startup and playback never start
+    // Chrome; turning captions on launches it then (ghost-hidden,
+    // stream attached at the current position). Sound is always
+    // native, so playback never waits on Chrome either way.
+    if (g_set.captionOn && !EnsureChromeForCaptions()) {
+        SetStatusNote(L"Google Chrome을 시작하지 못해 실시간 자막은 "
+                      L"받을 수 없습니다. 영상과 소리는 정상 재생됩니다.");
     }
     // Keeps the caption bubble hidden/shown per the toggle, including
-    // bubble windows Chrome creates later. Started even if Chrome
-    // failed to launch now (it may be launched later from settings).
+    // bubble windows Chrome creates later. Started even when Chrome
+    // is not launched yet (it may be launched later by the toggle or
+    // the caption settings page).
     StartCaptionBubbleGuard();
     ApplyVolume();
     ApplyMpvSettings();
