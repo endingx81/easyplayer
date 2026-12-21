@@ -39,7 +39,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.22";
+static const wchar_t* kAppVersion = L"2.0.23";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -527,6 +527,9 @@ struct Settings {
     std::string theme = "dark";  // kThemes id, saved by name
     bool barAutoHide = true;   // fullscreen menu bar auto-hide
     bool mouseGesture = true;  // right-drag gestures (v2.0.22)
+    // Remappable letter hotkeys (v2.0.23), virtual-key codes A-Z.
+    int keyMute = 'M', keyTop = 'T', keyBookmark = 'B';
+    int keyFull = 'F', keyOpen = 'O';
     bool alwaysOnTop = false;
     // 기록
     std::wstring lastFile;
@@ -634,6 +637,15 @@ static void LoadSettings() {
     g_themeIndex = ThemeIndexFromName(g_set.theme);  // applied at startup
     g_set.barAutoHide = getB("barAutoHide", true);
     g_set.mouseGesture = getB("mouseGesture", true);
+    auto getKey = [&](const char* k, int def) {
+        int v = getI(k, def);
+        return (v >= 'A' && v <= 'Z') ? v : def;
+    };
+    g_set.keyMute = getKey("keyMute", 'M');
+    g_set.keyTop = getKey("keyTop", 'T');
+    g_set.keyBookmark = getKey("keyBookmark", 'B');
+    g_set.keyFull = getKey("keyFull", 'F');
+    g_set.keyOpen = getKey("keyOpen", 'O');
     g_set.alwaysOnTop = getB("alwaysOnTop", false);
     g_set.lastFile = Utf8ToWide(getS("lastFile", ""));
     g_set.lastPos = getD("lastPos", 0);
@@ -722,6 +734,11 @@ static void SaveSettings() {
     s += "theme=" + g_set.theme + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
     boolean("mouseGesture", g_set.mouseGesture);
+    integer("keyMute", g_set.keyMute);
+    integer("keyTop", g_set.keyTop);
+    integer("keyBookmark", g_set.keyBookmark);
+    integer("keyFull", g_set.keyFull);
+    integer("keyOpen", g_set.keyOpen);
     boolean("alwaysOnTop", g_set.alwaysOnTop);
     s += "lastFile=" + WideToUtf8(g_set.lastFile) + "\n";
     num("lastPos", g_set.lastPos);
@@ -3969,6 +3986,168 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
     UpdateWindow(dlg);
 }
+// Remappable letter hotkeys (v2.0.23): 음소거/항상 위에/북마크/
+// 전체화면/파일 열기. Duplicates and fixed keys (Z/X/U) are rejected.
+static int* HotkeyPtr(int action) {
+    switch (action) {
+    case 0: return &g_set.keyMute;
+    case 1: return &g_set.keyTop;
+    case 2: return &g_set.keyBookmark;
+    case 3: return &g_set.keyFull;
+    case 4: return &g_set.keyOpen;
+    }
+    return nullptr;
+}
+static const wchar_t* HotkeyActionName(int action) {
+    static const wchar_t* names[] = {L"음소거", L"항상 위에", L"북마크 추가",
+                                     L"전체화면", L"파일 열기"};
+    return (action >= 0 && action < 5) ? names[action] : L"";
+}
+static bool TrySetHotkey(int action, int key) {
+    if (key < 'A' || key > 'Z') return false;
+    if (key == 'Z' || key == 'X' || key == 'U') return false;  // fixed
+    for (int i = 0; i < 5; i++)
+        if (i != action && *HotkeyPtr(i) == key) return false;
+    *HotkeyPtr(action) = key;
+    return true;
+}
+static HWND g_hotkeyEditWin = nullptr;
+static int g_hotkeyCapture = -1;  // action waiting for a key press
+static void RefreshHotkeyEditList(HWND hwnd) {
+    HWND list = GetDlgItem(hwnd, 1);
+    if (!list) return;
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < 5; i++) {
+        std::wstring label = std::wstring(HotkeyActionName(i)) + L"\t" +
+                             std::wstring(1, (wchar_t)*HotkeyPtr(i));
+        SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+    }
+}
+static LRESULT CALLBACK HotkeyEditProc(HWND hwnd, UINT msg, WPARAM wp,
+                                       LPARAM lp) {
+    switch (msg) {
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == 2) {  // 바꾸기: capture next letter key
+            int sel = (int)SendMessageW(GetDlgItem(hwnd, 1), LB_GETCURSEL,
+                                        0, 0);
+            if (sel >= 0 && sel < 5) {
+                g_hotkeyCapture = sel;
+                SetWindowTextW(GetDlgItem(hwnd, 4),
+                               (std::wstring(HotkeyActionName(sel)) +
+                                L": 새 키를 눌러주세요 (A-Z)")
+                                   .c_str());
+                SetFocus(hwnd);
+            }
+            return 0;
+        }
+        if (id == 3) {  // 초기화
+            g_set.keyMute = 'M'; g_set.keyTop = 'T';
+            g_set.keyBookmark = 'B'; g_set.keyFull = 'F';
+            g_set.keyOpen = 'O';
+            SaveSettings();
+            RefreshHotkeyEditList(hwnd);
+            SetWindowTextW(GetDlgItem(hwnd, 4), L"기본값으로 되돌렸습니다");
+            return 0;
+        }
+        if (id == IDCANCEL) { DestroyWindow(hwnd); return 0; }
+        break;
+    }
+    case WM_KEYDOWN: {
+        if (g_hotkeyCapture >= 0) {
+            int action = g_hotkeyCapture;
+            g_hotkeyCapture = -1;
+            if (wp == VK_ESCAPE) {
+                SetWindowTextW(GetDlgItem(hwnd, 4), L"취소했습니다");
+            } else if (TrySetHotkey(action, (int)wp)) {
+                SaveSettings();
+                RefreshHotkeyEditList(hwnd);
+                SetWindowTextW(
+                    GetDlgItem(hwnd, 4),
+                    (std::wstring(HotkeyActionName(action)) + L" = " +
+                     std::wstring(1, (wchar_t)wp) + L" 로 바꿨습니다")
+                        .c_str());
+            } else {
+                SetWindowTextW(GetDlgItem(hwnd, 4),
+                               L"쓸 수 없는 키입니다 (중복이거나 고정 키 Z/X/U)");
+            }
+            return 0;
+        }
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_hotkeyEditWin == hwnd) g_hotkeyEditWin = nullptr;
+        g_hotkeyCapture = -1;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void OpenHotkeyEdit() {
+    if (g_hotkeyEditWin && IsWindow(g_hotkeyEditWin)) {
+        ShowWindow(g_hotkeyEditWin, SW_RESTORE);
+        SetForegroundWindow(g_hotkeyEditWin);
+        return;
+    }
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = HotkeyEditProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"EasyPlayerHotkeys";
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    int dpi = DpiForAnchor(g_main);
+    auto S = [&](int v) { return DpiScale(v, dpi); };
+    RECT mr{};
+    if (g_main) GetWindowRect(g_main, &mr);
+    int w = S(380), h = S(300);
+    int x = mr.left + std::max(0, (int)(mr.right - mr.left - w) / 2);
+    int y = mr.top + S(80);
+    g_hotkeyEditWin = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"EasyPlayerHotkeys", L"단축키 바꾸기",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, x, y, w, h,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_hotkeyEditWin) return;
+    HFONT font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                             DEFAULT_PITCH, L"Malgun Gothic");
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
+                  int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                 S(cx), S(cy), S(cw), S(ch),
+                                 g_hotkeyEditWin, (HMENU)(INT_PTR)id,
+                                 GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        return c;
+    };
+    mk(L"STATIC", L"바꿀 항목을 고르고 [키 바꾸기]를 누른 뒤 새 키를 누르세요.",
+       0, 16, 12, 348, 36, 0);
+    mk(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY, 16, 52, 348,
+       130, 1);
+    {
+        static int tabs[] = {180};
+        SendMessageW(GetDlgItem(g_hotkeyEditWin, 1), LB_SETTABSTOPS, 1,
+                     (LPARAM)tabs);
+    }
+    mk(L"BUTTON", L"키 바꾸기", BS_DEFPUSHBUTTON, 16, 194, 100, 30, 2);
+    mk(L"BUTTON", L"기본값으로", 0, 124, 194, 100, 30, 3);
+    mk(L"BUTTON", L"닫기", 0, 264, 194, 100, 30, IDCANCEL);
+    mk(L"STATIC", L"Space/방향키/Z/X/Ctrl+U 등은 고정입니다.", 0, 16, 234,
+       348, 20, 4);
+    RefreshHotkeyEditList(g_hotkeyEditWin);
+    SendMessageW(GetDlgItem(g_hotkeyEditWin, 1), LB_SETCURSEL, 0, 0);
+    ShowWindow(g_hotkeyEditWin, SW_SHOW);
+    SetForegroundWindow(g_hotkeyEditWin);
+}
+
 static void ShowHotkeys() {
     ShowModelessText(g_hotkeyWin, L"EasyPlayer 단축키", HotkeyHelpText());
 }
@@ -4217,7 +4396,7 @@ enum {
     ID_MENU_SUB_EDIT = 3311, ID_MENU_WHISPER_FILE = 3390,
     ID_MENU_PROGRESS_SHOW = 3391,
     ID_MENU_OPEN_URL = 3392, ID_MENU_MINI = 3393, ID_MENU_CLIP_SAVE = 3394,
-    ID_MENU_GESTURE = 3395,
+    ID_MENU_GESTURE = 3395, ID_MENU_HOTKEY_EDIT = 3396,
     ID_MENU_AB_A = 3312, ID_MENU_AB_B, ID_MENU_AB_CLEAR,
     ID_MENU_FRAME_BACK, ID_MENU_FRAME_FWD,
     ID_MENU_SPEED_DOWN, ID_MENU_SPEED_UP, ID_MENU_SPEED_RESET,
@@ -9133,6 +9312,7 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_MENU_FILE_INFO, L"파일 정보");
     AppendMenuW(m, MF_STRING, ID_MENU_HOTKEYS, L"단축키 목록\tF1");
+    AppendMenuW(m, MF_STRING, ID_MENU_HOTKEY_EDIT, L"단축키 바꾸기…");
     AppendMenuW(m, MF_STRING, ID_MENU_SETTINGS, L"설정…");
     AppendMenuW(m, MF_STRING, ID_MENU_INFO, L"정보");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -9395,6 +9575,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_AUDIO_DELAY_UP: AdjustAudioDelay(100); break;
     case ID_MENU_AUDIO_DELAY_RESET: AdjustAudioDelay(-g_set.audioDelayMs); break;
     case ID_MENU_HOTKEYS: ShowHotkeys(); break;
+    case ID_MENU_HOTKEY_EDIT: OpenHotkeyEdit(); break;
     case ID_MENU_FLIP_H:
         g_set.flipH = !g_set.flipH;
         SaveSettings(); ApplyMpvSettings();
@@ -11442,6 +11623,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (!ctrl && !alt && wp >= 'A' && wp <= 'Z') {
+            // Remappable letter hotkeys (v2.0.23).
+            if ((int)wp == g_set.keyMute) { ToggleMute(); return 0; }
+            if ((int)wp == g_set.keyTop) { ToggleAlwaysOnTop(); return 0; }
+            if ((int)wp == g_set.keyBookmark) { AddBookmark(); return 0; }
+            if ((int)wp == g_set.keyFull) {
+                SetFullscreen(!g_fullscreen);
+                return 0;
+            }
+            if ((int)wp == g_set.keyOpen) { OpenDialog(); return 0; }
+        }
         switch (wp) {
         case VK_SPACE: TogglePlay(); return 0;
         case VK_LEFT:
@@ -11460,8 +11652,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case '1': if (ctrl) SetAbPoint(false); return 0;
         case '2': if (ctrl) SetAbPoint(true); return 0;
         case '0': if (ctrl) ClearAbLoop(); return 0;
-        case 'B': if (!alt) AddBookmark(); return 0;
-        case 'T': if (!ctrl && !alt) ToggleAlwaysOnTop(); return 0;
         case 'Z':
             if (!ctrl && !alt) {
                 if (shift) AdjustAudioDelay(-100); else AdjustSubDelay(-100);
@@ -11474,9 +11664,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case VK_RETURN:
         case VK_F11: SetFullscreen(!g_fullscreen); return 0;
-        case 'F':
-            if (!ctrl && !alt) SetFullscreen(!g_fullscreen);
-            return 0;
         case VK_ESCAPE:
             if (g_fullscreen) SetFullscreen(false);
             else if (g_miniMode) ToggleMiniMode();
@@ -11484,11 +11671,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'U':
             if (ctrl && !alt) OpenUrlDialog();
             return 0;
-        case 'O':  // Ctrl+O (menu) and plain O (existing) both open
-            if (!alt) OpenDialog();
-            return 0;
-        case 'M':
-            if (!ctrl && !alt) ToggleMute();
+        case 'O':  // Ctrl+O always opens (plain letter is remappable)
+            if (ctrl && !alt) OpenDialog();
             return 0;
         }
         return 0;
@@ -11629,7 +11813,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.22", std::wstring(kAppVersion) == L"2.0.22",
+    all &= check("version is 2.0.23", std::wstring(kAppVersion) == L"2.0.23",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -12525,7 +12709,7 @@ static int RunSelfTest(const std::wstring& file) {
                 return it && (it->state & MF_CHECKED);
             };
             bool structureOk =
-                top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|단축키 목록\tF1|설정…|정보|종료|" &&
+                top == L"열기|재생|영상|소리|자막|재생목록|스킨|파일 정보|단축키 목록\tF1|단축키 바꾸기…|설정…|정보|종료|" &&
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
                 findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
@@ -13488,6 +13672,15 @@ static int RunSelfTest(const std::wstring& file) {
                  urlOk ? 1 : 0, clipOk ? 1 : 0, clipSize, miniOk ? 1 : 0);
         all &= check("url open / clip export / mini mode (v2.0.20)",
                      urlOk && clipOk && clipSize > 10000 && miniOk, b);
+    }
+    {
+        int savedMute = g_set.keyMute;
+        bool remapOk = TrySetHotkey(0, 'N') && g_set.keyMute == 'N' &&
+                       !TrySetHotkey(1, 'N') &&   // duplicate rejected
+                       !TrySetHotkey(0, 'Z') &&   // fixed key rejected
+                       !TrySetHotkey(0, '1');     // non-letter rejected
+        g_set.keyMute = savedMute;
+        all &= check("hotkey remap units (v2.0.23)", remapOk, "");
     }
     // update check against a fake local manifest
     {
