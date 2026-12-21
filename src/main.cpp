@@ -14,6 +14,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>  // dedicated-Chrome process enumeration (v2.0.38)
 #include <mmdeviceapi.h>  // default audio endpoint (v2.0.32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -67,7 +68,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.37";
+static const wchar_t* kAppVersion = L"2.0.38";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -2724,9 +2725,14 @@ static std::atomic<bool> g_captionSettingsOpen{false};
 // settings page. With captions saved off, startup and playback never
 // start Chrome at all.
 static std::atomic<bool> g_chromeLaunched{false};
-static bool ChromeRunning() {
-    if (!g_chromeLaunched) return false;
-    DWORD pid = g_chromePid.load();
+// Serializes launch / shutdown / startup cleanup so two callers (toggle
+// on the UI thread, caption-settings thread, pref-apply thread) can
+// never launch two Chromes for the same profile at once.
+static std::mutex g_chromeMu;
+static void CaptionToggleLog(const std::string& line);  // defined below
+static bool IsCaptionBubbleTitle(const wchar_t* title);
+static bool IsCaptionBubbleWindow(HWND hwnd, HWND ghost, DWORD browserPid);
+static bool ProcessAlive(DWORD pid) {
     if (!pid) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) return false;
@@ -2735,29 +2741,405 @@ static bool ChromeRunning() {
     CloseHandle(h);
     return alive;
 }
+
+// ---- dedicated Chrome identification by profile path (v2.0.38) ----
+// User report 2026-12-22: pressing the translate toggle showed a Chrome
+// window, and the window stayed after the player exited. Measured root
+// cause: a dedicated Chrome left over from an abnormal exit (or any
+// second launch while the profile was already running) makes the new
+// chrome.exe a forwarding stub that exits immediately, while the real
+// browser opens a NEW app window (0,0 136x80, alpha 255) that was never
+// ghosted -- FindChromeWindow kept returning the old ghost window, and
+// ChromeRunning() checked the dead stub pid, so every toggle-on
+// launched yet another visible duplicate. Exit posted WM_CLOSE to one
+// window only, so the duplicates (and the browser) stayed. Fix: the
+// dedicated Chrome is identified by its --user-data-dir profile path
+// (never by title alone, never the user's own Chrome), duplicates are
+// never launched, every audio window is ghosted, exit shuts the whole
+// dedicated browser down and verifies it, and a leftover is cleaned up
+// on the next start. A kill-on-close job object also ties the Chrome
+// lifetime to the player so an abnormal exit cannot leave it behind.
+static std::wstring NormalizePathForCompare(std::wstring p) {
+    for (auto& c : p) {
+        if (c == L'/') c = L'\\';
+        c = (wchar_t)towlower(c);
+    }
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    return p;
+}
+// Extract the --user-data-dir value from a Chrome command line (quoted
+// for the browser process, unquoted for crashpad-handler). "" if absent.
+static std::wstring ParseUserDataDir(const std::wstring& cmd) {
+    std::wstring low = cmd;
+    for (auto& c : low) c = (wchar_t)towlower(c);
+    const std::wstring key = L"--user-data-dir=";
+    size_t pos = low.find(key);
+    if (pos == std::wstring::npos) return L"";
+    size_t begin = pos + key.size();
+    if (begin < cmd.size() && cmd[begin] == L'"') {
+        size_t end = cmd.find(L'"', begin + 1);
+        if (end == std::wstring::npos) return L"";
+        return cmd.substr(begin + 1, end - begin - 1);
+    }
+    size_t end = cmd.find(L' ', begin);
+    return cmd.substr(begin, end == std::wstring::npos
+                                 ? std::wstring::npos : end - begin);
+}
+static bool CommandLineMatchesProfile(const std::wstring& cmd,
+                                      const std::wstring& profile) {
+    std::wstring dir = ParseUserDataDir(cmd);
+    return !dir.empty() &&
+           NormalizePathForCompare(dir) == NormalizePathForCompare(profile);
+}
+// Browser process = profile match without a --type= child switch
+// (renderer/gpu/utility/crashpad children are not browsers).
+static bool IsDedicatedBrowserCmdline(const std::wstring& cmd,
+                                     const std::wstring& profile) {
+    std::wstring low = cmd;
+    for (auto& c : low) c = (wchar_t)towlower(c);
+    return low.find(L" --type=") == std::wstring::npos &&
+           CommandLineMatchesProfile(cmd, profile);
+}
+// True for <AppData>\EasyPlayer\ChromeProfile and ...\ChromeProfile-<pid>
+// (the caption profiles). The translate profile and the user's own
+// Chrome profile deliberately do not match.
+static bool IsCaptionProfilePath(const std::wstring& dir) {
+    std::wstring n = NormalizePathForCompare(dir);
+    std::wstring base = NormalizePathForCompare(AppDataDir()) +
+                        L"\\chromeprofile";
+    if (n == base) return true;
+    if (n.rfind(base + L"-", 0) != 0) return false;
+    std::wstring suffix = n.substr(base.size() + 1);
+    return !suffix.empty() &&
+           suffix.find_first_not_of(L"0123456789") == std::wstring::npos;
+}
+static std::wstring ProcessCommandLine(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+                               PROCESS_VM_READ,
+                           FALSE, pid);
+    if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return L"";
+    struct UnicodeString {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR Buffer;
+    };
+    using NtQueryFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static NtQueryFn ntQuery = []() -> NtQueryFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? (NtQueryFn)GetProcAddress(
+                           ntdll, "NtQueryInformationProcess")
+                     : nullptr;
+    }();
+    std::wstring out;
+    if (ntQuery) {
+        // ProcessCommandLineInformation = 60 (Windows 8.1+).
+        ULONG need = 0;
+        ntQuery(h, 60, nullptr, 0, &need);
+        if (need > 0 && need < 1024 * 1024) {
+            std::vector<char> buf(need);
+            if (ntQuery(h, 60, buf.data(), need, &need) >= 0) {
+                auto* us = (UnicodeString*)buf.data();
+                if (us->Buffer && us->Length > 0)
+                    out.assign(us->Buffer, us->Length / sizeof(wchar_t));
+            }
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+struct DedicatedBrowser {
+    DWORD pid;
+    std::wstring profile;  // as written on the command line
+};
+// All Chrome browser processes whose --user-data-dir is a caption
+// profile. The user's own Chrome (different profile) never appears.
+static std::vector<DedicatedBrowser> FindCaptionProfileBrowsers() {
+    std::vector<DedicatedBrowser> out;
+    if (g_selfTest) return out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"chrome.exe") != 0) continue;
+            std::wstring cmd = ProcessCommandLine(pe.th32ProcessID);
+            if (cmd.empty()) continue;
+            std::wstring low = cmd;
+            for (auto& c : low) c = (wchar_t)towlower(c);
+            if (low.find(L" --type=") != std::wstring::npos) continue;
+            std::wstring dir = ParseUserDataDir(cmd);
+            if (IsCaptionProfilePath(dir))
+                out.push_back({pe.th32ProcessID, dir});
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+static std::vector<DWORD> FindDedicatedBrowserPids(
+    const std::wstring& profile) {
+    std::vector<DWORD> out;
+    for (auto& b : FindCaptionProfileBrowsers())
+        if (NormalizePathForCompare(b.profile) ==
+            NormalizePathForCompare(profile))
+            out.push_back(b.pid);
+    return out;
+}
+// Kill-on-close job: when the player process dies for any reason
+// (crash, Task Manager kill, installer), the OS closes the job handle
+// and terminates the dedicated Chrome with it. The handle is kept open
+// for the whole player lifetime on purpose.
+static void AssignChromeToJob(HANDLE process) {
+    static HANDLE job = []() -> HANDLE {
+        HANDLE j = CreateJobObjectW(nullptr, nullptr);
+        if (j) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(j, JobObjectExtendedLimitInformation,
+                                    &info, sizeof(info));
+        }
+        return j;
+    }();
+    if (job && !AssignProcessToJobObject(job, process))
+        CaptionToggleLog("chrome job assign failed err=" +
+                         std::to_string(GetLastError()));
+}
+// Terminate a profile-identified browser and everything under it
+// (descendants by parent chain + any process naming the profile).
+// Only ever called after a graceful close timed out.
+static void ForceKillChromeProfile(const std::wstring& profile,
+                                   const std::vector<DWORD>& browsers) {
+    std::map<DWORD, DWORD> parent;
+    std::vector<DWORD> targets = browsers;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                parent[pe.th32ProcessID] = pe.th32ParentProcessID;
+                if (_wcsicmp(pe.szExeFile, L"chrome.exe") == 0 &&
+                    CommandLineMatchesProfile(
+                        ProcessCommandLine(pe.th32ProcessID), profile))
+                    targets.push_back(pe.th32ProcessID);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    // Descendants of the browser processes (renderer/gpu/utility have
+    // no --user-data-dir on their command lines).
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (auto& kv : parent) {
+            if (std::find(targets.begin(), targets.end(), kv.first) !=
+                targets.end())
+                continue;
+            if (std::find(targets.begin(), targets.end(), kv.second) !=
+                targets.end()) {
+                targets.push_back(kv.first);
+                grew = true;
+            }
+        }
+    }
+    for (DWORD pid : targets) {
+        if (pid == GetCurrentProcessId()) continue;
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (h) {
+            TerminateProcess(h, 0);
+            CloseHandle(h);
+        }
+    }
+}
+// Shut down every browser using `profile`: WM_CLOSE to all of its
+// windows first (graceful, profile state saved), wait, then force-kill
+// the tree if it is still alive. Returns true when none remain.
+// Caller holds g_chromeMu (or is startup before any launch).
+static bool ShutdownChromeProfileLocked(const std::wstring& profile,
+                                        const char* reason) {
+    std::vector<DWORD> browsers = FindDedicatedBrowserPids(profile);
+    // Our own launched pid is profile-identified by construction even
+    // if its command line cannot be read back.
+    DWORD own = g_chromePid.load();
+    if (NormalizePathForCompare(profile) ==
+            NormalizePathForCompare(ChromeProfileDir()) &&
+        g_chromeLaunched && ProcessAlive(own) &&
+        std::find(browsers.begin(), browsers.end(), own) == browsers.end())
+        browsers.push_back(own);
+    if (browsers.empty()) return true;
+    struct Ctx {
+        const std::vector<DWORD>* pids;
+    } ctx{&browsers};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = (Ctx*)lp;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (std::find(c->pids->begin(), c->pids->end(), pid) !=
+                c->pids->end())
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return TRUE;
+        },
+        (LPARAM)&ctx);
+    auto anyAlive = [&]() {
+        for (DWORD pid : browsers)
+            if (ProcessAlive(pid)) return true;
+        return false;
+    };
+    for (int i = 0; i < 40 && anyAlive(); i++) Sleep(50);  // up to 2s
+    bool forced = false;
+    if (anyAlive()) {
+        forced = true;
+        ForceKillChromeProfile(profile, browsers);
+        for (int i = 0; i < 30 && anyAlive(); i++) Sleep(50);
+    }
+    // A just-exited browser can linger in the process snapshot while
+    // handles drain; "gone" means no ALIVE dedicated browser remains.
+    bool gone = false;
+    for (int i = 0; i < 20 && !gone; i++) {
+        gone = true;
+        for (DWORD pid : FindDedicatedBrowserPids(profile))
+            if (ProcessAlive(pid)) gone = false;
+        if (!gone) Sleep(50);
+    }
+    char b[192];
+    snprintf(b, sizeof b,
+             "chrome shutdown (%s): browsers=%zu forced=%d gone=%d",
+             reason, browsers.size(), forced ? 1 : 0, gone ? 1 : 0);
+    CaptionToggleLog(b);
+    return gone;
+}
+// Exit path: the dedicated Chrome must not outlive the player.
+static void ShutdownDedicatedChrome(const char* reason) {
+    if (g_selfTest) return;
+    std::lock_guard<std::mutex> lk(g_chromeMu);
+    ShutdownChromeProfileLocked(ChromeProfileDir(), reason);
+    g_chromeLaunched = false;
+    g_chromePid = 0;
+    g_chromeHwnd = nullptr;
+    std::lock_guard<std::mutex> lk2(g_st.mu);
+    g_st.chromeConnected = false;
+}
+static bool IsEasyPlayerProcess(DWORD pid) {
+    if (!ProcessAlive(pid)) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[MAX_PATH] = {};
+    DWORD n = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &n) != FALSE;
+    CloseHandle(h);
+    if (!ok) return false;
+    std::wstring p = path;
+    size_t slash = p.find_last_of(L"\\/");
+    std::wstring name =
+        slash == std::wstring::npos ? p : p.substr(slash + 1);
+    return _wcsicmp(name.c_str(), L"EasyPlayer.exe") == 0;
+}
+// Startup: clean up a dedicated Chrome left by an abnormal exit of a
+// previous player (pre-v2.0.38 builds had no job object, and exit only
+// closed one window). Only caption profiles are touched: our own
+// profile always (we have not launched anything yet), per-instance
+// profiles whose owning player is gone, and the shared profile when
+// no other player is running. Another running player's Chrome and the
+// user's own Chrome are never touched.
+static void CleanupLeftoverChrome(bool otherPlayerRunning) {
+    if (g_selfTest) return;
+    auto browsers = FindCaptionProfileBrowsers();
+    if (browsers.empty()) return;
+    std::lock_guard<std::mutex> lk(g_chromeMu);
+    std::vector<std::wstring> killProfiles;
+    std::wstring own = NormalizePathForCompare(ChromeProfileDir());
+    std::wstring shared =
+        NormalizePathForCompare(AppDataDir()) + L"\\chromeprofile";
+    for (auto& b : browsers) {
+        std::wstring n = NormalizePathForCompare(b.profile);
+        bool kill = n == own || (!otherPlayerRunning && n == shared);
+        if (!kill && n.rfind(shared + L"-", 0) == 0) {
+            DWORD owner = (DWORD)_wtoi64(n.c_str() + shared.size() + 1);
+            kill = owner != GetCurrentProcessId() &&
+                   !IsEasyPlayerProcess(owner);
+        }
+        if (kill &&
+            std::find(killProfiles.begin(), killProfiles.end(), b.profile) ==
+                killProfiles.end())
+            killProfiles.push_back(b.profile);
+    }
+    for (auto& profile : killProfiles) {
+        CaptionToggleLog("leftover dedicated chrome cleanup: " +
+                         WideToUtf8(profile));
+        ShutdownChromeProfileLocked(profile, "startup-cleanup");
+    }
+}
+static bool ChromeRunning() {
+    DWORD pid = g_chromePid.load();
+    if (g_chromeLaunched && ProcessAlive(pid)) return true;
+    if (g_selfTest) return false;
+    // The launched pid may be a dead forwarding stub while the real
+    // dedicated browser (same profile) is alive: adopt it instead of
+    // launching another duplicate window into it.
+    auto browsers = FindDedicatedBrowserPids(ChromeProfileDir());
+    if (browsers.empty()) return false;
+    g_chromePid = browsers[0];
+    g_chromeHwnd = nullptr;
+    g_chromeLaunched = true;
+    return true;
+}
 // Pure launch decision, unit-checked in selftest.
 static bool ShouldLaunchChromeForCaptions(bool captionOn, bool chromeRunning) {
     return captionOn && !chromeRunning;
 }
 
+static void ApplyChromeWindowModeSoon();
 static bool LaunchChrome(std::wstring& err) {
+    std::lock_guard<std::mutex> lk(g_chromeMu);
+    // Never launch into an already-running dedicated profile: the new
+    // process forwards and exits, and the browser opens a visible
+    // duplicate window nobody ghosts (the v2.0.38 user report).
+    auto existing = FindDedicatedBrowserPids(ChromeProfileDir());
+    if (!existing.empty()) {
+        DWORD pid = g_chromePid.load();
+        if (g_chromeLaunched && ProcessAlive(pid) &&
+            std::find(existing.begin(), existing.end(), pid) !=
+                existing.end())
+            return true;  // already ours
+        // Leftover/duplicate browser not launched by us: its audio page
+        // points at a dead server/token, so replace it with a fresh
+        // ghost launch instead of adopting stale windows.
+        ShutdownChromeProfileLocked(ChromeProfileDir(), "relaunch");
+        existing = FindDedicatedBrowserPids(ChromeProfileDir());
+        if (!existing.empty()) {
+            // Could not kill it: adopt + ghost everything rather than
+            // opening another visible window.
+            g_chromePid = existing[0];
+            g_chromeHwnd = nullptr;
+            g_chromeLaunched = true;
+            CaptionToggleLog("chrome adopt existing (shutdown failed)");
+            ApplyChromeWindowModeSoon();
+            return true;
+        }
+    }
     std::wstring chrome = FindChrome();
     if (chrome.empty()) { err = L"Google Chrome을 찾을 수 없음"; return false; }
     SeedChromeProfile();
     char url[256];
-    snprintf(url, sizeof url, "http://127.0.0.1:%d/audio-page?token=%s", g_port, g_token.c_str());
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/audio-page?token=%s",
+             g_port, g_token.c_str());
     // When the window will be ghost-hidden, create it tiny at the corner
     // so nothing visible flashes before the ghost attributes land; it is
     // resized to normal size (still alpha 0) right after. It must still
     // be created on-screen or Chrome keeps the page "hidden" forever.
-    bool ghost = !g_captionSettingsOpen;  // always ghost; no show/hide toggle
+    // The audio window is ALWAYS ghost, even when this launch is for
+    // the caption settings page: only the settings window/tab itself
+    // is shown normal (measured 2026-12-22: /json/new opens it as a
+    // separate window next to the audio window, and un-ghosting the
+    // audio window showed both).
     std::wstring cmd = L"\"" + chrome + L"\" --app=" + Utf8ToWide(url) +
         L" --user-data-dir=\"" + ChromeProfileDir() + L"\"" +
         L" --remote-debugging-port=0"
         L" --autoplay-policy=no-user-gesture-required"
-        L" --no-first-run --no-default-browser-check" +
-        (ghost ? L" --window-size=1,1 --window-position=0,0"
-               : L" --window-size=560,420 --window-position=80,80");
+        L" --no-first-run --no-default-browser-check"
+        L" --window-size=1,1 --window-position=0,0";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -2767,11 +3149,13 @@ static bool LaunchChrome(std::wstring& err) {
         err = L"Chrome 실행 실패";
         return false;
     }
+    AssignChromeToJob(pi.hProcess);
     g_chromePid = pi.dwProcessId;
     g_chromeHwnd = nullptr;
     g_chromeLaunched = true;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    ApplyChromeWindowModeSoon();
     return true;
 }
 static bool IsChromeWidget(HWND hwnd) {
@@ -2784,8 +3168,22 @@ static bool IsChromeWidget(HWND hwnd) {
 }
 static HWND FindChromeWindow() {
     HWND cached = g_chromeHwnd.load();
-    if (cached && IsWindow(cached) && IsChromeWidget(cached)) return cached;
-    struct Ctx { HWND found = nullptr; HWND fallback = nullptr; DWORD pid = 0; };
+    if (cached && IsWindow(cached) && IsChromeWidget(cached)) {
+        wchar_t title[256] = {};
+        GetWindowTextW(cached, title, 256);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(cached, &owner);
+        if (!IsCaptionBubbleTitle(title) &&
+            (owner == g_chromePid.load() || g_selfTest))
+            return cached;
+        g_chromeHwnd = nullptr;  // bubble or another browser: stale
+    }
+    struct Ctx {
+        HWND found = nullptr;
+        HWND fallback = nullptr;
+        DWORD fallbackPid = 0;
+        DWORD pid = 0;
+    };
     Ctx ctx;
     ctx.pid = g_chromePid.load();
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
@@ -2800,17 +3198,31 @@ static HWND FindChromeWindow() {
                 c->found = hwnd;
                 return FALSE;
             }
-            if (!c->fallback) c->fallback = hwnd;
+            if (!c->fallback) {
+                c->fallback = hwnd;
+                c->fallbackPid = wpid;
+            }
         }
         return TRUE;
     }, (LPARAM)&ctx);
-    // In multi-instance mode never adopt another player's Chrome window.
-    if (!ctx.found && !g_multiInstance) ctx.found = ctx.fallback;
+    if (!ctx.found && ctx.fallback && !g_selfTest) {
+        // Adopt a title-matched window only when its browser process
+        // provably uses our dedicated profile (never another player's
+        // or the user's own Chrome by title alone).
+        if (IsDedicatedBrowserCmdline(
+                ProcessCommandLine(ctx.fallbackPid), ChromeProfileDir())) {
+            ctx.found = ctx.fallback;
+            g_chromePid = ctx.fallbackPid;
+            g_chromeLaunched = true;
+        }
+    }
     if (ctx.found) g_chromeHwnd = ctx.found;
     return ctx.found;
 }
 // The window exists before the page title is set; find it by the Chrome
-// process id so the ghost attributes land before the first paint.
+// process id so the ghost attributes land before the first paint. The
+// caption bubble (same browser pid) must never be taken for the audio
+// window -- ghosting the bubble would leave the real window visible.
 static HWND FindChromeWindowEarly() {
     HWND w = FindChromeWindow();
     if (w) return w;
@@ -2824,6 +3236,11 @@ static HWND FindChromeWindowEarly() {
         GetWindowThreadProcessId(hwnd, &wpid);
         if (wpid != c->pid || !IsChromeWidget(hwnd)) return TRUE;
         if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE)) return TRUE;
+        wchar_t title[256] = {};
+        GetWindowTextW(hwnd, title, 256);
+        if (IsCaptionBubbleTitle(title) ||
+            IsCaptionBubbleWindow(hwnd, nullptr, c->pid))
+            return TRUE;
         RECT rc;
         if (!GetWindowRect(hwnd, &rc)) return TRUE;
         if (rc.right - rc.left < 1 || rc.bottom - rc.top < 1) return TRUE;
@@ -2884,29 +3301,111 @@ static void MakeChromeNormal(HWND hwnd, bool foreground) {
 // window until its tab closes. There is deliberately no show/hide
 // toggle for the window (user correction 2026-12-20: the toggle they
 // asked for is live caption on/off, not the window).
-static void ApplyChromeWindowMode() {
-    HWND hwnd = FindChromeWindow();
-    if (!hwnd) hwnd = FindChromeWindowEarly();
-    if (!hwnd) return;
-    if (g_captionSettingsOpen) MakeChromeNormal(hwnd, true);
-    else MakeChromeGhost(hwnd);
-}
-// While ghost-hidden, re-apply if Chrome reset the attributes (tab
-// switch, its own show/hide). Called from the main timer; no focus steal.
-static bool EnsureChromeGhost() {
-    if (g_captionSettingsOpen) return false;
-    HWND hwnd = FindChromeWindow();
-    if (!hwnd) hwnd = FindChromeWindowEarly();
-    if (!hwnd) return false;
+static bool IsGhostOk(HWND hwnd) {
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
     bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) &&
                    (flags & LWA_ALPHA) && alpha == 0;
-    bool ok = layered &&
-              (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_TRANSPARENT) &&
-              !(ex & WS_EX_APPWINDOW) && (ex & WS_EX_TOPMOST);
-    if (!ok) { MakeChromeGhost(hwnd); return true; }
-    return false;
+    return layered && (ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_TRANSPARENT) &&
+           !(ex & WS_EX_APPWINDOW) && (ex & WS_EX_TOPMOST);
+}
+// Ghost EVERY audio window of the dedicated browser, not just the
+// cached one: a duplicate window (forwarded launch, restored session)
+// must never stay visible while the cached ghost looks fine. The
+// caption bubble is excluded (the toggle owns its visibility). While
+// the user has the caption settings page open, that one window stays
+// normal and only stray audio windows are ghosted. Returns how many
+// windows were fixed.
+static int GhostAllChromeWindows() {
+    DWORD pid = g_chromePid.load();
+    if (!pid) {
+        HWND w = FindChromeWindow();
+        if (w) GetWindowThreadProcessId(w, &pid);
+    }
+    if (!pid) return 0;
+    struct Ctx {
+        DWORD pid;
+        bool settingsOpen;
+        int fixed = 0;
+    };
+    Ctx ctx{pid, g_captionSettingsOpen.load(), 0};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = (Ctx*)lp;
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != c->pid || !IsChromeWidget(hwnd)) return TRUE;
+            if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE))
+                return TRUE;
+            wchar_t title[256] = {};
+            GetWindowTextW(hwnd, title, 256);
+            if (IsCaptionBubbleTitle(title) ||
+                IsCaptionBubbleWindow(hwnd, nullptr, c->pid))
+                return TRUE;  // bubble: toggle owns it
+            if (c->settingsOpen &&
+                !wcsstr(title, L"EasyPlayer 음성")) {
+                // Only the settings window/tab itself stays normal
+                // (its title is the settings page, not the audio
+                // page); audio windows are ghosted even while the
+                // settings page is open.
+                return TRUE;
+            }
+            if (!IsGhostOk(hwnd)) {
+                MakeChromeGhost(hwnd);
+                c->fixed++;
+            }
+            return TRUE;
+        },
+        (LPARAM)&ctx);
+    return ctx.fixed;
+}
+// The window to show while caption settings are open: a dedicated-
+// browser window whose title is the settings page (separate window,
+// measured 2026-12-22) or the audio window after the settings tab
+// took it over (title no longer the audio page). Never the audio
+// window itself and never the bubble.
+static HWND FindChromeSettingsWindow() {
+    DWORD pid = g_chromePid.load();
+    if (!pid) return nullptr;
+    struct Ctx {
+        DWORD pid;
+        HWND found = nullptr;
+    } ctx{pid};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = (Ctx*)lp;
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != c->pid || !IsChromeWidget(hwnd)) return TRUE;
+            if (!(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE))
+                return TRUE;
+            wchar_t title[256] = {};
+            GetWindowTextW(hwnd, title, 256);
+            if (!title[0] || wcsstr(title, L"EasyPlayer 음성") ||
+                IsCaptionBubbleTitle(title))
+                return TRUE;
+            c->found = hwnd;
+            return FALSE;
+        },
+        (LPARAM)&ctx);
+    return ctx.found;
+}
+static void ApplyChromeWindowMode() {
+    if (g_captionSettingsOpen) {
+        GhostAllChromeWindows();  // audio window(s) stay invisible
+        if (HWND settings = FindChromeSettingsWindow())
+            MakeChromeNormal(settings, true);
+    } else {
+        GhostAllChromeWindows();
+    }
+}
+// While ghost-hidden, re-apply if Chrome reset the attributes (tab
+// switch, its own show/hide, a duplicate window appearing). Called
+// from the main timer, the bubble guard and the pref-apply guard;
+// no focus steal. Returns true when something was fixed.
+static bool EnsureChromeGhost() {
+    if (!g_chromePid.load()) return false;
+    return GhostAllChromeWindows() > 0;
 }
 static std::atomic<bool> g_chromeShowThread{false};
 static void ApplyChromeWindowModeSoon() {
@@ -2927,26 +3426,26 @@ static void ApplyChromeWindowModeSoon() {
         ApplyChromeWindowMode();
         Sleep(300);
         ApplyChromeWindowMode();  // Chrome may reset styles during startup
+        // Forwarding-stub check: if the launched pid already exited
+        // while a dedicated browser lives, adopt it and ghost all of
+        // its windows so no duplicate stays visible.
+        if (!ProcessAlive(g_chromePid.load()) && ChromeRunning())
+            ApplyChromeWindowMode();
     }).detach();
 }
 
-// Close the dedicated Chrome (graceful window close, same as app
-// exit). Used when the caption settings page was opened explicitly
-// while captions are off: once its tab closes, Chrome goes away again
-// instead of lingering as a ghost the user never asked for. Toggling
-// captions off during playback deliberately keeps Chrome running
-// (bubble hidden) so re-enabling is instant; a restart with captions
-// saved off never launches it.
+// Close the dedicated Chrome for good (graceful close of all its
+// windows, verified, force-kill fallback). Used when the caption
+// settings page was opened explicitly while captions are off: once
+// its tab closes, Chrome goes away again instead of lingering as a
+// ghost the user never asked for. Toggling captions off during
+// playback deliberately keeps Chrome running (bubble hidden) so
+// re-enabling is instant; a restart with captions saved off never
+// launches it. Not gated on ChromeRunning(): a dead stub pid must
+// not skip closing the real browser (v2.0.38).
 static void CloseChromeIfCaptionOff() {
-    if (g_set.captionOn || !ChromeRunning()) return;
-    HWND hwnd = FindChromeWindow();
-    if (!hwnd) hwnd = FindChromeWindowEarly();
-    if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    g_chromeLaunched = false;
-    g_chromePid = 0;
-    g_chromeHwnd = nullptr;
-    std::lock_guard<std::mutex> lk(g_st.mu);
-    g_st.chromeConnected = false;
+    if (g_set.captionOn) return;
+    ShutdownDedicatedChrome("settings-closed");
 }
 
 // ---------- caption bubble window hide/show (the caption toggle) ----------
@@ -3131,6 +3630,9 @@ static void StartCaptionBubbleGuard() {
     std::thread([]() {
         while (g_running) {
             ApplyCaptionBubbleVisibility(false);
+            // Any duplicate/reset audio window is re-ghosted within
+            // 150ms, so a Chrome window can never sit visible.
+            EnsureChromeGhost();
             Sleep(150);
         }
     }).detach();
@@ -3242,9 +3744,14 @@ static bool OpenCaptionSettingsViaCdp(const std::wstring& profile) {
 }
 static bool OpenCaptionSettings() {
     std::wstring profile = ChromeProfileDir();
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (OpenCaptionSettingsViaCdp(profile)) return true;
-        Sleep(400);
+    // Only probe CDP when the dedicated browser is actually running:
+    // DevToolsActivePort outlives it, and probing the stale port
+    // burned ~10s of timeouts before launching (measured 2026-12-22).
+    if (!FindDedicatedBrowserPids(profile).empty()) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (OpenCaptionSettingsViaCdp(profile)) return true;
+            Sleep(400);
+        }
     }
     std::wstring err;
     if (!LaunchChrome(err)) return false;
@@ -7862,6 +8369,7 @@ static bool LaunchHeadlessTranslateChrome(std::wstring& err) {
         err = L"Chrome 실행 실패";
         return false;
     }
+    AssignChromeToJob(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
@@ -15992,8 +16500,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SaveCurrentPosition();
         SaveSettings();
         BroadcastCmd("{\"cmd\":\"pause\"}");
-        HWND chrome = FindChromeWindow();
-        if (chrome) PostMessageW(chrome, WM_CLOSE, 0, 0);
+        // The dedicated Chrome must not outlive the player: close all
+        // of its windows, verify the browser process is gone, and
+        // force-kill the tree if it lingers (v2.0.38; posting WM_CLOSE
+        // to one window left duplicates running).
+        ShutdownDedicatedChrome("exit");
         DeleteFileW(InstancePath().c_str());
         g_mpv.Shutdown();
         PostQuitMessage(0);
@@ -16040,7 +16551,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.37", std::wstring(kAppVersion) == L"2.0.37",
+    all &= check("version is 2.0.38", std::wstring(kAppVersion) == L"2.0.38",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18139,6 +18650,129 @@ static int RunSelfTest(const std::wstring& file) {
         }
         all &= check("caption bubble identify/hide(alpha0)/show",
                      bubbleOk, bubbleDetail);
+        // Dedicated-Chrome identification is by profile path only
+        // (v2.0.38): quoted/unquoted user-data-dir, ChromeProfile vs
+        // ChromeProfile-<pid> boundary, translate/user profiles and
+        // --type= children never match as the caption browser.
+        {
+            std::wstring prof = L"C:\\Users\\x\\AppData\\Local\\EasyPlayer\\ChromeProfile";
+            std::wstring browser = L"\"chrome.exe\" --app=http://127.0.0.1/audio-page"
+                L" --user-data-dir=\"" + prof + L"\" --remote-debugging-port=0";
+            std::wstring crashpad = L"chrome.exe --type=crashpad-handler"
+                L" --user-data-dir=" + prof + L" /prefetch:4";
+            std::wstring multi = L"chrome.exe --user-data-dir=\"" + prof +
+                                 L"-1234\"";
+            std::wstring translate = L"chrome.exe --headless=new"
+                L" --user-data-dir=\"C:\\Users\\x\\AppData\\Local\\EasyPlayer\\ChromeTranslateProfile\"";
+            std::wstring userChrome = L"chrome.exe --user-data-dir="
+                L"\"C:\\Users\\x\\AppData\\Local\\Google\\Chrome\\User Data\"";
+            bool idOk =
+                IsDedicatedBrowserCmdline(browser, prof) &&
+                !IsDedicatedBrowserCmdline(crashpad, prof) &&
+                CommandLineMatchesProfile(crashpad, prof) &&
+                !IsDedicatedBrowserCmdline(multi, prof) &&
+                IsDedicatedBrowserCmdline(multi, prof + L"-1234") &&
+                !IsDedicatedBrowserCmdline(translate, prof) &&
+                !IsDedicatedBrowserCmdline(userChrome, prof) &&
+                ParseUserDataDir(browser) == prof &&
+                IsCaptionProfilePath(AppDataDir() + L"\\ChromeProfile") &&
+                IsCaptionProfilePath(AppDataDir() + L"\\ChromeProfile-4242") &&
+                !IsCaptionProfilePath(AppDataDir() + L"\\ChromeTranslateProfile") &&
+                !IsCaptionProfilePath(AppDataDir() + L"\\ChromeProfile-x");
+            all &= check("dedicated chrome profile identification (v2.0.38)",
+                         idOk);
+        }
+        // Ghost-all: every audio window of the browser is ghosted,
+        // the bubble is left to the toggle (v2.0.38 duplicate window).
+        {
+            DWORD myPid = GetCurrentProcessId();
+            HWND audio1 = CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE, L"Chrome_WidgetWin_1",
+                L"EasyPlayer 음성", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 136, 80, nullptr, nullptr,
+                GetModuleHandleW(nullptr), nullptr);
+            HWND audio2 = CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE, L"Chrome_WidgetWin_1",
+                L"EasyPlayer 음성", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                200, 0, 136, 80, nullptr, nullptr,
+                GetModuleHandleW(nullptr), nullptr);
+            HWND bubble2 = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE |
+                    WS_EX_NOREDIRECTIONBITMAP,
+                L"Chrome_WidgetWin_1", L"실시간 자막", 0x16080080,
+                108, 350, 562, 122, nullptr, nullptr,
+                GetModuleHandleW(nullptr), nullptr);
+            bool ghostOk = false;
+            std::string ghostDetail;
+            if (audio1 && audio2 && bubble2) {
+                DWORD keepPid = g_chromePid.load();
+                HWND keepHwnd = g_chromeHwnd.load();
+                bool keepSettings = g_captionSettingsOpen.load();
+                g_chromePid = myPid;
+                g_chromeHwnd = audio1;
+                g_captionSettingsOpen = false;
+                int fixed = GhostAllChromeWindows();
+                auto alphaOf = [](HWND h) {
+                    COLORREF key = 0; BYTE a = 255; DWORD f = 0;
+                    bool lay = GetLayeredWindowAttributes(h, &key, &a, &f) &&
+                               (f & LWA_ALPHA);
+                    return lay ? (int)a : -1;
+                };
+                int fixedAgain = GhostAllChromeWindows();
+                ghostOk = fixed >= 2 && alphaOf(audio1) == 0 &&
+                          alphaOf(audio2) == 0 && alphaOf(bubble2) != 0 &&
+                          fixedAgain == 0;
+                char b[160];
+                snprintf(b, sizeof b,
+                         "fixed=%d again=%d alpha1=%d alpha2=%d bubble=%d",
+                         fixed, fixedAgain, alphaOf(audio1), alphaOf(audio2),
+                         alphaOf(bubble2));
+                ghostDetail = b;
+                g_chromePid = keepPid;
+                g_chromeHwnd = keepHwnd;
+                g_captionSettingsOpen = keepSettings;
+            }
+            if (audio1) DestroyWindow(audio1);
+            if (audio2) DestroyWindow(audio2);
+            if (bubble2) DestroyWindow(bubble2);
+            all &= check("ghost all audio windows, bubble untouched (v2.0.38)",
+                         ghostOk, ghostDetail);
+            // Settings open: audio window still ghosted, the settings
+            // window itself stays normal (v2.0.38 two-window measure).
+            HWND audio3 = CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE, L"Chrome_WidgetWin_1",
+                L"EasyPlayer 음성", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 560, 420, nullptr, nullptr,
+                GetModuleHandleW(nullptr), nullptr);
+            HWND settingsWin = CreateWindowExW(
+                WS_EX_APPWINDOW | WS_EX_WINDOWEDGE, L"Chrome_WidgetWin_1",
+                L"설정 - 접근성 - Chrome",
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 560, 420,
+                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            bool settingsOk = false;
+            if (audio3 && settingsWin) {
+                DWORD keepPid = g_chromePid.load();
+                bool keepSettings = g_captionSettingsOpen.load();
+                g_chromePid = GetCurrentProcessId();
+                g_captionSettingsOpen = true;
+                GhostAllChromeWindows();
+                auto alphaOf = [](HWND h) {
+                    COLORREF key = 0; BYTE a = 255; DWORD f = 0;
+                    bool lay = GetLayeredWindowAttributes(h, &key, &a, &f) &&
+                               (f & LWA_ALPHA);
+                    return lay ? (int)a : -1;
+                };
+                settingsOk = alphaOf(audio3) == 0 &&
+                             alphaOf(settingsWin) != 0 &&
+                             FindChromeSettingsWindow() == settingsWin;
+                g_chromePid = keepPid;
+                g_captionSettingsOpen = keepSettings;
+            }
+            if (audio3) DestroyWindow(audio3);
+            if (settingsWin) DestroyWindow(settingsWin);
+            all &= check("settings open: audio ghost, settings normal (v2.0.38)",
+                         settingsOk);
+        }
     }
     // settings dialog: tab switch keeps values, cancel discards,
     // confirm applies + persists. Dialog is created hidden.
@@ -20574,6 +21208,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
 
     g_prevCrash = WasRunningFlag(RunningFlagPath());
     MarkRunningFlag(RunningFlagPath());
+    // Clean up a dedicated Chrome left by an abnormal exit before any
+    // window/launch, so it cannot forward-duplicate into a visible
+    // window when captions are turned on (v2.0.38).
+    CleanupLeftoverChrome(alreadyRunning);
     // Never register/unregister on startup; only refresh our own ProgID
     // command path if the user already registered extensions.
     RefreshFileAssocOnStartup();
