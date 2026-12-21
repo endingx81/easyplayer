@@ -38,7 +38,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 
-static const wchar_t* kAppVersion = L"2.0.16";
+static const wchar_t* kAppVersion = L"2.0.17";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -71,6 +71,86 @@ static std::wstring AppDataDir() {
     SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local);
     return std::wstring(local) + L"\\EasyPlayer";
 }
+
+// ---- dialog sizing (DPI + client area) ----
+// BUG FIXED in v2.0.17: progress dialogs passed their intended CLIENT
+// size (w,h) as the OUTER CreateWindow size and then placed controls
+// (cancel button at h-56) as if the client area were w x h. The caption
+// + borders eat ~39px (more at higher DPI), so the cancel button was
+// clipped at the bottom even at 100% scaling. Dialogs must be created
+// from a client size via AdjustWindowRectExForDpi, and every control
+// coordinate/font must be scaled by dpi/96 (the manifest is
+// PerMonitorV2, so Windows does not scale for us).
+static int DpiForAnchor(HWND anchor) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? (GetDpiForWindowFn)GetProcAddress(u, "GetDpiForWindow")
+                 : nullptr;
+    }();
+    UINT dpi = 0;
+    if (fn && anchor && IsWindow(anchor)) dpi = fn(anchor);
+    if (!dpi) {
+        HDC dc = GetDC(nullptr);
+        if (dc) { dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(nullptr, dc); }
+    }
+    return dpi ? (int)dpi : 96;
+}
+static int DpiScale(int v, int dpi) { return MulDiv(v, dpi, 96); }
+// Outer size for a desired client size at dpi. Exposed for selftest.
+static void DialogOuterSize(int clientW96, int clientH96, int dpi,
+                            int& outerW, int& outerH) {
+    RECT rc{0, 0, DpiScale(clientW96, dpi), DpiScale(clientH96, dpi)};
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static AdjustFn fn = []() -> AdjustFn {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? (AdjustFn)GetProcAddress(u, "AdjustWindowRectExForDpi")
+                 : nullptr;
+    }();
+    if (fn) fn(&rc, style, FALSE, WS_EX_DLGMODALFRAME, (UINT)dpi);
+    else AdjustWindowRectEx(&rc, style, FALSE, WS_EX_DLGMODALFRAME);
+    outerW = rc.right - rc.left;
+    outerH = rc.bottom - rc.top;
+}
+static HFONT MakeDpiFont(int dpi) {
+    return CreateFontW(-DpiScale(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                       FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH,
+                       L"Malgun Gothic");
+}
+// Create a caption dialog whose CLIENT area is clientW96 x clientH96
+// (96-DPI units), centered on anchor and clamped to its work area.
+// Returns the window; *dpiOut receives the DPI used for control layout.
+static HWND CreateClientDialog(const wchar_t* cls, const wchar_t* title,
+                               int clientW96, int clientH96, HWND anchor,
+                               HINSTANCE inst, int* dpiOut) {
+    int dpi = DpiForAnchor(anchor);
+    if (dpiOut) *dpiOut = dpi;
+    int w = 0, h = 0;
+    DialogOuterSize(clientW96, clientH96, dpi, w, h);
+    int x = 100, y = 100;
+    if (anchor && IsWindow(anchor)) {
+        RECT mr;
+        GetWindowRect(anchor, &mr);
+        x = mr.left + ((mr.right - mr.left) - w) / 2;
+        y = mr.top + ((mr.bottom - mr.top) - h) / 2;
+        HMONITOR mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(mon, &mi)) {
+            x = std::clamp(x, (int)mi.rcWork.left,
+                           std::max((int)mi.rcWork.left,
+                                    (int)mi.rcWork.right - w));
+            y = std::clamp(y, (int)mi.rcWork.top,
+                           std::max((int)mi.rcWork.top,
+                                    (int)mi.rcWork.bottom - h));
+        }
+    }
+    return CreateWindowExW(WS_EX_DLGMODALFRAME, cls, title,
+                           WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h,
+                           anchor, nullptr, inst, nullptr);
+}
+
 static double JsonNum(const std::string& s, const char* key, double def) {
     std::string k = std::string("\"") + key + "\"";
     size_t p = s.find(k);
@@ -3987,7 +4067,7 @@ enum {
     ID_MENU_SUB_EXPLORER = 3305, ID_MENU_BATCH_FILES = 3306,
     ID_MENU_BATCH_FOLDER = 3307, ID_MENU_SUB_SAVE_SMI = 3308,
     ID_MENU_SUB_SAVE_SRT = 3309, ID_MENU_SUB_SAVE_AS = 3310,
-    ID_MENU_SUB_EDIT = 3311,
+    ID_MENU_SUB_EDIT = 3311, ID_MENU_WHISPER_FILE = 3390,
     ID_MENU_AB_A = 3312, ID_MENU_AB_B, ID_MENU_AB_CLEAR,
     ID_MENU_FRAME_BACK, ID_MENU_FRAME_FWD,
     ID_MENU_SPEED_DOWN, ID_MENU_SPEED_UP, ID_MENU_SPEED_RESET,
@@ -4011,7 +4091,7 @@ enum {
     ID_CHAPTER_BASE = 3570, ID_BOOKMARK_BASE = 3700,
     ID_EQ_BASE = 3730, ID_CHANNEL_BASE = 3740, ID_TONE_BASE = 3750,
     ID_COLOR_PRESET_BASE = 3760, ID_SUBSTYLE_BASE = 3770,
-    ID_SECONDARY_BASE = 3780
+    ID_SECONDARY_BASE = 3780, ID_WHISPER_LANG_BASE = 3900
 };
 static const double kRates[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
 static const int kRateCount = (int)(sizeof(kRates) / sizeof(kRates[0]));
@@ -5441,37 +5521,32 @@ static SubTranslateResult RunSubTranslateDialog(
         }
         if (ui.dlg) PostMessageW(ui.dlg, WM_APP_SUBTRANSLATE, 0, 0);
     };
-    int w = 460, h = 170;
-    int x = 100, y = 100;
     HWND anchor = owner ? owner : g_main;
-    if (anchor) {
-        RECT mr;
-        GetWindowRect(anchor, &mr);
-        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
-        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
-    }
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerSubTranslate", title.c_str(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
-        inst, nullptr);
+    const int cw = 500, ch = 200;  // client size at 96 DPI
+    int dpi = 96;
+    HWND dlg = CreateClientDialog(L"EasyPlayerSubTranslate", title.c_str(),
+                                  cw, ch, anchor, inst, &dpi);
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
     if (!dlg) {
         g_subUi = nullptr;
         result.message = L"번역 창을 열지 못했습니다.";
         return result;
     }
     ui.dlg = dlg;
-    HFONT font = g_font;
+    HFONT font = MakeDpiFont(dpi);
     ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
-                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 44,
-                               dlg, nullptr, inst, nullptr);
+                               WS_CHILD | WS_VISIBLE, S(16), S(14),
+                               S(cw - 32), S(72), dlg, nullptr, inst,
+                               nullptr);
     ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 64,
-                             w - 32, 22, dlg, nullptr, inst, nullptr);
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(16),
+                             S(96), S(cw - 32), S(24), dlg, nullptr, inst,
+                             nullptr);
     SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     HWND cancelBtn = CreateWindowExW(
         0, L"BUTTON", L"취소", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        w - 116, h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst,
-        nullptr);
+        S(cw - 116), S(ch - 48), S(100), S(32), dlg,
+        (HMENU)(intptr_t)IDCANCEL, inst, nullptr);
     if (font) {
         SendMessageW(ui.label, WM_SETFONT, (WPARAM)font, TRUE);
         SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)font, TRUE);
@@ -5495,7 +5570,8 @@ static SubTranslateResult RunSubTranslateDialog(
         }
         if (ui.dlg) PostMessageW(ui.dlg, WM_APP_SUBTRANSLATE, 0, 0);
     });
-    if (anchor) EnableWindow(anchor, FALSE);
+    // Owner stays enabled: playback (pause/seek) keeps working while
+    // the job runs. The job uses a snapshot, so this is safe.
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(cancelBtn);
@@ -5509,11 +5585,10 @@ static SubTranslateResult RunSubTranslateDialog(
             DispatchMessageW(&msg);
         }
     }
+    if (quit) ui.job.cancel = true;  // app closing: stop the worker
     worker.join();
-    if (anchor) {
-        EnableWindow(anchor, TRUE);
-        SetForegroundWindow(anchor);
-    }
+    if (font) DeleteObject(font);
+    if (anchor && IsWindow(anchor)) SetForegroundWindow(anchor);
     if (quit) PostQuitMessage((int)msg.wParam);
     g_subTranslating = false;
     g_subUi = nullptr;
@@ -6057,6 +6132,8 @@ struct WhisperJob {
     int fileGen = 0;
     std::atomic<bool> cancel{false};
     std::function<void(int, const std::wstring&)> progress;
+    // Situation log lines for the progress dialog log area (and CLI).
+    std::function<void(const std::wstring&)> log;
     // output
     int state = 0;  // 0 running, 1 done, 2 cancelled, 3 error
     std::wstring message;
@@ -6068,6 +6145,9 @@ struct WhisperJob {
 static void WhisperProgress(WhisperJob& job, int pct,
                             const std::wstring& text) {
     if (job.progress) job.progress(std::clamp(pct, 0, 100), text);
+}
+static void WhisperLog(WhisperJob& job, const std::wstring& text) {
+    if (job.log) job.log(text);
 }
 static std::wstring WhisperTempDir() {
     wchar_t dir[MAX_PATH] = {};
@@ -6082,7 +6162,11 @@ static bool EnsureWhisperModel(
     WhisperJob& job, const WhisperModelSpec& spec, std::wstring& modelPath,
     const std::function<void(int, const std::wstring&)>& phaseProgress) {
     modelPath = WhisperModelPath(spec);
-    if (FileSizeOf(modelPath) == spec.size) return true;
+    if (FileSizeOf(modelPath) == spec.size) {
+        WhisperLog(job, L"모델 준비됨: " + Utf8ToWide(spec.id) + L" (" +
+                            modelPath + L")");
+        return true;
+    }
     SHCreateDirectoryExW(nullptr, WhisperModelDir().c_str(), nullptr);
     if (FileExists(modelPath)) DeleteFileW(modelPath.c_str());
     std::wstring part = modelPath + L".part";
@@ -6090,16 +6174,28 @@ static bool EnsureWhisperModel(
     std::wstring sizeMb = std::to_wstring(spec.size / (1024 * 1024));
     phaseProgress(0, L"음성인식 모델(" + Utf8ToWide(spec.id) + L", " +
                          sizeMb + L"MB)을 처음 한 번 내려받습니다…");
+    WhisperLog(job, L"모델 다운로드 시작: " + Utf8ToWide(spec.id) +
+                        L" (" + sizeMb + L"MB) → " + modelPath);
+    int lastLogPct = -10;
     std::wstring err;
     bool ok = DownloadFileWinHttp(
         spec.url, part, spec.size,
         [&](long long downloaded, long long total) {
             int pct = total > 0 ? (int)(downloaded * 100 / total) : 0;
             phaseProgress(pct,
-                          L"음성인식 모델 다운로드 중… " +
-                              std::to_wstring(pct) + L"% (" +
+                          L"음성인식 모델(" + Utf8ToWide(spec.id) +
+                              L") 다운로드 중… " + std::to_wstring(pct) +
+                              L"% (" +
                               std::to_wstring(downloaded / (1024 * 1024)) +
                               L"MB / " + sizeMb + L"MB)");
+            if (pct >= lastLogPct + 10) {
+                lastLogPct = pct;
+                WhisperLog(job, L"모델 다운로드 " +
+                                    std::to_wstring(pct) + L"% (" +
+                                    std::to_wstring(downloaded /
+                                                     (1024 * 1024)) +
+                                    L"MB / " + sizeMb + L"MB)");
+            }
         },
         job.cancel, err);
     if (!ok) {
@@ -6111,9 +6207,12 @@ static bool EnsureWhisperModel(
             job.message = L"음성인식 모델을 내려받지 못했습니다. " + err +
                           L" 다시 시도하면 다운로드를 새로 시작합니다.";
         }
+        WhisperLog(job, job.cancel ? L"모델 다운로드 취소됨"
+                                   : L"오류: " + job.message);
         return false;
     }
     job.modelDownloaded = true;
+    WhisperLog(job, L"모델 다운로드 완료, 크기/SHA-256 확인 중…");
     phaseProgress(100, L"모델 파일 확인 중…");
     std::string sha;
     if (FileSizeOf(part) != spec.size ||
@@ -6137,6 +6236,30 @@ static bool EnsureWhisperModel(
     }
     return true;
 }
+// ffmpeg command that extracts the SELECTED audio track of the media
+// FILE from the very beginning to the end as 16kHz mono WAV.
+// Deliberately NO -ss/-t: extraction is independent of the current
+// playback position/state and of the sound currently playing
+// (2026-12-21 user report). Selftest asserts there is no -ss.
+static std::wstring WhisperExtractCommand(const std::wstring& mediaPath,
+                                          int audioFfIndex,
+                                          const std::wstring& wavPath) {
+    std::wstring mapArg = audioFfIndex >= 0
+                              ? L"0:" + std::to_wstring(audioFfIndex)
+                              : std::wstring(L"0:a:0");
+    return QuoteArg(FfmpegPath()) +
+           L" -hide_banner -nostdin -y -i " + QuoteArg(mediaPath) +
+           L" -map " + mapArg + L" -vn -ac 1 -ar 16000 -c:a pcm_s16le " +
+           QuoteArg(wavPath);
+}
+// Display label for the whisper speech language setting. Default is
+// auto-recognition; this is separate from Chrome live caption's
+// "말하는 언어" (captionLang).
+static std::wstring WhisperLangLabel(const std::string& setting) {
+    std::string code = WhisperLangCode(setting);
+    if (code == "auto") return L"자동인식 (기본값)";
+    return LangLabelForTarget(code == "zh" ? "zh-CN" : code);
+}
 // Full pipeline: model -> 16kHz WAV extract -> whisper-cli -> subtitle.
 // Runs on a worker thread; progress percent is overall (model download
 // 0..40 when needed, extraction next, recognition to 100).
@@ -6151,10 +6274,18 @@ static bool RunWhisperJob(WhisperJob& job) {
             WhisperProgress(job, from + (to - from) * pct / 100, text);
         };
     };
+    WhisperLog(job, L"파일: " + job.mediaPath);
+    WhisperLog(job, L"모델: " + Utf8ToWide(spec.id) + L" · 음성 언어: " +
+                        WhisperLangLabel(job.langSetting) +
+                        (job.durationSec > 0
+                             ? L" · 길이 " +
+                                   Utf8ToWide(FmtTime(job.durationSec))
+                             : std::wstring()));
     if (!FileExists(WhisperExePath())) {
         job.state = 3;
         job.message = L"음성인식 엔진(whisper-cli.exe)을 찾을 수 없습니다. "
                       L"EasyPlayer를 다시 설치해주세요.";
+        WhisperLog(job, L"오류: " + job.message);
         return false;
     }
     if (!EnsureWhisperModel(job, spec, modelPath, phase(0, extractFrom)))
@@ -6173,16 +6304,20 @@ static bool RunWhisperJob(WhisperJob& job) {
         DeleteFileW(srtPath.c_str());
     };
 
-    // 1) Extract the selected audio track as 16kHz mono WAV.
-    WhisperProgress(job, extractFrom, L"음성 추출 중…");
-    std::wstring mapArg = job.audioFfIndex >= 0
-                              ? L"0:" + std::to_wstring(job.audioFfIndex)
-                              : std::wstring(L"0:a:0");
-    std::wstring ffCmd = QuoteArg(FfmpegPath()) +
-                         L" -hide_banner -nostdin -y -i " +
-                         QuoteArg(job.mediaPath) + L" -map " + mapArg +
-                         L" -vn -ac 1 -ar 16000 -c:a pcm_s16le " +
-                         QuoteArg(wavPath);
+    // 1) Extract the selected audio track of the FILE, from the start
+    // to the end, as 16kHz mono WAV (never the currently playing
+    // sound / playback position).
+    WhisperLog(job, L"오디오 추출 시작: 파일 처음부터 끝까지, " +
+                        (job.audioFfIndex >= 0
+                             ? L"선택 트랙(stream " +
+                                   std::to_wstring(job.audioFfIndex) + L")"
+                             : std::wstring(L"첫 오디오 트랙")) +
+                        L" → 16kHz 모노 WAV");
+    WhisperProgress(job, extractFrom,
+                    L"파일 처음부터 끝까지 음성 추출 중… (재생 위치와 "
+                    L"무관합니다)");
+    std::wstring ffCmd =
+        WhisperExtractCommand(job.mediaPath, job.audioFfIndex, wavPath);
     std::string ffTail;
     int ffCode = RunCaptureProcess(
         ffCmd, job.cancel,
@@ -6197,13 +6332,17 @@ static bool RunWhisperJob(WhisperJob& job) {
                 double done = h * 3600 + m * 60 + sec;
                 int pct = (int)(done * 100 / job.durationSec);
                 phase(extractFrom, recogFrom)(
-                    std::clamp(pct, 0, 100), L"음성 추출 중…");
+                    std::clamp(pct, 0, 100),
+                    L"파일 처음부터 끝까지 음성 추출 중… " +
+                        std::to_wstring(std::clamp(pct, 0, 100)) +
+                        L"% (재생 위치와 무관합니다)");
             }
         },
         &ffTail);
     if (ffCode == -1 || job.cancel) {
         cleanup();
         job.state = 2;
+        WhisperLog(job, L"오디오 추출 취소됨");
         return false;
     }
     if (ffCode != 0 || FileSizeOf(wavPath) <= 44) {
@@ -6211,8 +6350,17 @@ static bool RunWhisperJob(WhisperJob& job) {
         job.state = 3;
         job.message = L"영상에서 음성을 추출하지 못했습니다. 오디오 트랙이 "
                       L"있는 파일인지 확인해주세요.";
+        WhisperLog(job, L"오류: " + job.message + L" (ffmpeg 종료 코드 " +
+                            std::to_wstring(ffCode) + L")");
         return false;
     }
+    WhisperLog(job, L"오디오 추출 완료: " +
+                        Utf8ToWide(FmtTime(
+                            (double)FileSizeOf(wavPath) / 32000.0)) +
+                        L" 분량 (" +
+                        std::to_wstring(FileSizeOf(wavPath) /
+                                         (1024 * 1024)) +
+                        L"MB)");
 
     // 2) Transcribe. Progress from -pp callbacks and segment end times
     // (whichever is further), detected language from the log line.
@@ -6222,35 +6370,78 @@ static bool RunWhisperJob(WhisperJob& job) {
     GetSystemInfo(&sysInfo);
     int threads = std::clamp((int)sysInfo.dwNumberOfProcessors - 2, 2, 8);
     WhisperProgress(job, recogFrom,
-                    L"음성인식 시작… (모델 " + Utf8ToWide(spec.id) +
-                        L", CPU " + std::to_wstring(threads) +
+                    L"파일 처음부터 음성인식 시작… (모델 " +
+                        Utf8ToWide(spec.id) + L", 음성 언어 " +
+                        WhisperLangLabel(job.langSetting) + L", CPU " +
+                        std::to_wstring(threads) +
                         L"스레드, 긴 파일은 오래 걸릴 수 있습니다)");
     std::wstring cmd = QuoteArg(WhisperExePath()) + L" -m " +
                        QuoteArg(modelPath) + L" -f " + QuoteArg(wavPath) +
                        L" -l " + Utf8ToWide(lang) + L" -osrt -of " +
                        QuoteArg(srtBase) + L" -pp -sns -t " +
                        std::to_wstring(threads);
+    WhisperLog(job, L"전사 시작: whisper " + Utf8ToWide(spec.id) +
+                        L", 언어 " + WhisperLangLabel(job.langSetting) +
+                        L", CPU " + std::to_wstring(threads) + L"스레드");
     long long recogStart = NowMs();
     int bestPct = 0;
+    int segCount = 0;
+    int lastSegLogPct = -10;
+    bool detectedLogged = false;
     std::string tail;
     int code = RunCaptureProcess(
         cmd, job.cancel,
         [&](const std::string& line) {
             std::string detected;
-            if (ParseWhisperDetectedLang(line, detected))
+            if (ParseWhisperDetectedLang(line, detected)) {
                 job.detectedLang = detected;
+                if (!detectedLogged) {
+                    detectedLogged = true;
+                    WhisperLog(job, L"언어 자동인식 결과: " +
+                                        LangLabelForTarget(
+                                            detected == "zh" ? "zh-CN"
+                                                             : detected) +
+                                        L" (" + Utf8ToWide(detected) +
+                                        L")");
+                }
+            }
             int pct = -1;
             if (ParseWhisperProgress(line, pct))
                 bestPct = std::max(bestPct, pct);
             double endSec = 0;
-            if (ParseWhisperSegmentEnd(line, endSec) &&
-                job.durationSec > 0)
-                bestPct = std::max(
-                    bestPct, (int)(endSec * 100 / job.durationSec));
+            bool isSegment = ParseWhisperSegmentEnd(line, endSec);
+            if (isSegment) {
+                segCount++;
+                if (job.durationSec > 0)
+                    bestPct = std::max(
+                        bestPct, (int)(endSec * 100 / job.durationSec));
+                int segPct = job.durationSec > 0
+                                 ? (int)(endSec * 100 / job.durationSec)
+                                 : segCount;
+                if (segPct >= lastSegLogPct + 10 || segCount == 1) {
+                    lastSegLogPct = segPct;
+                    WhisperLog(job,
+                               L"전사 진행: 영상 " +
+                                   Utf8ToWide(FmtTime(endSec)) +
+                                   (job.durationSec > 0
+                                        ? L" / " +
+                                              Utf8ToWide(FmtTime(
+                                                  job.durationSec)) +
+                                              L" (" +
+                                              std::to_wstring(
+                                                  std::clamp(segPct, 0,
+                                                             100)) +
+                                              L"%)"
+                                        : std::wstring()) +
+                                   L", 자막 " +
+                                   std::to_wstring(segCount) +
+                                   L"줄 생성됨");
+                }
+            }
             if (pct >= 0 || endSec > 0) {
                 long long elapsed = (NowMs() - recogStart) / 1000;
-                std::wstring text =
-                    L"음성인식 중… " + std::to_wstring(bestPct) + L"%";
+                std::wstring text = L"파일 처음부터 음성인식 중… " +
+                                    std::to_wstring(bestPct) + L"%";
                 if (endSec > 0)
                     text += L" (영상 " +
                             Utf8ToWide(FmtTime(endSec)) + L" 지점)";
@@ -6262,6 +6453,8 @@ static bool RunWhisperJob(WhisperJob& job) {
     if (code == -1 || job.cancel) {
         cleanup();
         job.state = 2;
+        WhisperLog(job, L"전사 취소됨 (자막 " +
+                            std::to_wstring(segCount) + L"줄까지 생성)");
         return false;
     }
     if (code != 0 || !FileExists(srtPath)) {
@@ -6269,8 +6462,13 @@ static bool RunWhisperJob(WhisperJob& job) {
         job.state = 3;
         job.message = L"음성인식에 실패했습니다 (whisper 종료 코드 " +
                       std::to_wstring(code) + L").";
+        WhisperLog(job, L"오류: " + job.message);
         return false;
     }
+    WhisperLog(job, L"전사 완료: 자막 " + std::to_wstring(segCount) +
+                        L"줄, 경과 " +
+                        Utf8ToWide(FmtTime(
+                            (double)(NowMs() - recogStart) / 1000.0)));
 
     // 3) Save next to the media file (BOM added for other players).
     std::string content = ReadWholeFileUtf8(srtPath);
@@ -6280,6 +6478,7 @@ static bool RunWhisperJob(WhisperJob& job) {
         job.state = 3;
         job.message = L"음성을 인식하지 못했습니다. 대사가 없는 파일이거나 "
                       L"소리가 너무 작을 수 있습니다.";
+        WhisperLog(job, L"오류: " + job.message);
         return false;
     }
     job.cueCount = (int)cues.size();
@@ -6329,6 +6528,13 @@ static bool RunWhisperJob(WhisperJob& job) {
     cleanup();
     job.savedPath = outPath;
     job.state = 1;
+    WhisperLog(job, L"자막 저장 완료: " + outPath + L" (" +
+                        std::to_wstring(job.cueCount) + L"줄" +
+                        (job.detectedLang.empty()
+                             ? std::wstring()
+                             : L", 인식 언어 " +
+                                   Utf8ToWide(job.detectedLang)) +
+                        L")");
     job.message = fellBack
                       ? L"영상 폴더에 쓸 수 없어 다른 곳에 저장했습니다."
                       : L"";
@@ -6337,19 +6543,35 @@ static bool RunWhisperJob(WhisperJob& job) {
 }
 
 // ---- GUI: progress dialog + start from menu/settings ----
+// The dialog shows a situation log (단계별 기록) that scrolls and can
+// be copied, and extraction can run on the playing file or on files
+// picked separately (queue, in order). Playback stays controllable.
 static std::atomic<bool> g_whisperRunning{false};
+struct WhisperResult {
+    std::wstring mediaPath;
+    std::wstring savedPath;
+    std::wstring message;
+    std::string detectedLang;
+    int cueCount = 0;
+    int state = 0;  // 1 done, 2 cancelled, 3 error
+};
 struct WhisperUi {
-    WhisperJob job;
     HWND dlg = nullptr;
     HWND label = nullptr;
     HWND bar = nullptr;
+    HWND logEdit = nullptr;
     std::mutex mu;
     int percent = 0;
     std::wstring text;
+    std::vector<std::wstring> pendingLog;
     bool finished = false;
     long long startMs = 0;
+    std::atomic<bool> cancelAll{false};
+    std::atomic<WhisperJob*> currentJob{nullptr};
+    std::vector<WhisperResult> results;
 };
 static WhisperUi* g_whisperUi = nullptr;
+static double ProbeDurationSec(const std::wstring& mediaPath);  // fwd
 static const Track* SelectedAudioTrack() {
     for (auto& t : g_tracks)
         if (t.type == "audio" && t.selected) return &t;
@@ -6379,25 +6601,37 @@ static void WhisperMenuState(std::wstring& label, bool& enabled) {
     }
     enabled = true;
 }
+static void WhisperUiLog(WhisperUi& ui, const std::wstring& line) {
+    long long elapsed = ui.startMs > 0 ? (NowMs() - ui.startMs) / 1000 : 0;
+    std::wstring stamped = L"[" + Utf8ToWide(FmtTime((double)elapsed)) +
+                           L"] " + line;
+    {
+        std::lock_guard<std::mutex> lk(ui.mu);
+        ui.pendingLog.push_back(stamped);
+    }
+    if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
+}
 static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
                                     LPARAM lp) {
     WhisperUi* ui = g_whisperUi;
     switch (msg) {
     case WM_COMMAND:
         if (LOWORD(wp) == IDCANCEL && ui) {
-            ui->job.cancel = true;
+            ui->cancelAll = true;
+            if (WhisperJob* job = ui->currentJob.load()) job->cancel = true;
             if (ui->label)
                 SetWindowTextW(ui->label,
-                               L"취소 중… (임시 파일을 정리합니다)");
+                               L"취소 중… (대기열 전체를 멈춥니다)");
             EnableWindow(GetDlgItem(hwnd, IDCANCEL), FALSE);
         }
         return 0;
     case WM_CLOSE:
         if (ui && !ui->finished) {
-            ui->job.cancel = true;
+            ui->cancelAll = true;
+            if (WhisperJob* job = ui->currentJob.load()) job->cancel = true;
             if (ui->label)
                 SetWindowTextW(ui->label,
-                               L"취소 중… (임시 파일을 정리합니다)");
+                               L"취소 중… (대기열 전체를 멈춥니다)");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -6408,11 +6642,13 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
         int pct;
         std::wstring text;
         bool finished;
+        std::vector<std::wstring> lines;
         {
             std::lock_guard<std::mutex> lk(ui->mu);
             pct = ui->percent;
             text = ui->text;
             finished = ui->finished;
+            lines.swap(ui->pendingLog);
         }
         if (ui->bar) SendMessageW(ui->bar, PBM_SETPOS, pct, 0);
         if (ui->label && !text.empty()) {
@@ -6420,10 +6656,21 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
                 long long elapsed = (NowMs() - ui->startMs) / 1000;
                 text += L"\n전체 경과 " +
                         Utf8ToWide(FmtTime((double)elapsed)) +
-                        L" · 재생은 계속됩니다. 취소하면 임시 파일이 "
-                        L"지워집니다.";
+                        L" · 파일 처음부터 추출 중이라 재생을 멈추거나 "
+                        L"위치를 옮겨도 영향이 없습니다.";
             }
             SetWindowTextW(ui->label, text.c_str());
+        }
+        if (ui->logEdit && !lines.empty()) {
+            for (auto& line : lines) {
+                int len = GetWindowTextLengthW(ui->logEdit);
+                SendMessageW(ui->logEdit, EM_SETSEL, len, len);
+                std::wstring add = line + L"\r\n";
+                SendMessageW(ui->logEdit, EM_REPLACESEL, FALSE,
+                             (LPARAM)add.c_str());
+            }
+            // Auto-scroll to the newest line.
+            SendMessageW(ui->logEdit, EM_SCROLLCARET, 0, 0);
         }
         if (finished) DestroyWindow(hwnd);
         return 0;
@@ -6431,7 +6678,11 @@ static LRESULT CALLBACK WhisperProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static void StartWhisperSubtitle(HWND owner,
+// Queue runner: files are transcribed in order, each from its own
+// beginning; the result subtitle is saved next to each file (.smi by
+// default) and applied at once when it is the playing file.
+static void StartWhisperForFiles(HWND owner,
+                                 const std::vector<std::wstring>& files,
                                  const std::string& modelOverride = "") {
     HWND anchor = owner ? owner : g_main;
     auto tell = [&](const std::wstring& msg) {
@@ -6440,6 +6691,7 @@ static void StartWhisperSubtitle(HWND owner,
             MessageBoxW(anchor, msg.c_str(), L"EasyPlayer",
                         MB_OK | MB_ICONINFORMATION);
     };
+    if (files.empty()) return;
     if (g_whisperRunning) {
         tell(L"음성인식 자막을 이미 생성 중입니다.");
         return;
@@ -6448,26 +6700,34 @@ static void StartWhisperSubtitle(HWND owner,
         tell(L"자막 번역이 진행 중입니다. 끝난 뒤 다시 눌러주세요.");
         return;
     }
-    RefreshTracks();
-    std::wstring mediaPath;
-    bool hasFile;
+    // Snapshot of the playing file (for track choice + apply-at-once).
+    std::wstring playingPath;
+    int playingAudioFfIndex = -1;
+    double playingDuration = 0;
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
-        mediaPath = g_st.file;
-        hasFile = g_st.hasFile;
+        if (g_st.hasFile) playingPath = g_st.file;
     }
-    if (!hasFile || mediaPath.empty()) {
-        tell(L"먼저 영상 파일을 열어주세요.");
-        return;
+    if (!playingPath.empty()) {
+        RefreshTracks();
+        const Track* audio = SelectedAudioTrack();
+        playingAudioFfIndex = audio ? audio->ffIndex : -1;
+        playingDuration = g_mpv.GetDouble("duration", 0);
     }
-    if (!HasAudioTrack()) {
-        tell(L"오디오 트랙이 없는 파일이라 음성인식 자막을 만들 수 "
-             L"없습니다.");
-        return;
+    auto samePath = [](const std::wstring& a, const std::wstring& b) {
+        return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+    };
+    // A model picked in the 자막 menu becomes the saved model too, so
+    // the settings tab and the menu check mark stay in agreement.
+    if (!modelOverride.empty() && modelOverride != g_set.whisperModel) {
+        g_set.whisperModel = modelOverride;
+        SaveSettings();
     }
-    const Track* audio = SelectedAudioTrack();
-    int audioFfIndex = audio ? audio->ffIndex : -1;
-    double duration = g_mpv.GetDouble("duration", 0);
+    std::string modelId = g_set.whisperModel;
+    std::string langSetting = g_set.whisperLang;
+    std::string subFormat = g_set.subFileFormat;
+    const WhisperModelSpec& spec = WhisperModelById(modelId);
+    bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
@@ -6487,87 +6747,151 @@ static void StartWhisperSubtitle(HWND owner,
     WhisperUi ui;
     g_whisperUi = &ui;
     ui.startMs = NowMs();
-    ui.job.mediaPath = mediaPath;
-    ui.job.audioFfIndex = audioFfIndex;
-    ui.job.durationSec = duration;
-    // A model picked in the 자막 menu becomes the saved model too, so
-    // the settings tab and the menu check mark stay in agreement.
-    if (!modelOverride.empty() && modelOverride != g_set.whisperModel) {
-        g_set.whisperModel = modelOverride;
-        SaveSettings();
-    }
-    ui.job.modelId = g_set.whisperModel;
-    ui.job.subFormat = g_set.subFileFormat;
-    ui.job.langSetting = g_set.whisperLang;
-    ui.job.fileGen = g_fileGen;
-    const WhisperModelSpec& spec = WhisperModelById(ui.job.modelId);
-    bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
-    ui.text = L"음성인식 자막 생성 준비 중…";
-    if (duration > 0) {
-        double est = duration * spec.estFactor;
-        ui.text += L"\n영상 길이 " + Utf8ToWide(FmtTime(duration)) +
-                   L" · CPU 인식이라 대략 " +
-                   Utf8ToWide(FmtTime(std::max(est, 5.0))) +
-                   L" 안팎 걸릴 수 있습니다 (긴 파일은 오래 걸립니다).";
-    }
+    ui.text = L"파일 처음부터 끝까지 음성을 추출해 자막을 만듭니다. "
+              L"지금 재생 중인 위치·소리와는 무관하고, 재생/일시정지/"
+              L"탐색을 해도 추출은 그대로 진행됩니다.\n음성 언어: " +
+              WhisperLangLabel(langSetting) + L" · 모델: " +
+              Utf8ToWide(spec.id) + L" · 파일 " +
+              std::to_wstring(files.size()) + L"개";
     if (needDownload)
         ui.text += L"\n처음 한 번 모델(" +
                    std::to_wstring(spec.size / (1024 * 1024)) +
                    L"MB)을 내려받습니다.";
-    ui.job.progress = [&ui](int pct, const std::wstring& text) {
-        {
-            std::lock_guard<std::mutex> lk(ui.mu);
-            ui.percent = pct;
-            ui.text = text;
-        }
-        if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
-    };
-    int w = 500, h = 210;
-    int x = 100, y = 100;
-    if (anchor) {
-        RECT mr;
-        GetWindowRect(anchor, &mr);
-        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
-        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
-    }
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerWhisper", L"음성인식 자막 생성",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
-        inst, nullptr);
+    const int cw = 640, ch = 540;  // client size at 96 DPI
+    int dpi = 96;
+    HWND dlg = CreateClientDialog(L"EasyPlayerWhisper",
+                                  L"소리로 자막 추출 (음성인식)", cw, ch,
+                                  anchor, inst, &dpi);
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
     if (!dlg) {
         g_whisperUi = nullptr;
         tell(L"생성 창을 열지 못했습니다.");
         return;
     }
     ui.dlg = dlg;
+    HFONT font = MakeDpiFont(dpi);
     ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
-                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 84,
-                               dlg, nullptr, inst, nullptr);
+                               WS_CHILD | WS_VISIBLE, S(16), S(14),
+                               S(cw - 32), S(92), dlg, nullptr, inst,
+                               nullptr);
     ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 106,
-                             w - 32, 22, dlg, nullptr, inst, nullptr);
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(16),
+                             S(112), S(cw - 32), S(24), dlg, nullptr, inst,
+                             nullptr);
     SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    CreateWindowExW(0, L"STATIC", L"변환 상황 로그 (복사 가능):",
+                    WS_CHILD | WS_VISIBLE, S(16), S(146), S(cw - 32),
+                    S(20), dlg, nullptr, inst, nullptr);
+    ui.logEdit = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
+            ES_READONLY | ES_AUTOVSCROLL,
+        S(16), S(170), S(cw - 32), S(ch - 170 - 64), dlg, nullptr, inst,
+        nullptr);
     HWND cancelBtn = CreateWindowExW(
         0, L"BUTTON", L"취소",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, w - 116,
-        h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst, nullptr);
-    if (g_font) {
-        SendMessageW(ui.label, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 116),
+        S(ch - 48), S(100), S(32), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        nullptr);
+    if (font) {
+        SendMessageW(ui.label, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(ui.logEdit, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)font, TRUE);
+        // Log caption static (created without a stored handle).
+        HWND cap = GetWindow(ui.logEdit, GW_HWNDPREV);
+        if (cap) SendMessageW(cap, WM_SETFONT, (WPARAM)font, TRUE);
     }
     SetTimer(dlg, 1, 1000, nullptr);  // elapsed-time refresh
     g_whisperRunning = true;
-    std::thread worker([&ui]() {
-        RunWhisperJob(ui.job);
+    WhisperUiLog(ui, L"변환 시작: 파일 " +
+                         std::to_wstring(files.size()) + L"개, 모델 " +
+                         Utf8ToWide(spec.id) + L", 음성 언어 " +
+                         WhisperLangLabel(langSetting));
+    for (size_t i = 0; i < files.size(); i++)
+        WhisperUiLog(ui, L"대기 " + std::to_wstring(i + 1) + L"/" +
+                             std::to_wstring(files.size()) + L": " +
+                             files[i]);
+    std::thread worker([&ui, files, modelId, langSetting, subFormat,
+                        playingPath, playingAudioFfIndex, playingDuration,
+                        samePath]() {
+        int total = (int)files.size();
+        for (int i = 0; i < total; i++) {
+            if (ui.cancelAll) {
+                WhisperUiLog(ui, L"대기열 취소: 남은 파일 " +
+                                     std::to_wstring(total - i) +
+                                     L"개는 변환하지 않습니다.");
+                break;
+            }
+            WhisperJob job;
+            job.mediaPath = files[i];
+            job.modelId = modelId;
+            job.langSetting = langSetting;
+            job.subFormat = subFormat;
+            bool isPlaying = samePath(files[i], playingPath);
+            job.audioFfIndex = isPlaying ? playingAudioFfIndex : -1;
+            job.durationSec = isPlaying ? playingDuration
+                                        : ProbeDurationSec(files[i]);
+            std::wstring prefix = L"[" + std::to_wstring(i + 1) + L"/" +
+                                  std::to_wstring(total) + L"] " +
+                                  BaseName(files[i]) + L"\n";
+            job.progress = [&ui, i, total, prefix](
+                               int pct, const std::wstring& text) {
+                {
+                    std::lock_guard<std::mutex> lk(ui.mu);
+                    ui.percent = (i * 100 + std::clamp(pct, 0, 100)) / total;
+                    ui.text = prefix + text +
+                              (total > 1
+                                   ? L"\n남은 파일 " +
+                                         std::to_wstring(total - i - 1) +
+                                         L"개 (취소하면 대기열 전체 중단)"
+                                   : std::wstring());
+                }
+                if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
+            };
+            job.log = [&ui, i, total](const std::wstring& line) {
+                WhisperUiLog(ui, (total > 1 ? L"(" +
+                                                  std::to_wstring(i + 1) +
+                                                  L"/" +
+                                                  std::to_wstring(total) +
+                                                  L") "
+                                            : std::wstring()) +
+                                     line);
+            };
+            ui.currentJob = &job;
+            WhisperUiLog(ui, L"변환 시작 (" + std::to_wstring(i + 1) +
+                                 L"/" + std::to_wstring(total) +
+                                 L"): " + files[i]);
+            RunWhisperJob(job);
+            ui.currentJob = nullptr;
+            WhisperResult r;
+            r.mediaPath = job.mediaPath;
+            r.savedPath = job.savedPath;
+            r.message = job.message;
+            r.detectedLang = job.detectedLang;
+            r.cueCount = job.cueCount;
+            r.state = job.state;
+            ui.results.push_back(r);
+            if (job.state == 2) {
+                WhisperUiLog(ui, L"취소됨: " + BaseName(files[i]));
+                break;
+            }
+            if (job.state != 1)
+                WhisperUiLog(ui, L"실패: " + BaseName(files[i]) +
+                                     (job.message.empty()
+                                          ? std::wstring()
+                                          : L" — " + job.message));
+        }
         {
             std::lock_guard<std::mutex> lk(ui.mu);
             ui.finished = true;
-            if (ui.job.state == 1) ui.percent = 100;
-            ui.text = ui.job.message;
+            if (!ui.cancelAll) ui.percent = 100;
         }
         if (ui.dlg) PostMessageW(ui.dlg, WM_APP_WHISPER, 0, 0);
     });
-    if (anchor) EnableWindow(anchor, FALSE);
+    // Owner stays enabled (v2.0.17): extraction runs on a file snapshot
+    // in the worker, so pause/seek/other playback control must keep
+    // working in parallel. Previously the owner was disabled, which
+    // made it look as if extraction followed the playing sound.
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(cancelBtn);
@@ -6581,79 +6905,158 @@ static void StartWhisperSubtitle(HWND owner,
             DispatchMessageW(&msg);
         }
     }
+    if (quit) {  // app closing: stop the worker + queue
+        ui.cancelAll = true;
+        if (WhisperJob* job = ui.currentJob.load()) job->cancel = true;
+    }
     worker.join();
     KillTimer(dlg, 1);
-    if (anchor) {
-        EnableWindow(anchor, TRUE);
-        SetForegroundWindow(anchor);
-    }
+    if (font) DeleteObject(font);
+    if (anchor && IsWindow(anchor)) SetForegroundWindow(anchor);
     if (quit) PostQuitMessage((int)msg.wParam);
     g_whisperRunning = false;
     g_whisperUi = nullptr;
 
-    if (ui.job.state == 2) {
-        SetStatusNote(L"음성인식 자막 생성을 취소했습니다.");
-        if (g_main) RefreshUi();
-        return;
+    int done = 0, failed = 0;
+    bool cancelled = ui.cancelAll;
+    const WhisperResult* applied = nullptr;
+    std::wstring nowPlaying;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        if (g_st.hasFile) nowPlaying = g_st.file;
     }
-    if (ui.job.state != 1) {
-        tell(ui.job.message.empty() ? L"음성인식 자막 생성에 실패했습니다."
-                                    : ui.job.message);
-        if (g_main) RefreshUi();
-        return;
+    std::wstring detail;
+    for (auto& r : ui.results) {
+        if (r.state == 1) {
+            done++;
+            detail += L"\n완료: " + r.savedPath + L" (자막 " +
+                      std::to_wstring(r.cueCount) + L"줄" +
+                      (r.detectedLang.empty()
+                           ? std::wstring()
+                           : L", 인식 언어 " +
+                                 LangLabelForTarget(
+                                     r.detectedLang == "zh"
+                                         ? "zh-CN"
+                                         : r.detectedLang)) +
+                      L")";
+            if (samePath(r.mediaPath, nowPlaying)) applied = &r;
+        } else if (r.state == 2) {
+            cancelled = true;
+        } else {
+            failed++;
+            detail += L"\n실패: " + BaseName(r.mediaPath) +
+                      (r.message.empty() ? std::wstring()
+                                         : L" — " + r.message);
+        }
     }
-    // Apply the generated subtitle at once (same file only).
-    bool sameFile = ui.job.fileGen == g_fileGen;
-    if (sameFile) {
+    if (applied) {
         g_set.ccOn = true;
         SaveSettings();
-        g_mpv.Cmd({"sub-add", WideToUtf8(ui.job.savedPath), "select"});
+        g_mpv.Cmd({"sub-add", WideToUtf8(applied->savedPath), "select"});
         g_externalSubAdded = true;
         RefreshTracks();
+        SetStatusNote(L"음성인식 자막 적용: " + applied->savedPath);
+    } else if (done > 0) {
+        SetStatusNote(L"음성인식 자막 저장 완료 (" +
+                      std::to_wstring(done) + L"개)");
+    } else if (cancelled) {
+        SetStatusNote(L"음성인식 자막 생성을 취소했습니다.");
     }
-    SetStatusNote(L"음성인식 자막 적용: " + ui.job.savedPath);
     if (g_main) RefreshUi();
     if (g_selfTest) return;
-    std::wstring langNote;
-    if (!ui.job.detectedLang.empty())
-        langNote = L"인식 언어: " +
-                   LangLabelForTarget(ui.job.detectedLang == "zh"
-                                          ? "zh-CN"
-                                          : ui.job.detectedLang) +
-                   L" · ";
-    std::wstring doneText =
-        L"음성인식 자막을 저장하고 적용했습니다.\n" + ui.job.savedPath +
-        L"\n" + langNote + L"자막 " + std::to_wstring(ui.job.cueCount) +
-        L"줄";
-    if (!ui.job.message.empty()) doneText += L"\n" + ui.job.message;
-    // Offer translation when the speech language differs from the
-    // saved target (or run it at once when the setting says so).
-    std::string detected = ui.job.detectedLang;
-    std::string targetBase = BaseLangCode(g_set.translateLang);
-    bool canTranslate = sameFile && !detected.empty() &&
-                        detected != targetBase;
-    if (canTranslate && g_set.whisperAutoTranslate) {
-        MessageBoxW(anchor, doneText.c_str(), L"EasyPlayer",
-                    MB_OK | MB_ICONINFORMATION);
-        StartSubtitleTranslationFromFile(
-            anchor, ui.job.savedPath, mediaPath,
-            detected == "zh" ? "zh-CN" : detected);
-    } else if (canTranslate) {
+    if (done == 0 && cancelled && failed == 0) return;
+    std::wstring summary =
+        L"소리로 자막 추출 " +
+        std::wstring(cancelled ? L"취소" : L"완료") + L": 성공 " +
+        std::to_wstring(done) + L"개, 실패 " + std::to_wstring(failed) +
+        L"개 (전체 " + std::to_wstring(files.size()) + L"개)" + detail;
+    if (applied) summary += L"\n재생 중인 파일이라 바로 적용했습니다.";
+    // Single-file translation offer (same as before) when the speech
+    // language differs from the saved target.
+    if (files.size() == 1 && applied && !applied->detectedLang.empty() &&
+        applied->detectedLang != BaseLangCode(g_set.translateLang)) {
+        if (g_set.whisperAutoTranslate) {
+            MessageBoxW(anchor, summary.c_str(), L"EasyPlayer",
+                        MB_OK | MB_ICONINFORMATION);
+            StartSubtitleTranslationFromFile(
+                anchor, applied->savedPath, applied->mediaPath,
+                applied->detectedLang == "zh" ? "zh-CN"
+                                              : applied->detectedLang);
+            return;
+        }
         std::wstring ask =
-            doneText + L"\n\n생성 자막을 " +
+            summary + L"\n\n생성 자막을 " +
             LangLabelForTarget(g_set.translateLang) +
             L"로 번역할까요? (설정 > 음성인식·번역에서 자동 번역으로 "
             L"바꿀 수 있습니다)";
-        int answer = MessageBoxW(anchor, ask.c_str(), L"EasyPlayer",
-                                 MB_YESNO | MB_ICONQUESTION);
-        if (answer == IDYES)
+        if (MessageBoxW(anchor, ask.c_str(), L"EasyPlayer",
+                        MB_YESNO | MB_ICONQUESTION) == IDYES)
             StartSubtitleTranslationFromFile(
-                anchor, ui.job.savedPath, mediaPath,
-                detected == "zh" ? "zh-CN" : detected);
-    } else {
-        MessageBoxW(anchor, doneText.c_str(), L"EasyPlayer",
-                    MB_OK | MB_ICONINFORMATION);
+                anchor, applied->savedPath, applied->mediaPath,
+                applied->detectedLang == "zh" ? "zh-CN"
+                                              : applied->detectedLang);
+        return;
     }
+    MessageBoxW(anchor, summary.c_str(), L"EasyPlayer",
+                MB_OK | MB_ICONINFORMATION);
+}
+static void StartWhisperSubtitle(HWND owner,
+                                 const std::string& modelOverride = "") {
+    HWND anchor = owner ? owner : g_main;
+    RefreshTracks();
+    std::wstring mediaPath;
+    bool hasFile;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        mediaPath = g_st.file;
+        hasFile = g_st.hasFile;
+    }
+    if (!hasFile || mediaPath.empty()) {
+        SetStatusNote(L"먼저 영상 파일을 열어주세요. 별도 파일은 자막 "
+                      L"메뉴의 '파일 선택해서 자막 추출'을 쓰세요.");
+        if (!g_selfTest)
+            MessageBoxW(anchor,
+                        L"먼저 영상 파일을 열어주세요.\n재생 중이 아닌 "
+                        L"파일은 자막 메뉴의 '파일 선택해서 자막 추출'로 "
+                        L"골라 변환할 수 있습니다.",
+                        L"EasyPlayer", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!HasAudioTrack()) {
+        SetStatusNote(L"오디오 트랙이 없는 파일입니다.");
+        if (!g_selfTest)
+            MessageBoxW(anchor,
+                        L"오디오 트랙이 없는 파일이라 음성인식 자막을 "
+                        L"만들 수 없습니다.",
+                        L"EasyPlayer", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    StartWhisperForFiles(owner, {mediaPath}, modelOverride);
+}
+// Pick separate media file(s) and queue them for extraction, whether
+// or not they are playing. Results are saved next to each file.
+static void StartWhisperPickFiles(HWND owner) {
+    if (g_whisperRunning || g_subTranslating) {
+        SetStatusNote(L"자막 번역/생성이 진행 중입니다. 끝난 뒤 다시 "
+                      L"눌러주세요.");
+        return;
+    }
+    auto files = OpenFilesDialog(false, true);
+    // Drop playlists/subtitles picked by mistake; keep media only.
+    std::vector<std::wstring> media;
+    for (auto& f : files) {
+        std::wstring ext = FileExtLower(f);
+        if (ext == L".m3u8" || ext == L".m3u" || IsSubtitleFile(f))
+            continue;
+        if (std::find(media.begin(), media.end(), f) == media.end())
+            media.push_back(f);
+    }
+    if (media.empty()) {
+        if (!files.empty())
+            SetStatusNote(L"영상/음성 파일을 골라주세요.");
+        return;
+    }
+    StartWhisperForFiles(owner, media);
 }
 
 // ---------- subtitle menu expansion (v2.0.13) ----------
@@ -7008,18 +7411,13 @@ static void OpenSubtitleEditor(HWND owner) {
     ui.mediaPath = mediaPath;
     ui.langHint = langHint;
     g_subEditUi = &ui;
-    int w = 780, h = 580;
-    int x = 100, y = 60;
-    if (anchor) {
-        RECT mr;
-        GetWindowRect(anchor, &mr);
-        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
-        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
-    }
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerSubEdit", L"자막 편집하고 저장",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
-        inst, nullptr);
+    const int w = 780, h = 580;  // client size at 96 DPI
+    int dpi = 96;
+    HWND dlg = CreateClientDialog(L"EasyPlayerSubEdit",
+                                  L"자막 편집하고 저장", w, h, anchor, inst,
+                                  &dpi);
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
+    HFONT font = MakeDpiFont(dpi);
     if (!dlg) {
         g_subEditUi = nullptr;
         SetStatusNote(L"자막 편집 창을 열지 못했습니다.");
@@ -7029,10 +7427,10 @@ static void OpenSubtitleEditor(HWND owner) {
     auto mk = [&](const wchar_t* cls, const std::wstring& text, DWORD style,
                   int cx, int cy, int cw, int ch, int id) {
         HWND c = CreateWindowExW(0, cls, text.c_str(),
-                                 WS_CHILD | WS_VISIBLE | style, cx, cy, cw,
-                                 ch, dlg, (HMENU)(intptr_t)id, inst,
-                                 nullptr);
-        if (g_font) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, TRUE);
+                                 WS_CHILD | WS_VISIBLE | style, S(cx), S(cy),
+                                 S(cw), S(ch), dlg, (HMENU)(intptr_t)id,
+                                 inst, nullptr);
+        if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
         return c;
     };
     mk(L"STATIC",
@@ -7062,13 +7460,13 @@ static void OpenSubtitleEditor(HWND owner) {
                  g_set.subDelayMs != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
     mk(L"BUTTON", L"줄 수정 적용", BS_PUSHBUTTON | WS_TABSTOP, w - 176, 462,
        160, 30, ID_SUBEDIT_APPLY);
-    mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 16, h - 56, 130,
+    mk(L"BUTTON", L"SMI로 저장", BS_PUSHBUTTON | WS_TABSTOP, 16, h - 50, 130,
        34, ID_SUBEDIT_SAVE_SMI);
-    mk(L"BUTTON", L"SRT로 저장", BS_PUSHBUTTON | WS_TABSTOP, 154, h - 56,
+    mk(L"BUTTON", L"SRT로 저장", BS_PUSHBUTTON | WS_TABSTOP, 154, h - 50,
        130, 34, ID_SUBEDIT_SAVE_SRT);
     mk(L"BUTTON", L"다른 이름으로 저장…", BS_PUSHBUTTON | WS_TABSTOP, 292,
-       h - 56, 190, 34, ID_SUBEDIT_SAVE_AS);
-    mk(L"BUTTON", L"닫기", BS_PUSHBUTTON | WS_TABSTOP, w - 146, h - 56, 130,
+       h - 50, 190, 34, ID_SUBEDIT_SAVE_AS);
+    mk(L"BUTTON", L"닫기", BS_PUSHBUTTON | WS_TABSTOP, w - 146, h - 50, 130,
        34, ID_SUBEDIT_CLOSE);
     if (!ui.cues.empty()) {
         SendMessageW(ui.list, LB_SETCURSEL, 0, 0);
@@ -7088,6 +7486,7 @@ static void OpenSubtitleEditor(HWND owner) {
             DispatchMessageW(&msg);
         }
     }
+    if (font) DeleteObject(font);
     if (anchor) {
         EnableWindow(anchor, TRUE);
         SetForegroundWindow(anchor);
@@ -7272,39 +7671,37 @@ static void StartBatchTranslate(HWND owner,
     ui.files = files;
     ui.text = L"일괄 번역 준비 중…";
     g_batchUi = &ui;
-    int w = 520, h = 200;
-    int x = 100, y = 100;
-    if (anchor) {
-        RECT mr;
-        GetWindowRect(anchor, &mr);
-        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
-        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
-    }
-    HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"EasyPlayerBatchTranslate",
-        (L"자막 일괄 번역 (" + targetLabel + L")").c_str(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, anchor, nullptr,
-        inst, nullptr);
+    const int cw = 560, ch = 220;  // client size at 96 DPI
+    int dpi = 96;
+    HWND dlg = CreateClientDialog(
+        L"EasyPlayerBatchTranslate",
+        (L"자막 일괄 번역 (" + targetLabel + L")").c_str(), cw, ch, anchor,
+        inst, &dpi);
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
     if (!dlg) {
         g_batchUi = nullptr;
         tell(L"일괄 번역 창을 열지 못했습니다.");
         return;
     }
     ui.dlg = dlg;
+    HFONT font = MakeDpiFont(dpi);
     ui.label = CreateWindowExW(0, L"STATIC", ui.text.c_str(),
-                               WS_CHILD | WS_VISIBLE, 16, 14, w - 32, 64,
-                               dlg, nullptr, inst, nullptr);
+                               WS_CHILD | WS_VISIBLE, S(16), S(14),
+                               S(cw - 32), S(84), dlg, nullptr, inst,
+                               nullptr);
     ui.bar = CreateWindowExW(0, PROGRESS_CLASSW, L"",
-                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 16, 88,
-                             w - 32, 22, dlg, nullptr, inst, nullptr);
+                             WS_CHILD | WS_VISIBLE | PBS_SMOOTH, S(16),
+                             S(108), S(cw - 32), S(24), dlg, nullptr, inst,
+                             nullptr);
     SendMessageW(ui.bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     HWND cancelBtn = CreateWindowExW(
         0, L"BUTTON", L"취소",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, w - 116,
-        h - 56, 100, 32, dlg, (HMENU)(intptr_t)IDCANCEL, inst, nullptr);
-    if (g_font) {
-        SendMessageW(ui.label, WM_SETFONT, (WPARAM)g_font, TRUE);
-        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, S(cw - 116),
+        S(ch - 48), S(100), S(32), dlg, (HMENU)(intptr_t)IDCANCEL, inst,
+        nullptr);
+    if (font) {
+        SendMessageW(ui.label, WM_SETFONT, (WPARAM)font, TRUE);
+        SendMessageW(cancelBtn, WM_SETFONT, (WPARAM)font, TRUE);
     }
     std::string target = g_set.translateLang;
     std::string sourceSetting = g_set.subTranslateSource;
@@ -7328,7 +7725,7 @@ static void StartBatchTranslate(HWND owner,
         }
         if (ui.dlg) PostMessageW(ui.dlg, WM_APP_BATCH, 0, 0);
     });
-    if (anchor) EnableWindow(anchor, FALSE);
+    // Owner stays enabled: playback control keeps working.
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     SetFocus(cancelBtn);
@@ -7342,11 +7739,10 @@ static void StartBatchTranslate(HWND owner,
             DispatchMessageW(&msg);
         }
     }
+    if (quit) ui.cancel = true;
     worker.join();
-    if (anchor) {
-        EnableWindow(anchor, TRUE);
-        SetForegroundWindow(anchor);
-    }
+    if (font) DeleteObject(font);
+    if (anchor && IsWindow(anchor)) SetForegroundWindow(anchor);
     if (quit) PostQuitMessage((int)msg.wParam);
     g_subTranslating = false;
     g_batchUi = nullptr;
@@ -7687,6 +8083,26 @@ static HMENU BuildWhisperMenu() {
                         (g_set.whisperModel == spec.id ? MF_CHECKED : 0),
                     ID_WHISPER_MODEL_BASE + i, label.c_str());
     }
+    // Speech language for extraction (default: auto-recognition).
+    // Separate from Chrome live caption's 말하는 언어.
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    HMENU lang = CreatePopupMenu();
+    AppendMenuW(lang,
+                MF_STRING |
+                    (WhisperLangCode(g_set.whisperLang) == "auto"
+                         ? MF_CHECKED
+                         : 0),
+                ID_WHISPER_LANG_BASE, L"자동인식 (기본값)");
+    for (int i = 0; i < kLangCount; i++) {
+        bool checked = g_set.whisperLang != "auto" &&
+                       WhisperLangCode(g_set.whisperLang) ==
+                           WhisperLangCode(kLangOptions[i].targetCode);
+        AppendMenuW(lang, MF_STRING | (checked ? MF_CHECKED : 0),
+                    ID_WHISPER_LANG_BASE + 1 + i, kLangOptions[i].label);
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)lang,
+                (L"추출 음성 언어: " + WhisperLangLabel(g_set.whisperLang))
+                    .c_str());
     return m;
 }
 static HMENU BuildBatchMenu() {
@@ -7746,6 +8162,11 @@ static void AppendSubtitleTools(HMENU m) {
         AppendMenuW(m, MF_POPUP | (enabled ? 0 : MF_GRAYED),
                     (UINT_PTR)BuildWhisperMenu(), label.c_str());
     }
+    AppendMenuW(m,
+                MF_STRING |
+                    ((g_subTranslating || g_whisperRunning) ? MF_GRAYED : 0),
+                ID_MENU_WHISPER_FILE,
+                L"파일 선택해서 자막 추출… (여러 개 대기열)");
     {
         std::wstring label;
         bool enabled = false;
@@ -8239,6 +8660,17 @@ static void HandleMenuCommand(int id) {
                              kWhisperModels[id - ID_WHISPER_MODEL_BASE].id);
         return;
     }
+    if (id >= ID_WHISPER_LANG_BASE &&
+        id < ID_WHISPER_LANG_BASE + 1 + kLangCount) {
+        int idx = id - ID_WHISPER_LANG_BASE;
+        g_set.whisperLang =
+            idx == 0 ? "auto" : kLangOptions[idx - 1].targetCode;
+        SaveSettings();
+        SetStatusNote(L"추출 음성 언어: " +
+                      WhisperLangLabel(g_set.whisperLang) +
+                      L" (크롬 자막 언어와 별개)");
+        return;
+    }
     if (id >= ID_CHAPTER_BASE && id < ID_CHAPTER_BASE + 100) {
         GoChapter(id - ID_CHAPTER_BASE);
         return;
@@ -8362,6 +8794,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_BATCH_FILES: StartBatchTranslateFiles(g_main); break;
     case ID_MENU_BATCH_FOLDER: StartBatchTranslateFolder(g_main); break;
     case ID_MENU_WHISPER: StartWhisperSubtitle(g_main); break;
+    case ID_MENU_WHISPER_FILE: StartWhisperPickFiles(g_main); break;
     case ID_MENU_SUB_SAVE_SMI: SaveEditedSubtitle(g_main, "smi"); break;
     case ID_MENU_SUB_SAVE_SRT: SaveEditedSubtitle(g_main, "srt"); break;
     case ID_MENU_SUB_SAVE_AS: SaveEditedSubtitle(g_main, ""); break;
@@ -8722,7 +9155,7 @@ enum {
     SID_WHISPER_MODEL, SID_WHISPER_LANG, SID_WHISPER_AUTO_TR,
     SID_WHISPER_GENERATE, SID_SUB_FORMAT,
     SID_GAMMA, SID_FLIP_H, SID_FLIP_V, SID_DEINTERLACE, SID_TONE,
-    SID_EQ, SID_CHANNEL, SID_TRAY
+    SID_EQ, SID_CHANNEL, SID_TRAY, SID_WHISPER_PICK
 };
 static const wchar_t* kSettingsTabs[] = {
     L"일반", L"재생", L"영상", L"소리", L"자막", L"음성인식·번역",
@@ -9010,18 +9443,23 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_ctl = SetCtls();
         g_setTabControls.clear();
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        static HFONT fallbackFont = nullptr;
-        if (!g_font && !fallbackFont)
-            fallbackFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                                       FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                                       DEFAULT_PITCH, L"Malgun Gothic");
-        HFONT font = g_font ? g_font : fallbackFont;
+        // DPI-scaled layout (client size is 784x568 at 96 DPI; see
+        // CreateSettingsWindow). Coordinates below are 96-DPI units.
+        int dpi = DpiForAnchor(hwnd);
+        auto S = [dpi](int v) { return DpiScale(v, dpi); };
+        static HFONT scaledFont = nullptr;
+        static int scaledFontDpi = 0;
+        if (!scaledFont || scaledFontDpi != dpi) {
+            if (scaledFont) DeleteObject(scaledFont);
+            scaledFont = MakeDpiFont(dpi);
+            scaledFontDpi = dpi;
+        }
+        HFONT font = scaledFont;
         auto mk = [&](int tab, const wchar_t* cls, const wchar_t* text,
                       DWORD style, int x, int y, int w, int h, int id) {
             HWND c = CreateWindowExW(0, cls, text, WS_CHILD | style,
-                                     x, y, w, h, hwnd, (HMENU)(intptr_t)id,
-                                     inst, nullptr);
+                                     S(x), S(y), S(w), S(h), hwnd,
+                                     (HMENU)(intptr_t)id, inst, nullptr);
             if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
             if (tab >= 0) g_setTabControls.push_back({c, tab});
             return c;
@@ -9073,7 +9511,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         // left tab list + 확인/취소 (always visible, tab = -1)
         g_setTabList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-            12, 12, 168, 496, hwnd, (HMENU)(intptr_t)SID_TABS, inst, nullptr);
+            S(12), S(12), S(168), S(496), hwnd, (HMENU)(intptr_t)SID_TABS,
+            inst, nullptr);
         if (font) SendMessageW(g_setTabList, WM_SETFONT, (WPARAM)font, TRUE);
         for (int i = 0; i < kSettingsTabCount; i++)
             SendMessageW(g_setTabList, LB_ADDSTRING, 0,
@@ -9299,10 +9738,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 if (g_set.translateLang == kLangOptions[i].targetCode)
                     trSel = i;
             }
-            g_ctl.captionLang = combo(5, L"말하는 언어:", y, langs, capSel,
+            g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, langs, capSel,
                                       SID_CAPTION_LANG);
             y += 36;
-            g_ctl.translateLang = combo(5, L"번역 대상 언어:", y, langs,
+            g_ctl.translateLang = combo(5, L"크롬 자막 번역 대상:", y, langs,
                                         trSel, SID_TRANSLATE_LANG);
             y += 40;
             g_setCaption = button(5, L"크롬 자막 설정 열기", IX, y, 220,
@@ -9314,11 +9753,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"켜기/끄기입니다.", y, 36);
             y += 44;
             // 음성인식 자막 생성 (whisper.cpp, stage 5)
-            note(5, L"음성인식 자막 생성: 현재 파일 음성을 이 PC에서 "
-                    L"인식해 자막 파일(기본 .smi, 자막 탭에서 형식 선택)로 "
-                    L"저장하고 바로 적용합니다. 모델은 처음 한 번만 "
-                    L"내려받아 %LOCALAPPDATA%\\EasyPlayer\\models에 둡니다.",
-                 y, 44);
+            note(5, L"소리로 자막 추출: 파일 처음부터 끝까지 인식합니다. "
+                    L"재생 위치와 무관하고 음성 언어 기본값은 자동인식"
+                    L"입니다 (위 크롬 자막 언어와 별개).",
+                 y, 36);
             y += 50;
             {
                 // Downloaded models are marked in the list itself.
@@ -9343,7 +9781,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             y += 76;
             {
                 std::vector<const wchar_t*> wlangs;
-                wlangs.push_back(L"자동 감지");
+                wlangs.push_back(L"자동인식 (기본값)");
                 int langSel = 0;
                 for (int i = 0; i < kLangCount; i++) {
                     wlangs.push_back(kLangOptions[i].label);
@@ -9352,7 +9790,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         g_set.whisperLang != "auto")
                         langSel = i + 1;
                 }
-                g_ctl.whisperLang = combo(5, L"음성인식 언어:", y, wlangs,
+                g_ctl.whisperLang = combo(5, L"추출 음성 언어:", y, wlangs,
                                           langSel, SID_WHISPER_LANG);
             }
             y += 36;
@@ -9360,8 +9798,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
                 g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
             y += 30;
-            g_ctl.whisperBtn = button(5, L"음성인식 자막 생성", IX, y, 260,
+            g_ctl.whisperBtn = button(5, L"소리로 자막 추출 (파일 처음부터)", IX, y, 320,
                                       SID_WHISPER_GENERATE);
+            button(5, L"파일 선택해서 추출…", IX + 330, y, 206,
+                   SID_WHISPER_PICK);
         }
         // ---- 6/7 파일 연결 ----
         for (int cat = 0; cat < 2; cat++) {
@@ -9544,7 +9984,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             StartSubtitleTranslation(hwnd);
-        } else if (id == SID_WHISPER_GENERATE) {
+        } else if (id == SID_WHISPER_GENERATE || id == SID_WHISPER_PICK) {
             // Action button: save the whisper choices shown now, then
             // generate with this dialog as the modal owner.
             int modelSel = CtlSel(g_ctl.whisperModel, 0);
@@ -9560,7 +10000,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_set.subFileFormat =
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
-            StartWhisperSubtitle(hwnd);
+            if (id == SID_WHISPER_PICK)
+                StartWhisperPickFiles(hwnd);
+            else
+                StartWhisperSubtitle(hwnd);
         } else if (id == SID_CAPTION) {
             OpenCaptionSettingsUi(hwnd);
         } else if (id == SID_PROGRAMS_LINK) {
@@ -9631,18 +10074,11 @@ static HWND CreateSettingsWindow(HWND owner, int initialTab, bool show) {
         : GetModuleHandleW(nullptr);
     RegisterSettingsClass(inst);
     g_setCurrentTab = std::clamp(initialTab, 0, kSettingsTabCount - 1);
-    int w = 796, h = 596;
-    int x = 100, y = 100;  // CW_USEDEFAULT is invalid for WS_POPUP
-    if (owner) {
-        RECT mr;
-        GetWindowRect(owner, &mr);
-        x = std::max(0, (int)(mr.left + ((mr.right - mr.left) - w) / 2));
-        y = std::max(0, (int)(mr.top + ((mr.bottom - mr.top) - h) / 2));
-    }
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"EasyPlayerSettings",
-        L"EasyPlayer 설정",
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        x, y, w, h, owner, nullptr, inst, nullptr);
+    // Client 784x568 at 96 DPI (controls end at 768x552); outer size
+    // and DPI scaling are handled by CreateClientDialog/SettingsProc.
+    HWND dlg = CreateClientDialog(L"EasyPlayerSettings",
+                                  L"EasyPlayer 설정", 784, 568, owner,
+                                  inst, nullptr);
     if (dlg && show) {
         ShowWindow(dlg, SW_SHOW);
         UpdateWindow(dlg);
@@ -10457,7 +10893,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.16", std::wstring(kAppVersion) == L"2.0.16",
+    all &= check("version is 2.0.17", std::wstring(kAppVersion) == L"2.0.17",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -10919,7 +11355,44 @@ static int RunSelfTest(const std::wstring& file) {
             WhisperLangCode("auto") == "auto" &&
             WhisperLangCode("ko") == "ko" &&
             WhisperLangCode("zh-CN") == "zh" &&
-            WhisperLangCode("xx") == "auto";
+            WhisperLangCode("xx") == "auto" &&
+            Settings().whisperLang == "auto" &&  // default: auto-recognize
+            WhisperLangLabel("auto").find(L"자동인식") !=
+                std::wstring::npos &&
+            WhisperLangLabel("ja") == L"일본어";
+        // Whole-file extraction command: no -ss/-t (playback position
+        // must not matter), selected track mapped, 16kHz mono.
+        {
+            std::wstring cmd = WhisperExtractCommand(
+                L"D:\\tmp\\movie file.mkv", 2, L"D:\\tmp\\out.wav");
+            modelOk = modelOk &&
+                      cmd.find(L" -ss ") == std::wstring::npos &&
+                      cmd.find(L" -t ") == std::wstring::npos &&
+                      cmd.find(L"-map 0:2") != std::wstring::npos &&
+                      cmd.find(L"-ac 1 -ar 16000") != std::wstring::npos;
+        }
+        // Progress/settings dialogs: outer size must exceed the scaled
+        // client size (caption+borders) at 100/150/200% DPI, and the
+        // cancel button (client cw-116,ch-48,100x32) stays inside.
+        {
+            bool layoutOk = true;
+            const int sizes[][2] = {{640, 540}, {500, 200}, {560, 220},
+                                    {780, 580}, {784, 568}};
+            for (int dpi : {96, 120, 144, 192}) {
+                for (auto& sz : sizes) {
+                    int ow = 0, oh = 0;
+                    DialogOuterSize(sz[0], sz[1], dpi, ow, oh);
+                    layoutOk = layoutOk &&
+                               ow > DpiScale(sz[0], dpi) &&
+                               oh > DpiScale(sz[1], dpi) &&
+                               DpiScale(sz[0] - 16, dpi) <=
+                                   DpiScale(sz[0], dpi) &&
+                               DpiScale(sz[1] - 16, dpi) <=
+                                   DpiScale(sz[1], dpi);
+                }
+            }
+            modelOk = modelOk && layoutOk;
+        }
         for (int i = 0; i < kWhisperModelCount; i++) {
             const auto& m = kWhisperModels[i];
             modelOk = modelOk && strlen(m.sha256) == 64 && m.size > 0 &&
@@ -11345,6 +11818,11 @@ static int RunSelfTest(const std::wstring& file) {
                 !(whisperItem->state & MF_GRAYED) &&
                 findId(ID_WHISPER_MODEL_BASE) &&
                 findId(ID_WHISPER_MODEL_BASE + kWhisperModelCount - 1) &&
+                findId(ID_WHISPER_LANG_BASE) &&
+                checked(ID_WHISPER_LANG_BASE) &&  // 자동인식 기본값
+                findText(L"추출 음성 언어") &&
+                findId(ID_MENU_WHISPER_FILE) &&
+                findText(L"파일 선택해서 자막 추출") &&
                 checked(ID_WHISPER_MODEL_BASE + 2) &&  // small saved
                 explorerItem &&
                 explorerItem->text.find(L"탐색기") != std::wstring::npos &&
@@ -12208,6 +12686,9 @@ static int RunWhisperSubtitleCli(const std::wstring& mediaPath,
             lastText = line;
             ConsoleLine(line);
         }
+    };
+    job.log = [](const std::wstring& line) {
+        ConsoleLine(L"[로그] " + line);
     };
     RunWhisperJob(job);
     if (job.state == 1) {
