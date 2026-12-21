@@ -67,7 +67,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.36";
+static const wchar_t* kAppVersion = L"2.0.37";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -6195,8 +6195,18 @@ static HBRUSH BarBrush() { return ThemeBrush(Theme().barBg, 0); }
 static HBRUSH ListBrush() { return ThemeBrush(Theme().listBg, 1); }
 // Show a theme now (main bar + playlist repaint). Does not save:
 // callers decide (menu/확인 save, settings preview does not).
+static int g_themeApplies = 0;  // selftest instrumentation
 static void ApplyTheme(int index) {
-    g_themeIndex = std::clamp(index, 0, kThemeCount - 1);
+    int want = std::clamp(index, 0, kThemeCount - 1);
+    // Already showing this theme (settings 적용 after the combo
+    // preview, menu re-select, 취소 with no preview change):
+    // repainting everything synchronously here is what made the
+    // bar buttons flicker like they were being recreated on
+    // every 적용 (v2.0.37 user report). Nothing changed, so
+    // draw nothing.
+    if (want == g_themeIndex) return;
+    g_themeIndex = want;
+    g_themeApplies++;
     if (g_main) ApplyThemeChrome(g_main);
     if (g_playlistWnd) ApplyThemeChrome(g_playlistWnd);
     if (g_main) {
@@ -6233,12 +6243,18 @@ static void InvalidateBarButtons() {
                  ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
-        if (c) InvalidateRect(c, nullptr, TRUE);
+        // No erase: DrawBarButton fills the whole rect itself,
+        // erasing first only adds a blank frame (flicker).
+        if (c) InvalidateRect(c, nullptr, FALSE);
     }
 }
 
+static int g_iconApplies = 0;  // selftest instrumentation
 static void ApplyIconSet(int index) {
-    g_iconSetIndex = std::clamp(index, 0, kIconSetCount - 1);
+    int want = std::clamp(index, 0, kIconSetCount - 1);
+    if (want == g_iconSetIndex) return;  // same flicker reason
+    g_iconSetIndex = want;
+    g_iconApplies++;
     InvalidateBarButtons();
     if (g_playlistWnd)
         RedrawWindow(g_playlistWnd, nullptr, nullptr,
@@ -6901,8 +6917,11 @@ static bool PredictFullscreenExitArea(int& areaW, int& areaH) {
 // frame at the new window size already has the video fitted
 // exactly. DWM's maximize/restore snapshot animation is disabled
 // separately (DisableDwmTransitions).
+static int g_layoutMoves = 0;   // selftest instrumentation
+static int g_layoutRaises = 0;  // selftest instrumentation
 static void Layout() {
     if (!g_main) return;
+    int prevDividerX = g_barDividerX[1];
     RECT rc;
     GetClientRect(g_main, &rc);
     int w = rc.right, h = rc.bottom;
@@ -6965,9 +6984,33 @@ static void Layout() {
         moves.push_back({g_musicLabel, S(40),
                          std::max(0, videoH - S(64)),
                          std::max(S(50), w - S(80)), S(52)});
+    // Drop moves that would not change anything (v2.0.37).
+    // Layout runs on menu open, bar show/hide, update-button
+    // changes and every WM_SIZE; re-issuing DeferWindowPos for
+    // ~20 controls already at their final rect still sends each
+    // of them window-pos/size messages and repaints, which is
+    // the "buttons are being recreated" flicker the user saw on
+    // right-click and on 설정 적용. Only real changes move.
+    bool barBgMoved = false;
+    {
+        std::vector<Move> changed;
+        for (auto& m : moves) {
+            RECT cr{};
+            GetWindowRect(m.c, &cr);
+            MapWindowPoints(HWND_DESKTOP, g_main, (POINT*)&cr, 2);
+            if (cr.left == m.x && cr.top == m.y &&
+                cr.right - cr.left == m.cw &&
+                cr.bottom - cr.top == m.ch)
+                continue;
+            if (m.c == g_barBg) barBgMoved = true;
+            changed.push_back(m);
+        }
+        moves.swap(changed);
+    }
+    g_layoutMoves += (int)moves.size();
     // Batch 1: main-window children (video area + bar), one
     // position update, no per-control synchronous repaint.
-    {
+    if (!moves.empty()) {
         HDWP hdwp = BeginDeferWindowPos((int)moves.size());
         bool ok = hdwp != nullptr;
         for (auto& m : moves) {
@@ -6989,8 +7032,18 @@ static void Layout() {
     if (g_video) {
         std::vector<HWND> kids;
         for (HWND c = GetWindow(g_video, GW_CHILD); c;
-             c = GetWindow(c, GW_HWNDNEXT))
-            if (c != g_restoreOverlay) kids.push_back(c);
+             c = GetWindow(c, GW_HWNDNEXT)) {
+            if (c == g_restoreOverlay) continue;
+            RECT cr{};
+            GetWindowRect(c, &cr);
+            MapWindowPoints(HWND_DESKTOP, g_video, (POINT*)&cr, 2);
+            if (cr.left == 0 && cr.top == 0 &&
+                cr.right - cr.left == w &&
+                cr.bottom - cr.top == videoH)
+                continue;  // already fitted; do not repaint mpv
+            kids.push_back(c);
+        }
+        g_layoutMoves += (int)kids.size();
         if (!kids.empty()) {
             HDWP hdwp = BeginDeferWindowPos((int)kids.size());
             bool ok = hdwp != nullptr;
@@ -7008,40 +7061,56 @@ static void Layout() {
         }
     }
     RestoreOverlayLayoutSync(w, videoH);
-    if (g_barBg) {
-        ShowWindow(g_barBg, BarShown() ? SW_SHOW : SW_HIDE);
-        if (BarShown()) {
-            // Above the video (fullscreen overlay), below the
-            // music label and the bar controls raised after it.
-            SetWindowPos(g_barBg, HWND_TOP, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            InvalidateRect(g_barBg, nullptr, FALSE);
-        }
-    }
-    if (g_musicLabel)
-        SetWindowPos(g_musicLabel, HWND_TOP, 0, 0, 0, 0,
+    // Visibility + z-order, only when actually wrong (v2.0.37).
+    // The old code ShowWindow'd and HWND_TOP-raised every bar
+    // control on every Layout call; each raise recomposites and
+    // repaints that control, so the whole bar flickered button
+    // by button on right-click/적용 even though nothing had
+    // moved. Buttons are created once in WM_CREATE and reused;
+    // here we only fix an order that is genuinely broken (e.g.
+    // a fresh mpv child covering the bar in fullscreen).
+    auto setVis = [](HWND c, bool vis) {
+        if (c && ((GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE) != 0) != vis)
+            ShowWindow(c, vis ? SW_SHOW : SW_HIDE);
+    };
+    auto childIndex = [&](HWND target) {
+        int i = 0;
+        for (HWND c = GetWindow(g_main, GW_CHILD); c;
+             c = GetWindow(c, GW_HWNDNEXT), i++)
+            if (c == target) return i;
+        return 1 << 30;
+    };
+    auto raise = [&](HWND c) {
+        g_layoutRaises++;
+        SetWindowPos(c, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    if (g_btnUpdate)
-        ShowWindow(g_btnUpdate, (BarShown() && upd) ? SW_SHOW : SW_HIDE);
+    };
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
                  ID_PLAYLIST, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
                  ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
-    for (int id : ids) {
-        HWND c = GetDlgItem(g_main, id);
-        if (c) ShowWindow(c, BarShown() ? SW_SHOW : SW_HIDE);
-    }
-    // Keep controls above the video (fullscreen overlay) and
-    // above the opaque bar background in both modes.
-    if (BarShown()) {
+    setVis(g_barBg, BarShown());
+    setVis(g_btnUpdate, BarShown() && upd);
+    for (int id : ids) setVis(GetDlgItem(g_main, id), BarShown());
+    if (BarShown() && g_barBg) {
+        // Bar background above the video, controls above it.
+        bool barBgRaised = false;
+        if (childIndex(g_barBg) > childIndex(g_video)) {
+            raise(g_barBg);
+            barBgRaised = true;
+        }
+        if (barBgMoved || barBgRaised ||
+            g_barDividerX[1] != prevDividerX)
+            InvalidateRect(g_barBg, nullptr, FALSE);
+        int bgIdx = childIndex(g_barBg);
         for (int id : ids) {
             HWND c = GetDlgItem(g_main, id);
-            if (c) SetWindowPos(c, HWND_TOP, 0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (c && childIndex(c) > bgIdx) raise(c);
         }
-        if (g_btnUpdate && upd)
-            SetWindowPos(g_btnUpdate, HWND_TOP, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (g_btnUpdate && upd && childIndex(g_btnUpdate) > bgIdx)
+            raise(g_btnUpdate);
     }
+    if (g_musicLabel && childIndex(g_musicLabel) > childIndex(g_video))
+        raise(g_musicLabel);
 }
 static void SetFullscreen(bool on) {
     if (on == g_fullscreen || !g_main) return;
@@ -13011,8 +13080,13 @@ static void HandleMenuCommand(int id) {
 }
 static void ShowPopupMenu(HMENU menu, int x, int y) {
     g_menuOpen = true;
+    // Only lay out when the bar was actually hidden (fullscreen
+    // auto-hide). Running Layout on every right-click moved and
+    // re-raised every bar control, so the buttons flickered
+    // like they were being recreated (v2.0.37 user report).
+    bool barWasShown = BarShown();
     g_barVisible = true;
-    Layout();
+    if (!barWasShown) Layout();
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                              x, y, 0, g_main, nullptr);
     DestroyMenu(menu);
@@ -13719,7 +13793,14 @@ static void ApplySettingsDraft(const Settings& draft,
                     !g_mpv.GetFlag("pause", false));
         g_lastCorrectionMs = NowMs();
     }
-    if (g_main && !g_fullscreen)
+    // Only touch the main window's z-order band when 항상 위에
+    // actually changed (v2.0.37). The old unconditional
+    // HWND_NOTOPMOST call raised the main window to the top of
+    // the non-topmost band on every 확인/적용, pushing the
+    // unowned settings window behind it on 적용 -- the user
+    // thought 적용 had closed the window ("창이 뒤로 넘어가서
+    // 닫힌줄알았네"). SWP_NOACTIVATE does not stop the raise.
+    if (g_main && !g_fullscreen && d.alwaysOnTop != old.alwaysOnTop)
         SetWindowPos(g_main, d.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
                      0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (d.updateAuto && !old.updateAuto) StartUpdateCheck();
@@ -13765,6 +13846,22 @@ static void PreviewSubtitleStyle() {
                       CtlSel(g_ctl.subBackColor, g_set.subBackColor),
                       CtlSlider(g_ctl.subBackOpacity,
                                 g_set.subBackOpacity)));
+}
+// Keep the settings window in front of the main window
+// (v2.0.37). It is unowned/modeless, so its z-order is
+// independent: anything that raises the main window (always-
+// on-top band change on 적용, fullscreen topmost) would bury
+// it. Raise it into the same band the main window is in --
+// topmost only while the main window is topmost (항상 위에 or
+// fullscreen), otherwise the top of the non-topmost band,
+// which also clears a topmost state left by an earlier 적용.
+static void RaiseSettingsWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    SetWindowPos(hwnd,
+                 (g_fullscreen || g_set.alwaysOnTop) ? HWND_TOPMOST
+                                                     : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(hwnd);
 }
 static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -14627,6 +14724,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                               IsAssocRegistered(kAudioExts[i], kAudioProgId))
                                  ? BST_CHECKED : BST_UNCHECKED, 0);
             SetStatusNote(L"설정을 적용했습니다");
+            // 적용 keeps the window open AND in front of the main
+            // window (v2.0.37): applying must never bury it.
+            RaiseSettingsWindow(hwnd);
         } else if (id == SID_OK || id == IDOK) {
             Settings draft;
             bool videoChecked[18] = {};
@@ -14697,6 +14797,7 @@ static void OpenSettingsDialog(int initialTab) {
     if (g_settingsOpen && g_settingsWnd && IsWindow(g_settingsWnd)) {
         // Already open (modeless): bring it forward, switch tab.
         ShowModelessWindow(g_settingsWnd);
+        RaiseSettingsWindow(g_settingsWnd);
         ShowSettingsTab(std::clamp(initialTab, 0, kSettingsTabCount - 1));
         return;
     }
@@ -14710,7 +14811,7 @@ static void OpenSettingsDialog(int initialTab) {
     g_settingsOpen = true;
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
-    SetForegroundWindow(dlg);
+    RaiseSettingsWindow(dlg);  // in front even if main is topmost
     if (g_setTabList) SetFocus(g_setTabList);
 }
 // ---------- tray + crash recovery (v2.0.16) ----------
@@ -15939,7 +16040,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.36", std::wstring(kAppVersion) == L"2.0.36",
+    all &= check("version is 2.0.37", std::wstring(kAppVersion) == L"2.0.37",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18231,6 +18332,107 @@ static int RunSelfTest(const std::wstring& file) {
         SaveSettings();
         if (g_mpv.h) ApplyMpvSettings();
     }
+    // 설정 적용 버튼 (v2.0.36) + 적용 후 창이 메인 뒤로 넘어가던
+    // 버그 (v2.0.37, user: "창이 뒤로 넘어가서 닫힌줄알았네"):
+    // 적용 applies and keeps the window open IN FRONT of the main
+    // window, can be pressed again after another change, 취소
+    // discards only what changed after the last 적용, 확인 applies
+    // and closes. Z-order is walked for real -- the v2.0.36
+    // harness only checked the window still existed, which is
+    // how the burying slipped through.
+    {
+        g_set = Settings();
+        g_set.captionOn = false;   // no Chrome launch from apply
+        g_set.updateAuto = false;
+        SaveSettings();
+        WNDCLASSW fc{};
+        fc.lpfnWndProc = DefWindowProcW;
+        fc.hInstance = GetModuleHandleW(nullptr);
+        fc.lpszClassName = L"EasyPlayerSelfTestMain";
+        RegisterClassW(&fc);  // may already exist; same proc
+        HWND fakeMain = CreateWindowExW(
+            0, L"EasyPlayerSelfTestMain", L"main", WS_OVERLAPPEDWINDOW,
+            50, 50, 900, 600, nullptr, nullptr,
+            GetModuleHandleW(nullptr), nullptr);
+        HWND prevMain = g_main;
+        g_main = fakeMain;
+        ShowWindow(fakeMain, SW_SHOWNOACTIVATE);
+        auto aboveMain = [&](HWND w) {
+            // Walk the top-level z-order from the top; whichever
+            // of the two windows comes first is in front.
+            for (HWND cur = GetWindow(w, GW_HWNDFIRST); cur;
+                 cur = GetWindow(cur, GW_HWNDNEXT)) {
+                if (cur == w) return true;
+                if (cur == fakeMain) return false;
+            }
+            return false;
+        };
+        auto topmost = [](HWND w) {
+            return w && (GetWindowLongPtrW(w, GWL_EXSTYLE) &
+                         WS_EX_TOPMOST) != 0;
+        };
+        bool applyOk = false, reapplyOk = false, cancelOk2 = false;
+        bool okCloseOk = false, topOk = false;
+        HWND dlg = CreateSettingsWindow(fakeMain, 1, true);  // 재생
+        if (dlg && fakeMain) {
+            RaiseSettingsWindow(dlg);
+            bool frontAtOpen = aboveMain(dlg);
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);  // 30초
+            SendMessageW(dlg, WM_COMMAND, SID_APPLY, 0);
+            applyOk = frontAtOpen && IsWindow(dlg) &&
+                      g_settingsWnd == dlg && g_set.skipSec == 30 &&
+                      aboveMain(dlg);
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 0, 0);  // 5초
+            SendMessageW(dlg, WM_COMMAND, SID_APPLY, 0);
+            reapplyOk = IsWindow(dlg) && g_set.skipSec == 5 &&
+                        aboveMain(dlg);
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);  // discard
+            SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+            cancelOk2 = !g_settingsWnd && g_set.skipSec == 5;
+            dlg = CreateSettingsWindow(fakeMain, 1, true);
+            if (dlg) {
+                RaiseSettingsWindow(dlg);
+                SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);
+                SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+                okCloseOk = !g_settingsWnd && g_set.skipSec == 30;
+            }
+            // 항상 위에 켜고 적용: main becomes topmost, settings
+            // must stay in front of it; 끄고 적용하면 둘 다
+            // topmost가 풀리고 설정창이 앞에 남는다.
+            dlg = CreateSettingsWindow(fakeMain, 8, true);  // 스킨·화면
+            if (dlg && g_ctl.alwaysTop) {
+                RaiseSettingsWindow(dlg);
+                SendMessageW(g_ctl.alwaysTop, BM_SETCHECK,
+                             BST_CHECKED, 0);
+                SendMessageW(dlg, WM_COMMAND, SID_APPLY, 0);
+                bool onOk = IsWindow(dlg) && g_set.alwaysOnTop &&
+                            topmost(fakeMain) && aboveMain(dlg);
+                SendMessageW(g_ctl.alwaysTop, BM_SETCHECK,
+                             BST_UNCHECKED, 0);
+                SendMessageW(dlg, WM_COMMAND, SID_APPLY, 0);
+                bool offOk = IsWindow(dlg) && !g_set.alwaysOnTop &&
+                             !topmost(fakeMain) && !topmost(dlg) &&
+                             aboveMain(dlg);
+                topOk = onOk && offOk;
+                SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+            }
+        }
+        char ab[160];
+        snprintf(ab, sizeof ab,
+                 "apply=%d reapply=%d cancel=%d okClose=%d topmost=%d",
+                 applyOk ? 1 : 0, reapplyOk ? 1 : 0, cancelOk2 ? 1 : 0,
+                 okCloseOk ? 1 : 0, topOk ? 1 : 0);
+        all &= check("settings apply keeps window open in front of main (v2.0.37)",
+                     applyOk && reapplyOk && cancelOk2 && okCloseOk &&
+                         topOk,
+                     ab);
+        g_main = prevMain;
+        if (fakeMain) DestroyWindow(fakeMain);
+        g_set = Settings();
+        SaveSettings();
+        ApplyTheme(0);
+        ApplyIconSet(0);
+    }
     // modeless progress + settings (v2.0.18): starting a job returns
     // at once, the main window stays enabled, focus is not stolen to
     // the cancel button, X hides without cancelling, the window can
@@ -19473,6 +19675,32 @@ static int RunSelfTest(const std::wstring& file) {
                          g_barVisible ? 1 : 0, g_miniMode ? 1 : 0);
                 resizeDetail += bb;
                 resizeOk = resizeOk && barBgOk && cursorOk;
+            }
+            // No-flicker (v2.0.37, user: right-click/적용 made
+            // the bar buttons flicker like they were being
+            // recreated): a Layout with nothing changed must
+            // move/raise nothing, and re-applying the current
+            // theme/icon set must redraw nothing.
+            {
+                int moves0 = g_layoutMoves, raises0 = g_layoutRaises;
+                Layout();
+                Layout();
+                bool layoutNoop = g_layoutMoves == moves0 &&
+                                  g_layoutRaises == raises0;
+                int theme0 = g_themeApplies, icon0 = g_iconApplies;
+                ApplyTheme(g_themeIndex);
+                ApplyIconSet(g_iconSetIndex);
+                bool applyNoop = g_themeApplies == theme0 &&
+                                 g_iconApplies == icon0;
+                char fb[160];
+                snprintf(fb, sizeof fb,
+                         "layoutNoop=%d(moves+%d raises+%d) "
+                         "themeIconNoop=%d; ",
+                         layoutNoop ? 1 : 0, g_layoutMoves - moves0,
+                         g_layoutRaises - raises0,
+                         applyNoop ? 1 : 0);
+                resizeDetail += fb;
+                resizeOk = resizeOk && layoutNoop && applyNoop;
             }
             resizeOk = resizeOk && g_dwmTransitionsDisabled;
             // v2.0.33 restore overlay: letterbox math matches
