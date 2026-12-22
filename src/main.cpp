@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.49";
+static const wchar_t* kAppVersion = L"2.0.50";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -14880,17 +14880,20 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
                          : MixColor(t.listBg, t.listText, 0.62));
     DrawTextW(dc, durText.c_str(), -1, &timeRc,
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    if (focused && !sel) {
-        LOGBRUSH lb{BS_SOLID, t.accent, 0};
-        HPEN ring = ExtCreatePen(PS_SOLID | PS_GEOMETRIC, 2, &lb, 0, nullptr);
-        HPEN op = (HPEN)SelectObject(dc, ring);
-        HBRUSH ob = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
-        RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
-                  DpiScale(8, dpi), DpiScale(8, dpi));
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        DeleteObject(ring);
-    }
+    // No focus box on playlist rows (v2.0.50, user: "목록 창에서
+    // 빈곳 화면 아랫쪽을 클릭하면 목록의 제일 마지막 파일에
+    // 네모 박스가 생기네? 이거 뭐야 아무 기능도 없는데
+    // 깜빡이기나 하고"). The caret item used to get an accent
+    // ring when unselected; clicking the empty area below the
+    // last item parks the caret on that last item without
+    // selecting it (stock listbox), so the box appeared there
+    // for no reason and flickered whenever the row repainted
+    // (playing-marker animation, duration probes). The
+    // selection pill alone shows state now, keyboard movement
+    // included. `focused` stays in the signature so the
+    // selftest can prove focused/unfocused renders are
+    // pixel-identical.
+    (void)focused;
     return nameRc;
 }
 // Row label: the folder/file name only -- folder rows are told
@@ -19577,7 +19580,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.49", std::wstring(kAppVersion) == L"2.0.49",
+    all &= check("version is 2.0.50", std::wstring(kAppVersion) == L"2.0.50",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -20169,6 +20172,86 @@ static int RunSelfTest(const std::wstring& file) {
                     all &= check("playlist resize no right-edge ghost "
                                  "(v2.0.47)",
                                  ghostPx && ghostWin, gd);
+                }
+                // No focus box (v2.0.50, user: empty-area click
+                // put a flickering box on the last file).
+                // (a) Pixel: focused vs unfocused row renders
+                // must be identical, selected or not.
+                // (b) Window: clicking below the last item in a
+                // real subclassed list must not select the last
+                // item (the caret may park there -- stock
+                // behavior, kept -- but with no ring drawn it
+                // shows nothing). Selection clearing on empty
+                // click is the pre-existing stock behavior and
+                // is recorded in the detail, not asserted away.
+                {
+                    RECT r0{0, 0, W, kPlaylistRowH};
+                    auto renderRow = [&](bool sel, bool focused) {
+                        DrawPlaylistItem(dc, r0, L"last song.mp3",
+                                         L"4:48", sel, false,
+                                         focused, t, 96, listFont);
+                        return std::string(
+                            (const char*)bits,
+                            (size_t)W * kPlaylistRowH * 4);
+                    };
+                    bool focusPx =
+                        renderRow(false, true) ==
+                            renderRow(false, false) &&
+                        renderRow(true, true) ==
+                            renderRow(true, false);
+                    HWND fbParent = CreateWindowExW(
+                        0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0,
+                        300, 300, nullptr, nullptr,
+                        GetModuleHandleW(nullptr), nullptr);
+                    HWND fbList = CreateWindowExW(
+                        0, L"LISTBOX", L"",
+                        WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+                            LBS_OWNERDRAWFIXED | LBS_HASSTRINGS |
+                            LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL,
+                        0, 0, 280, 230, fbParent, (HMENU)1,
+                        GetModuleHandleW(nullptr), nullptr);
+                    g_subclassed[fbList] =
+                        (WNDPROC)SetWindowLongPtrW(
+                            fbList, GWLP_WNDPROC,
+                            (LONG_PTR)PlaylistListProc);
+                    SendMessageW(fbList, LB_SETITEMHEIGHT, 0,
+                                 kPlaylistRowH);
+                    for (int i = 0; i < 3; i++) {
+                        wchar_t nm[32];
+                        swprintf(nm, 32, L"track%d.mp3", i);
+                        SendMessageW(fbList, LB_ADDSTRING, 0,
+                                     (LPARAM)nm);
+                    }
+                    ShowWindow(fbParent, SW_SHOWNOACTIVATE);
+                    UpdateWindow(fbList);
+                    SendMessageW(fbList, LB_SETSEL, TRUE, 0);
+                    SendMessageW(fbList, LB_SETCARETINDEX, 0, FALSE);
+                    int selBefore = (int)SendMessageW(
+                        fbList, LB_GETSELCOUNT, 0, 0);
+                    // Click well below the last (3rd) row.
+                    int emptyY = kPlaylistRowH * 3 + 40;
+                    SendMessageW(fbList, WM_LBUTTONDOWN, MK_LBUTTON,
+                                 MAKELPARAM(60, emptyY));
+                    SendMessageW(fbList, WM_LBUTTONUP, 0,
+                                 MAKELPARAM(60, emptyY));
+                    int selAfter = (int)SendMessageW(
+                        fbList, LB_GETSELCOUNT, 0, 0);
+                    int caretAfter = (int)SendMessageW(
+                        fbList, LB_GETCARETINDEX, 0, 0);
+                    int lastSel = (int)SendMessageW(
+                        fbList, LB_GETSEL, 2, 0);
+                    bool emptyOk = lastSel == 0;
+                    g_subclassed.erase(fbList);
+                    DestroyWindow(fbParent);
+                    char fbd[160];
+                    snprintf(fbd, sizeof fbd,
+                             "focusPx=%d sel=%d->%d caret=%d "
+                             "lastSel=%d",
+                             focusPx ? 1 : 0, selBefore, selAfter,
+                             caretAfter, lastSel);
+                    all &= check("playlist no focus box / empty "
+                                 "click (v2.0.50)",
+                                 focusPx && emptyOk, fbd);
                 }
                 char pd[160];
                 snprintf(pd, sizeof pd,
