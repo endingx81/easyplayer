@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.50";
+static const wchar_t* kAppVersion = L"2.0.51";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -6907,6 +6907,703 @@ static std::wstring FormatBytes(long long bytes) {
         swprintf(b, 64, L"%lld B", bytes);
     return b;
 }
+// ---- file tags: read / repair / edit / save (v2.0.51) ----
+// User: a Korean mp3 showed broken text in the file info window
+// and in the player window. The file (소규모아카시아밴드
+// "입술이 달빛") carries ID3v2.3 text frames with encoding byte
+// 0 -- ISO-8859-1 on paper, CP949 bytes in reality (the common
+// Korean tagging practice of the 2000s). ffmpeg/mpv decode byte
+// 0 as Latin-1, so every Korean syllable arrived as two Latin-1
+// characters (ÀÔ¼úÀÌ...). We parse ID3 ourselves with CP949
+// detection, repair the same mojibake in mpv/ffmpeg metadata,
+// show every tag we can find in the file info window, and let
+// the user edit + save the standard fields. ID3 saving rewrites
+// only the tag: unknown frames and album art are preserved
+// byte-for-byte, the audio stream is copied untouched, and an
+// existing ID3v1 tail is updated to match. Other formats save
+// through ffmpeg stream copy with new metadata.
+static int RunFfmpeg(const std::wstring& args, DWORD timeoutMs,
+                     std::string* stderrText);  // fwd
+static std::wstring QuoteArg(const std::wstring& a);       // fwd
+
+struct TagFields {
+    std::wstring title, artist, album, albumArtist, year, genre,
+        track, disc, composer, comment, lyrics;
+    // Everything else found in the file, for display only.
+    std::vector<std::pair<std::wstring, std::wstring>> extra;
+    bool hasId3 = false;
+};
+struct Id3Frame {
+    std::string id;
+    std::vector<unsigned char> payload;
+    unsigned short flags = 0;
+};
+
+static bool TryDecodeStrict(UINT cp, const std::string& bytes,
+                            std::wstring& out) {
+    if (bytes.empty()) { out.clear(); return true; }
+    int n = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes.data(),
+                                (int)bytes.size(), nullptr, 0);
+    if (n <= 0) return false;
+    out.assign((size_t)n, L'\0');
+    return MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, bytes.data(),
+                               (int)bytes.size(), out.data(), n) == n;
+}
+static bool HasHangul(const std::wstring& w) {
+    for (wchar_t c : w)
+        if (c >= 0xAC00 && c <= 0xD7A3) return true;
+    return false;
+}
+// Encoding-byte-0 tag text: ASCII as-is; valid UTF-8 as UTF-8;
+// otherwise CP949 (Korean tags); Latin-1 last.
+static std::wstring DecodeLegacyTagBytes(std::string bytes) {
+    while (!bytes.empty() && bytes.back() == '\0') bytes.pop_back();
+    if (bytes.empty()) return L"";
+    bool ascii = true;
+    for (unsigned char c : bytes)
+        if (c >= 0x80) ascii = false;
+    if (ascii) return Utf8ToWide(bytes);
+    std::wstring w;
+    if (TryDecodeStrict(CP_UTF8, bytes, w)) return w;
+    if (TryDecodeStrict(949, bytes, w)) return w;
+    w.clear();
+    for (unsigned char c : bytes) w += (wchar_t)c;
+    return w;
+}
+// mpv/ffmpeg metadata that was Latin-1-decoded CP949: every
+// codepoint fits in a byte again; re-decode as CP949 when that
+// yields Hangul. Genuine Latin-1 text (no Hangul result) and
+// already-Korean text pass through unchanged.
+static std::wstring RepairMojibake(const std::string& utf8) {
+    std::wstring w = Utf8ToWide(utf8);
+    if (w.empty() || HasHangul(w)) return w;
+    std::string bytes;
+    bool anyHigh = false;
+    for (wchar_t c : w) {
+        if (c > 0xFF) return w;
+        if (c >= 0x80) anyHigh = true;
+        bytes += (char)c;
+    }
+    if (!anyHigh) return w;
+    std::wstring fixed;
+    if (TryDecodeStrict(949, bytes, fixed) && HasHangul(fixed))
+        return fixed;
+    return w;
+}
+// One ID3 text payload (encoding byte + text), or the text part
+// of COMM/USLT/TXXX after the description terminator.
+static std::wstring DecodeId3Text(const unsigned char* p, size_t n) {
+    if (n == 0) return L"";
+    unsigned char enc = p[0];
+    const unsigned char* t = p + 1;
+    size_t tn = n - 1;
+    if (enc == 1 || enc == 2) {  // UTF-16 (BOM) / UTF-16BE
+        bool be = enc == 2;
+        if (tn >= 2 && t[0] == 0xFF && t[1] == 0xFE) {
+            be = false; t += 2; tn -= 2;
+        } else if (tn >= 2 && t[0] == 0xFE && t[1] == 0xFF) {
+            be = true; t += 2; tn -= 2;
+        }
+        std::wstring w;
+        for (size_t i = 0; i + 1 < tn; i += 2) {
+            wchar_t c = be ? (wchar_t)((t[i] << 8) | t[i + 1])
+                           : (wchar_t)(t[i] | (t[i + 1] << 8));
+            if (c == 0) break;
+            w += c;
+        }
+        return w;
+    }
+    std::string bytes((const char*)t, tn);
+    if (enc == 3) {  // UTF-8
+        while (!bytes.empty() && bytes.back() == '\0') bytes.pop_back();
+        return Utf8ToWide(bytes);
+    }
+    return DecodeLegacyTagBytes(bytes);  // enc 0: Latin-1 / CP949
+}
+// Split "enc + description + terminator + text" (COMM/USLT have
+// a 3-byte language before the description; TXXX does not).
+static std::wstring DecodeId3DescribedText(
+    const std::vector<unsigned char>& payload, bool hasLang,
+    std::wstring* descOut = nullptr) {
+    if (payload.empty()) return L"";
+    unsigned char enc = payload[0];
+    size_t off = 1 + (hasLang ? 3 : 0);
+    if (off > payload.size()) return L"";
+    size_t term = payload.size();
+    if (enc == 1 || enc == 2) {
+        for (size_t i = off; i + 1 < payload.size(); i += 2)
+            if (payload[i] == 0 && payload[i + 1] == 0) { term = i; break; }
+    } else {
+        for (size_t i = off; i < payload.size(); i++)
+            if (payload[i] == 0) { term = i; break; }
+    }
+    if (descOut) {
+        std::vector<unsigned char> d;
+        d.push_back(enc);
+        d.insert(d.end(), payload.begin() + (ptrdiff_t)off,
+                 payload.begin() + (ptrdiff_t)term);
+        *descOut = DecodeId3Text(d.data(), d.size());
+    }
+    size_t textOff = term + ((enc == 1 || enc == 2) ? 2 : 1);
+    if (textOff > payload.size()) return L"";
+    std::vector<unsigned char> t;
+    t.push_back(enc);
+    t.insert(t.end(), payload.begin() + (ptrdiff_t)textOff,
+             payload.end());
+    return DecodeId3Text(t.data(), t.size());
+}
+static const wchar_t* Id3FrameLabel(const std::string& id) {
+    struct M { const char* id; const wchar_t* label; };
+    static const M map[] = {
+        {"TBPM", L"BPM"}, {"TCOP", L"저작권"}, {"TENC", L"인코딩한 사람"},
+        {"TSSE", L"인코딩 설정"}, {"TPUB", L"발행사"},
+        {"TEXT", L"작사가"}, {"TOLY", L"원작사가"},
+        {"TOPE", L"원아티스트"}, {"TPE3", L"지휘자"},
+        {"TPE4", L"리믹스/편곡"}, {"TIT1", L"그룹"},
+        {"TIT3", L"부제"}, {"TKEY", L"키"}, {"TLAN", L"언어"},
+        {"TMED", L"매체"}, {"TOFN", L"원본 파일명"},
+        {"TOWN", L"파일 소유자"}, {"TSRC", L"ISRC"},
+        {"TDAT", L"날짜"}, {"TIME", L"시간"},
+        {"TORY", L"원발매연도"}, {"TDOR", L"원발매일"},
+        {"TDRL", L"발매일"}, {"TDTG", L"태그 기록일"},
+        {"TLEN", L"길이(ms)"}, {"TFLT", L"파일 형식"},
+        {"TMOO", L"분위기"}, {"TPRO", L"제작 공지"},
+        {"TSST", L"세트 부제"}, {"TCAT", L"카탈로그 번호"},
+        {"TXXX", L"사용자 정의"},
+    };
+    for (auto& m : map)
+        if (id == m.id) return m.label;
+    return nullptr;
+}
+// Parse ID3v2 (2.2/2.3/2.4) + ID3v1. frames/audioStart/hasV1 are
+// for the writer. Returns true when any ID3 tag exists.
+static bool ParseId3Tags(const std::wstring& path, TagFields& out,
+                         std::vector<Id3Frame>* frames = nullptr,
+                         long long* audioStart = nullptr,
+                         bool* hasV1 = nullptr) {
+    out = TagFields();
+    if (frames) frames->clear();
+    if (audioStart) *audioStart = 0;
+    if (hasV1) *hasV1 = false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsize{};
+    GetFileSizeEx(f, &fsize);
+    auto readAt = [&](long long off, size_t n) {
+        std::vector<unsigned char> buf(n);
+        LARGE_INTEGER li;
+        li.QuadPart = off;
+        SetFilePointerEx(f, li, nullptr, FILE_BEGIN);
+        DWORD got = 0;
+        if (n && (!ReadFile(f, buf.data(), (DWORD)n, &got, nullptr) ||
+                  got != n))
+            buf.clear();
+        return buf;
+    };
+    bool found = false;
+    auto head = readAt(0, 10);
+    if (head.size() == 10 && memcmp(head.data(), "ID3", 3) == 0) {
+        int major = head[3];
+        size_t tagSize = ((size_t)(head[6] & 0x7F) << 21) |
+                         ((size_t)(head[7] & 0x7F) << 14) |
+                         ((size_t)(head[8] & 0x7F) << 7) |
+                         (size_t)(head[9] & 0x7F);
+        if (tagSize <= 64 * 1024 * 1024) {
+            auto tag = readAt(10, tagSize);
+            if (tag.size() == tagSize) {
+                found = true;
+                if (audioStart) *audioStart = 10 + (long long)tagSize;
+                size_t off = 0;
+                // Extended header (v2.3/v2.4 flag 0x40): skip it.
+                if (head[5] & 0x40) {
+                    if (major == 3 && tagSize >= 4) {
+                        size_t eh = ((size_t)tag[0] << 24) |
+                                    ((size_t)tag[1] << 16) |
+                                    ((size_t)tag[2] << 8) | tag[3];
+                        off = 4 + eh;
+                    } else if (major == 4 && tagSize >= 4) {
+                        off = ((size_t)(tag[0] & 0x7F) << 21) |
+                              ((size_t)(tag[1] & 0x7F) << 14) |
+                              ((size_t)(tag[2] & 0x7F) << 7) |
+                              (size_t)(tag[3] & 0x7F);
+                    }
+                }
+                static const struct { const char* v22; const char* v23; }
+                v22map[] = {{"TT2", "TIT2"}, {"TP1", "TPE1"},
+                            {"TAL", "TALB"}, {"TP2", "TPE2"},
+                            {"TYE", "TYER"}, {"TCO", "TCON"},
+                            {"TRK", "TRCK"}, {"TPA", "TPOS"},
+                            {"TCM", "TCOM"}, {"COM", "COMM"},
+                            {"ULT", "USLT"}, {"PIC", "APIC"}};
+                while (true) {
+                    std::string id;
+                    size_t fsize2 = 0;
+                    unsigned short fflags = 0;
+                    size_t hdr = major == 2 ? 6 : 10;
+                    if (off + hdr > tagSize) break;
+                    if (tag[off] == 0) break;  // padding
+                    if (major == 2) {
+                        id.assign((const char*)&tag[off], 3);
+                        fsize2 = ((size_t)tag[off + 3] << 16) |
+                                 ((size_t)tag[off + 4] << 8) |
+                                 tag[off + 5];
+                        for (auto& m : v22map)
+                            if (id == m.v22) id = m.v23;
+                    } else {
+                        id.assign((const char*)&tag[off], 4);
+                        if (major >= 4)
+                            fsize2 = ((size_t)(tag[off + 4] & 0x7F) << 21) |
+                                     ((size_t)(tag[off + 5] & 0x7F) << 14) |
+                                     ((size_t)(tag[off + 6] & 0x7F) << 7) |
+                                     (size_t)(tag[off + 7] & 0x7F);
+                        else
+                            fsize2 = ((size_t)tag[off + 4] << 24) |
+                                     ((size_t)tag[off + 5] << 16) |
+                                     ((size_t)tag[off + 6] << 8) |
+                                     tag[off + 7];
+                        fflags = (unsigned short)((tag[off + 8] << 8) |
+                                                  tag[off + 9]);
+                    }
+                    if (off + hdr + fsize2 > tagSize) break;
+                    Id3Frame fr;
+                    fr.id = id;
+                    fr.flags = fflags;
+                    fr.payload.assign(tag.begin() + (ptrdiff_t)(off + hdr),
+                                      tag.begin() +
+                                          (ptrdiff_t)(off + hdr + fsize2));
+                    if (frames) frames->push_back(fr);
+                    const auto& pl = fr.payload;
+                    auto text = [&]() {
+                        return DecodeId3Text(pl.data(), pl.size());
+                    };
+                    if (id == "TIT2") out.title = text();
+                    else if (id == "TPE1") out.artist = text();
+                    else if (id == "TALB") out.album = text();
+                    else if (id == "TPE2") out.albumArtist = text();
+                    else if (id == "TYER" || id == "TDRC") out.year = text();
+                    else if (id == "TCON") out.genre = text();
+                    else if (id == "TRCK") out.track = text();
+                    else if (id == "TPOS") out.disc = text();
+                    else if (id == "TCOM") out.composer = text();
+                    else if (id == "COMM")
+                        out.comment = DecodeId3DescribedText(pl, true);
+                    else if (id == "USLT")
+                        out.lyrics = DecodeId3DescribedText(pl, true);
+                    else if (id == "TXXX") {
+                        std::wstring desc;
+                        std::wstring val =
+                            DecodeId3DescribedText(pl, false, &desc);
+                        out.extra.push_back(
+                            {desc.empty() ? L"사용자 정의" : desc, val});
+                    } else if (id == "APIC") {
+                        std::wstring mime;
+                        if (pl.size() > 1) {
+                            size_t e = 1;
+                            while (e < pl.size() && pl[e]) e++;
+                            mime = Utf8ToWide(std::string(
+                                (const char*)&pl[1], e - 1));
+                        }
+                        out.extra.push_back(
+                            {L"앨범아트",
+                             L"있음 (" + mime + L", " +
+                                 std::to_wstring(pl.size() / 1024) +
+                                 L"KB)"});
+                    } else if (!id.empty() && id[0] == 'T') {
+                        const wchar_t* label = Id3FrameLabel(id);
+                        out.extra.push_back(
+                            {label ? label : Utf8ToWide(id), text()});
+                    } else if (id == "PRIV" || id == "WXXX" ||
+                               (!id.empty() && id[0] == 'W')) {
+                        const wchar_t* label = Id3FrameLabel(id);
+                        out.extra.push_back(
+                            {label ? label : Utf8ToWide(id),
+                             std::to_wstring(pl.size()) + L" bytes"});
+                    }
+                    off += hdr + fsize2;
+                }
+            }
+        }
+    }
+    // ID3v1 tail: fill only what v2 did not provide.
+    if (fsize.QuadPart >= 128) {
+        auto tail = readAt(fsize.QuadPart - 128, 128);
+        if (tail.size() == 128 && memcmp(tail.data(), "TAG", 3) == 0) {
+            found = true;
+            if (hasV1) *hasV1 = true;
+            auto field = [&](size_t a, size_t n) {
+                return DecodeLegacyTagBytes(
+                    std::string((const char*)&tail[a], n));
+            };
+            if (out.title.empty()) out.title = field(3, 30);
+            if (out.artist.empty()) out.artist = field(33, 30);
+            if (out.album.empty()) out.album = field(63, 30);
+            if (out.year.empty()) out.year = field(93, 4);
+            if (out.comment.empty()) out.comment = field(97, 28);
+            if (out.track.empty() && tail[125] == 0 && tail[126] != 0)
+                out.track = std::to_wstring(tail[126]);
+        }
+    }
+    CloseHandle(f);
+    out.hasId3 = found;
+    return found;
+}
+static std::vector<unsigned char> Id3TextPayload(
+    const std::wstring& text) {
+    std::vector<unsigned char> p;
+    p.push_back(1);  // UTF-16 with BOM
+    p.push_back(0xFF);
+    p.push_back(0xFE);
+    for (wchar_t c : text) {
+        p.push_back((unsigned char)(c & 0xFF));
+        p.push_back((unsigned char)((c >> 8) & 0xFF));
+    }
+    p.push_back(0);
+    p.push_back(0);
+    return p;
+}
+static std::vector<unsigned char> Id3DescribedPayload(
+    const std::wstring& text) {
+    std::vector<unsigned char> p;
+    p.push_back(1);
+    p.push_back('k');
+    p.push_back('o');
+    p.push_back('r');
+    p.push_back(0xFF);
+    p.push_back(0xFE);
+    p.push_back(0);
+    p.push_back(0);  // empty description
+    auto t = Id3TextPayload(text);
+    p.insert(p.end(), t.begin() + 1, t.end());
+    return p;
+}
+static std::string Cp949Bytes(const std::wstring& w, size_t maxBytes) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(949, 0, w.data(), (int)w.size(),
+                                nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return "";
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(949, 0, w.data(), (int)w.size(), s.data(), n,
+                        nullptr, nullptr);
+    if (s.size() > maxBytes) {
+        s.resize(maxBytes);
+        // Do not split a double-byte character.
+        std::wstring back;
+        while (!s.empty() && !TryDecodeStrict(949, s, back))
+            s.pop_back();
+    }
+    return s;
+}
+// Rewrite the ID3 tag of an mp3 (or add one). Unknown frames and
+// album art are preserved; audio bytes are copied untouched.
+static bool WriteId3Tags(const std::wstring& path,
+                         const TagFields& fields, std::wstring& err) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        err = L"파일을 찾을 수 없습니다.";
+        return false;
+    }
+    if (attrs & FILE_ATTRIBUTE_READONLY) {
+        err = L"읽기 전용 파일이라 저장할 수 없습니다. 파일 속성에서 "
+              L"읽기 전용을 풀고 다시 시도해주세요.";
+        return false;
+    }
+    TagFields old;
+    std::vector<Id3Frame> frames;
+    long long audioStart = 0;
+    bool hasV1 = false;
+    ParseId3Tags(path, old, &frames, &audioStart, &hasV1);
+    static const char* managed[] = {"TIT2", "TPE1", "TALB", "TPE2",
+                                    "TYER", "TDRC", "TCON", "TRCK",
+                                    "TPOS", "TCOM", "COMM", "USLT"};
+    std::vector<Id3Frame> kept;
+    for (auto& fr : frames) {
+        bool isManaged = false;
+        for (auto m : managed)
+            if (fr.id == m) isManaged = true;
+        if (!isManaged) kept.push_back(fr);
+    }
+    auto addText = [&](const char* id, const std::wstring& v) {
+        if (v.empty()) return;
+        Id3Frame fr;
+        fr.id = id;
+        fr.payload = Id3TextPayload(v);
+        kept.push_back(fr);
+    };
+    addText("TIT2", fields.title);
+    addText("TPE1", fields.artist);
+    addText("TALB", fields.album);
+    addText("TPE2", fields.albumArtist);
+    addText("TYER", fields.year);
+    addText("TCON", fields.genre);
+    addText("TRCK", fields.track);
+    addText("TPOS", fields.disc);
+    addText("TCOM", fields.composer);
+    if (!fields.comment.empty()) {
+        Id3Frame fr;
+        fr.id = "COMM";
+        fr.payload = Id3DescribedPayload(fields.comment);
+        kept.push_back(fr);
+    }
+    if (!fields.lyrics.empty()) {
+        Id3Frame fr;
+        fr.id = "USLT";
+        fr.payload = Id3DescribedPayload(fields.lyrics);
+        kept.push_back(fr);
+    }
+    std::vector<unsigned char> tag;
+    for (auto& fr : kept) {
+        if (fr.id.size() != 4) continue;
+        tag.insert(tag.end(), fr.id.begin(), fr.id.end());
+        size_t n = fr.payload.size();
+        tag.push_back((unsigned char)((n >> 24) & 0xFF));
+        tag.push_back((unsigned char)((n >> 16) & 0xFF));
+        tag.push_back((unsigned char)((n >> 8) & 0xFF));
+        tag.push_back((unsigned char)(n & 0xFF));
+        tag.push_back((unsigned char)((fr.flags >> 8) & 0xFF));
+        tag.push_back((unsigned char)(fr.flags & 0xFF));
+        tag.insert(tag.end(), fr.payload.begin(), fr.payload.end());
+    }
+    size_t padded = tag.size() + 1024;
+    std::vector<unsigned char> header = {
+        'I', 'D', '3', 3, 0, 0,
+        (unsigned char)((padded >> 21) & 0x7F),
+        (unsigned char)((padded >> 14) & 0x7F),
+        (unsigned char)((padded >> 7) & 0x7F),
+        (unsigned char)(padded & 0x7F)};
+    tag.resize(padded, 0);
+
+    HANDLE in = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                            nullptr);
+    if (in == INVALID_HANDLE_VALUE) {
+        err = L"파일을 열 수 없습니다.";
+        return false;
+    }
+    LARGE_INTEGER fsize{};
+    GetFileSizeEx(in, &fsize);
+    long long audioEnd = fsize.QuadPart - (hasV1 ? 128 : 0);
+    std::wstring tmp = path + L".ep-tag-tmp";
+    HANDLE out = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+    if (out == INVALID_HANDLE_VALUE) {
+        CloseHandle(in);
+        err = L"임시 파일을 만들 수 없습니다. 폴더 쓰기 권한을 "
+              L"확인해주세요.";
+        return false;
+    }
+    bool ok = true;
+    auto writeAll = [&](const void* data, size_t n) {
+        DWORD w = 0;
+        return WriteFile(out, data, (DWORD)n, &w, nullptr) && w == n;
+    };
+    ok = writeAll(header.data(), header.size()) &&
+         writeAll(tag.data(), tag.size());
+    // Copy the audio stream untouched.
+    LARGE_INTEGER li;
+    li.QuadPart = audioStart;
+    SetFilePointerEx(in, li, nullptr, FILE_BEGIN);
+    long long remain = audioEnd - audioStart;
+    std::vector<unsigned char> buf(1 << 20);
+    while (ok && remain > 0) {
+        DWORD want = (DWORD)std::min<long long>(remain, (long long)buf.size());
+        DWORD got = 0;
+        if (!ReadFile(in, buf.data(), want, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        ok = writeAll(buf.data(), got);
+        remain -= got;
+    }
+    if (ok && hasV1) {
+        // Updated ID3v1 tail (CP949, 30-byte fields).
+        unsigned char v1[128] = {};
+        memcpy(v1, "TAG", 3);
+        auto put = [&](size_t off, size_t n, const std::wstring& v) {
+            std::string b = Cp949Bytes(v, n);
+            memcpy(v1 + off, b.data(), b.size());
+        };
+        put(3, 30, fields.title);
+        put(33, 30, fields.artist);
+        put(63, 30, fields.album);
+        put(93, 4, fields.year.substr(0, 4));
+        put(97, 28, fields.comment);
+        int trackNo = _wtoi(fields.track.c_str());
+        v1[125] = 0;
+        v1[126] = (unsigned char)(trackNo > 0 && trackNo < 256
+                                      ? trackNo : 0);
+        v1[127] = 255;  // genre: none (v2 carries the real value)
+        ok = writeAll(v1, sizeof v1);
+    }
+    FlushFileBuffers(out);
+    CloseHandle(out);
+    CloseHandle(in);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        err = L"쓰는 중에 실패했습니다. 디스크 공간을 확인해주세요.";
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD e = GetLastError();
+        DeleteFileW(tmp.c_str());
+        if (e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED)
+            err = L"파일이 다른 프로그램에서 사용 중이라 저장할 수 "
+                  L"없습니다.";
+        else
+            err = L"저장하지 못했습니다. (오류 " +
+                  std::to_wstring(e) + L")";
+        return false;
+    }
+    return true;
+}
+// Non-mp3 save: ffmpeg stream copy with replaced metadata.
+static bool WriteFfmpegTags(const std::wstring& path,
+                            const TagFields& f, std::wstring& err) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_READONLY)) {
+        err = L"읽기 전용 파일이라 저장할 수 없습니다. 파일 속성에서 "
+              L"읽기 전용을 풀고 다시 시도해주세요.";
+        return false;
+    }
+    std::wstring ext = FileExtLower(path);
+    std::wstring tmp = path + L".ep-tag-tmp" + ext;
+    std::wstring args = L"-loglevel error -y -i " + QuoteArg(path) +
+                        L" -map 0 -c copy -map_metadata 0";
+    auto meta = [&](const wchar_t* key, const std::wstring& v) {
+        args += L" -metadata ";
+        args += key;
+        args += L"=";
+        args += QuoteArg(v);
+    };
+    meta(L"title", f.title);
+    meta(L"artist", f.artist);
+    meta(L"album", f.album);
+    meta(L"album_artist", f.albumArtist);
+    meta(L"date", f.year);
+    meta(L"genre", f.genre);
+    meta(L"track", f.track);
+    meta(L"disc", f.disc);
+    meta(L"composer", f.composer);
+    meta(L"comment", f.comment);
+    meta(L"lyrics", f.lyrics);
+    args += L" " + QuoteArg(tmp);
+    int rc = RunFfmpeg(args, 120000, nullptr);
+    if (rc != 0 || !FileExists(tmp)) {
+        DeleteFileW(tmp.c_str());
+        err = L"이 형식은 태그를 저장하지 못했습니다. (ffmpeg 오류)";
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        err = L"파일이 다른 프로그램에서 사용 중이라 저장할 수 "
+              L"없습니다.";
+        return false;
+    }
+    return true;
+}
+static bool SaveFileTags(const std::wstring& path,
+                         const TagFields& f, std::wstring& err) {
+    if (IsUrlPath(path)) {
+        err = L"URL 파일은 태그를 저장할 수 없습니다.";
+        return false;
+    }
+    if (FileExtLower(path) == L".mp3")
+        return WriteId3Tags(path, f, err);
+    return WriteFfmpegTags(path, f, err);
+}
+// Metadata from mpv (playing file) or ffmpeg listing (other
+// file), mojibake-repaired. ID3 files prefer our own parse.
+static TagFields ReadFileTags(const std::wstring& path,
+                              const std::string& ffmpegListing) {
+    TagFields t;
+    if (ParseId3Tags(path, t)) return t;
+    std::wstring cur;
+    bool hasFile = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        cur = g_st.file;
+        hasFile = g_st.hasFile;
+    }
+    if (hasFile && cur == path) {
+        auto key = [&](const char* k) {
+            return RepairMojibake(
+                g_mpv.GetString(std::string("metadata/by-key/") + k));
+        };
+        t.title = key("title");
+        t.artist = key("artist");
+        t.album = key("album");
+        t.albumArtist = key("album_artist");
+        if (t.albumArtist.empty()) t.albumArtist = key("album-artist");
+        t.year = key("date");
+        if (t.year.empty()) t.year = key("year");
+        t.genre = key("genre");
+        t.track = key("track");
+        t.disc = key("disc");
+        t.composer = key("composer");
+        t.comment = key("comment");
+        if (t.comment.empty()) t.comment = key("description");
+        t.lyrics = key("lyrics");
+        return t;
+    }
+    // ffmpeg listing "Metadata:" block: "    key : value" lines.
+    size_t pos = 0;
+    bool inMeta = false;
+    while (pos < ffmpegListing.size()) {
+        size_t eol = ffmpegListing.find('\n', pos);
+        std::string line = ffmpegListing.substr(
+            pos, eol == std::string::npos ? std::string::npos
+                                          : eol - pos);
+        pos = eol == std::string::npos ? ffmpegListing.size()
+                                       : eol + 1;
+        if (line.find("Metadata:") != std::string::npos) {
+            inMeta = true;
+            continue;
+        }
+        if (!inMeta) continue;
+        if (line.find("Duration:") != std::string::npos ||
+            line.find("Stream #") != std::string::npos)
+            break;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string k = line.substr(0, colon);
+        std::string v = line.substr(colon + 1);
+        auto trim = [](std::string s) {
+            size_t a = s.find_first_not_of(" \t\r");
+            size_t b = s.find_last_not_of(" \t\r");
+            return a == std::string::npos
+                       ? std::string()
+                       : s.substr(a, b - a + 1);
+        };
+        k = trim(k);
+        v = trim(v);
+        for (auto& c : k) c = (char)tolower((unsigned char)c);
+        std::wstring wv = RepairMojibake(v);
+        if (k == "title") t.title = wv;
+        else if (k == "artist") t.artist = wv;
+        else if (k == "album") t.album = wv;
+        else if (k == "album_artist" || k == "album-artist")
+            t.albumArtist = wv;
+        else if (k == "date" || k == "year") t.year = wv;
+        else if (k == "genre") t.genre = wv;
+        else if (k == "track") t.track = wv;
+        else if (k == "disc") t.disc = wv;
+        else if (k == "composer") t.composer = wv;
+        else if (k == "comment" || k == "description")
+            t.comment = wv;
+        else if (k == "lyrics") t.lyrics = wv;
+        else if (!k.empty() && !wv.empty())
+            t.extra.push_back({Utf8ToWide(k), wv});
+    }
+    return t;
+}
+
 static std::wstring FileInfoText() {
     std::wstring file;
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
@@ -6956,8 +7653,35 @@ static std::wstring FileInfoText() {
     auto chs = GetChapters();
     if (!chs.empty())
         s += L"챕터: " + std::to_wstring(chs.size()) + L"개\n";
-    std::string title = g_mpv.GetString("metadata/by-key/title");
-    if (!title.empty()) s += L"제목: " + Utf8ToWide(title) + L"\n";
+    double abr = g_mpv.GetDouble("audio-bitrate", 0);
+    if (abr > 0) {
+        wchar_t b[64];
+        swprintf(b, 64, L"비트레이트: %.0f kb/s\n", abr / 1000.0);
+        s += b;
+    }
+    double sr = g_mpv.GetDouble("audio-params/samplerate", 0);
+    double chn = g_mpv.GetDouble("audio-params/channel-count", 0);
+    if (sr > 0) {
+        s += L"샘플레이트: " + std::to_wstring((int)sr) + L" Hz";
+        if (chn > 0) s += L" · 채널: " + std::to_wstring((int)chn);
+        s += L"\n";
+    }
+    TagFields tags = ReadFileTags(file, "");
+    auto tagLine = [&](const wchar_t* label, const std::wstring& v) {
+        if (!v.empty()) s += label + v + L"\n";
+    };
+    tagLine(L"제목: ", tags.title);
+    tagLine(L"아티스트: ", tags.artist);
+    tagLine(L"앨범: ", tags.album);
+    tagLine(L"앨범 아티스트: ", tags.albumArtist);
+    tagLine(L"연도: ", tags.year);
+    tagLine(L"장르: ", tags.genre);
+    tagLine(L"트랙 번호: ", tags.track);
+    tagLine(L"디스크 번호: ", tags.disc);
+    tagLine(L"작곡가: ", tags.composer);
+    tagLine(L"설명: ", tags.comment);
+    for (auto& e : tags.extra)
+        if (!e.second.empty()) s += e.first + L": " + e.second + L"\n";
     return s;
 }
 // Modeless text window (파일 정보): unowned, minimizable,
@@ -7204,8 +7928,428 @@ static void ShowHotkeys() {
     // 단축키 tab of the settings window (v2.0.28); no separate window.
     OpenSettingsDialog(9);
 }
+// ---- file info window: everything known + tag editing ----
+// (v2.0.51, user: "정보창에 입력된 정보 최대한 보여주고,
+// 수정할수있는건 수정하고 저장할수도 있게 해줘"). Modeless, one
+// window reused for whichever file is asked about. The top box
+// is read-only facts (path/size/duration/format/bitrate/sample
+// rate/channels/codecs + every extra tag found); the fields
+// below are editable and [저장] writes them back.
+static std::wstring BuildFileInfoDetail(const std::wstring& path,
+                                        TagFields& tagsOut) {
+    std::wstring cur;
+    bool hasFile = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        cur = g_st.file;
+        hasFile = g_st.hasFile;
+    }
+    bool isCurrent = hasFile && cur == path;
+    std::wstring s = L"파일명: " + BaseName(path) + L"\n";
+    s += L"전체 경로: " + path + L"\n";
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                            &fad)) {
+        long long sz =
+            ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        s += L"크기: " + FormatBytes(sz) + L" (" +
+             std::to_wstring(sz) + L" bytes)\n";
+        if (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+            s += L"속성: 읽기 전용\n";
+    } else if (!IsUrlPath(path)) {
+        s += L"크기: 알 수 없음 (파일 없음)\n";
+    }
+    std::string listing;
+    if (!isCurrent && !IsUrlPath(path) && FileExists(path))
+        RunFfmpeg(L"-i " + QuoteArg(path), 15000, &listing);
+    tagsOut = ReadFileTags(path, listing);
+    if (isCurrent) {
+        double dur = g_mpv.GetDouble("duration", 0);
+        s += L"재생시간: " + ClockText(dur) + L"\n";
+        std::string fmt = g_mpv.GetString("file-format");
+        if (!fmt.empty()) s += L"형식: " + Utf8ToWide(fmt) + L"\n";
+        double abr = g_mpv.GetDouble("audio-bitrate", 0);
+        double vbr = g_mpv.GetDouble("video-bitrate", 0);
+        if (abr > 0 || vbr > 0) {
+            wchar_t b[64];
+            swprintf(b, 64, L"비트레이트: %.0f kb/s\n",
+                     (abr + vbr) / 1000.0);
+            s += b;
+        }
+        double sr = g_mpv.GetDouble("audio-params/samplerate", 0);
+        double ch = g_mpv.GetDouble("audio-params/channel-count", 0);
+        if (sr > 0) {
+            s += L"샘플레이트: " + std::to_wstring((int)sr) + L" Hz";
+            if (ch > 0)
+                s += L" · 채널: " + std::to_wstring((int)ch);
+            s += L"\n";
+        }
+        RefreshTracks();
+        for (auto& t : g_tracks) {
+            if (t.type == "video") {
+                s += L"영상 코덱: " + Utf8ToWide(t.codec);
+                int w = (int)g_mpv.GetDouble("width", 0);
+                int h = (int)g_mpv.GetDouble("height", 0);
+                if (w > 0 && h > 0)
+                    s += L" " + std::to_wstring(w) + L"x" +
+                         std::to_wstring(h);
+                double fps = g_mpv.GetDouble("container-fps", 0);
+                if (fps > 0) {
+                    wchar_t b[32];
+                    swprintf(b, 32, L" %.3gfps", fps);
+                    s += b;
+                }
+                s += L"\n";
+            } else if (t.type == "audio") {
+                s += L"소리 코덱: " + TrackLabel(t) + L"\n";
+            } else if (t.type == "sub") {
+                s += L"자막 코덱: " + TrackLabel(t) + L"\n";
+            }
+        }
+        auto chs = GetChapters();
+        if (!chs.empty())
+            s += L"챕터: " + std::to_wstring(chs.size()) + L"개\n";
+    } else {
+        double dur = 0;
+        size_t pos = listing.find("Duration: ");
+        if (pos != std::string::npos) {
+            int h = 0, m = 0;
+            double sec = 0;
+            if (sscanf_s(listing.c_str() + pos + 10, "%d:%d:%lf", &h,
+                         &m, &sec) == 3)
+                dur = h * 3600 + m * 60 + sec;
+            size_t bp = listing.find("bitrate: ", pos);
+            if (bp != std::string::npos) {
+                int kbps = 0;
+                if (sscanf_s(listing.c_str() + bp + 9, "%d", &kbps) == 1 &&
+                    kbps > 0)
+                    s += L"비트레이트: " + std::to_wstring(kbps) +
+                         L" kb/s\n";
+            }
+        }
+        // 재생시간 line goes before 비트레이트 visually; rebuild
+        // order is not critical, keep duration first by inserting.
+        std::wstring durLine = L"재생시간: " +
+            (dur > 0 ? ClockText(dur) : std::wstring(L"알 수 없음")) +
+            L"\n";
+        size_t brAt = s.find(L"비트레이트:");
+        if (brAt != std::wstring::npos)
+            s.insert(brAt, durLine);
+        else
+            s += durLine;
+        std::wstring ext = FileExtLower(path);
+        if (ext.size() > 1) s += L"형식: " + ext.substr(1) + L"\n";
+        size_t spos = 0;
+        while ((spos = listing.find("Stream #", spos)) !=
+               std::string::npos) {
+            size_t eol = listing.find('\n', spos);
+            std::string line = listing.substr(
+                spos, eol == std::string::npos ? std::string::npos
+                                               : eol - spos);
+            struct Kind { const char* tag; const wchar_t* label; };
+            for (auto k : {Kind{": Video: ", L"영상 코덱: "},
+                           Kind{": Audio: ", L"소리 코덱: "},
+                           Kind{": Subtitle: ", L"자막 코덱: "}}) {
+                size_t at = line.find(k.tag);
+                if (at == std::string::npos) continue;
+                std::string rest = line.substr(at + strlen(k.tag));
+                s += k.label +
+                     Utf8ToWide(rest.substr(0, rest.find(',')));
+                // resolution / sample rate / channels / bitrate
+                // tokens, in listing order
+                for (size_t i = 0; i + 2 < rest.size(); i++) {
+                    if (isdigit((unsigned char)rest[i]) &&
+                        rest[i + 1] == 'x' &&
+                        isdigit((unsigned char)rest[i + 2])) {
+                        size_t b = i;
+                        while (b > 0 &&
+                               isdigit((unsigned char)rest[b - 1]))
+                            b--;
+                        size_t e = i + 2;
+                        while (e < rest.size() &&
+                               isdigit((unsigned char)rest[e]))
+                            e++;
+                        s += L" " + Utf8ToWide(rest.substr(b, e - b));
+                        break;
+                    }
+                }
+                size_t hz = rest.find(" Hz");
+                if (hz != std::string::npos) {
+                    size_t b = hz;
+                    while (b > 0 &&
+                           isdigit((unsigned char)rest[b - 1]))
+                        b--;
+                    s += L" " + Utf8ToWide(rest.substr(b, hz - b)) +
+                         L" Hz";
+                    size_t comma = rest.find(',', hz);
+                    if (comma != std::string::npos) {
+                        size_t e = rest.find(',', comma + 1);
+                        std::string chan = rest.substr(
+                            comma + 1,
+                            (e == std::string::npos ? rest.size() : e) -
+                                comma - 1);
+                        size_t a = chan.find_first_not_of(" ");
+                        if (a != std::string::npos)
+                            s += L" · " +
+                                 Utf8ToWide(chan.substr(a));
+                    }
+                }
+                size_t kb = rest.rfind(" kb/s");
+                if (kb != std::string::npos) {
+                    size_t b = kb;
+                    while (b > 0 &&
+                           (isdigit((unsigned char)rest[b - 1]) ||
+                            rest[b - 1] == '.'))
+                        b--;
+                    s += L" " + Utf8ToWide(rest.substr(b, kb - b)) +
+                         L" kb/s";
+                }
+                s += L"\n";
+                break;
+            }
+            spos += 8;
+        }
+    }
+    for (auto& e : tagsOut.extra)
+        if (!e.second.empty())
+            s += e.first + L": " + e.second + L"\n";
+    return s;
+}
+
+struct FileInfoDlg {
+    HWND dlg = nullptr;
+    HWND info = nullptr;
+    HWND fields[11] = {};
+    HWND status = nullptr;
+    HWND saveBtn = nullptr;
+    HFONT font = nullptr;
+    std::wstring path;
+};
+static FileInfoDlg g_fileInfoDlg;
+static const wchar_t* kTagFieldLabels[11] = {
+    L"제목", L"아티스트", L"앨범", L"앨범 아티스트", L"연도",
+    L"장르", L"트랙 번호", L"디스크 번호", L"작곡가", L"설명",
+    L"가사"};
+static std::wstring* TagFieldPtr(TagFields& t, int i) {
+    switch (i) {
+    case 0: return &t.title;
+    case 1: return &t.artist;
+    case 2: return &t.album;
+    case 3: return &t.albumArtist;
+    case 4: return &t.year;
+    case 5: return &t.genre;
+    case 6: return &t.track;
+    case 7: return &t.disc;
+    case 8: return &t.composer;
+    case 9: return &t.comment;
+    default: return &t.lyrics;
+    }
+}
+static std::wstring TrimWide(std::wstring w) {
+    size_t a = w.find_first_not_of(L" \t\r\n");
+    size_t b = w.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? L"" : w.substr(a, b - a + 1);
+}
+static void FillFileInfoDlg() {
+    FileInfoDlg& d = g_fileInfoDlg;
+    if (!d.dlg) return;
+    TagFields tags;
+    std::wstring detail = BuildFileInfoDetail(d.path, tags);
+    std::wstring crlf;
+    for (wchar_t c : detail) {
+        if (c == L'\n') crlf += L"\r\n";
+        else if (c != L'\r') crlf += c;
+    }
+    if (d.info) SetWindowTextW(d.info, crlf.c_str());
+    for (int i = 0; i < 11; i++) {
+        if (!d.fields[i]) continue;
+        std::wstring v = *TagFieldPtr(tags, i);
+        if (i == 10) {  // lyrics: CRLF for the multiline edit
+            std::wstring c2;
+            for (wchar_t c : v) {
+                if (c == L'\n') c2 += L"\r\n";
+                else if (c != L'\r') c2 += c;
+            }
+            v = c2;
+        }
+        SetWindowTextW(d.fields[i], v.c_str());
+    }
+    bool canSave = !d.path.empty() && !IsUrlPath(d.path) &&
+                   FileExists(d.path);
+    if (d.saveBtn) EnableWindow(d.saveBtn, canSave);
+    if (d.status) SetWindowTextW(d.status, L"");
+}
+static bool SaveTagsWithPlayingHandling(const std::wstring& path,
+                                        const TagFields& f,
+                                        std::wstring& err) {
+    if (SaveFileTags(path, f, err)) return true;
+    std::wstring cur;
+    bool hasFile = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        cur = g_st.file;
+        hasFile = g_st.hasFile;
+    }
+    if (!hasFile || cur != path || g_playIndex < 0) return false;
+    // The playing file is locked by mpv: unload it, save, and
+    // reopen at the same position (pause state restored).
+    double pos = g_mpv.GetDouble("time-pos", 0);
+    bool wasPaused = g_mpv.GetFlag("pause", false);
+    int idx = g_playIndex;
+    g_eofHandled = true;  // do not advance the list on unload
+    g_mpv.Cmd({"stop"});
+    BroadcastCmd("{\"cmd\":\"pause\"}");
+    Sleep(300);
+    bool ok = SaveFileTags(path, f, err);
+    g_pendingStartPos = pos;
+    LoadFileAt(idx, false);
+    if (wasPaused) {
+        g_mpv.SetProp("pause", "yes");
+        BroadcastCmd("{\"cmd\":\"pause\"}");
+    }
+    if (!ok)
+        err += L" 재생은 원래 위치에서 다시 시작했습니다.";
+    return ok;
+}
+static void OnFileInfoSave() {
+    FileInfoDlg& d = g_fileInfoDlg;
+    if (!d.dlg || d.path.empty()) return;
+    TagFields f;
+    for (int i = 0; i < 11; i++) {
+        if (!d.fields[i]) continue;
+        int n = GetWindowTextLengthW(d.fields[i]);
+        std::wstring v((size_t)n + 1, L'\0');
+        GetWindowTextW(d.fields[i], v.data(), n + 1);
+        v.resize((size_t)n);
+        if (i == 10) {
+            std::wstring lf;
+            for (wchar_t c : v)
+                if (c != L'\r') lf += c;
+            v = lf;
+        }
+        *TagFieldPtr(f, i) = TrimWide(v);
+    }
+    std::wstring err;
+    if (SaveTagsWithPlayingHandling(d.path, f, err)) {
+        FillFileInfoDlg();
+        if (d.status)
+            SetWindowTextW(d.status, L"저장했습니다.");
+        SetStatusNote(L"태그 저장: " + BaseName(d.path));
+        RefreshUi();
+        RefreshPlaylistUi();
+    } else {
+        if (d.status) SetWindowTextW(d.status, err.c_str());
+    }
+}
+static LRESULT CALLBACK FileInfoDlgProc(HWND hwnd, UINT msg,
+                                        WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    EP_DLG_CTLCOLOR_CASES
+    case WM_COMMAND:
+        if (LOWORD(wp) == 7101) OnFileInfoSave();
+        else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hwnd);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY: {
+        FileInfoDlg& d = g_fileInfoDlg;
+        if (d.font) DeleteObject(d.font);
+        d = FileInfoDlg();
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void ShowFileInfoDialog(const std::wstring& path) {
+    FileInfoDlg& d = g_fileInfoDlg;
+    d.path = path;
+    if (d.dlg && IsWindow(d.dlg)) {
+        FillFileInfoDlg();
+        ShowModelessWindow(d.dlg);
+        return;
+    }
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = FileInfoDlgProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"EasyPlayerFileInfo";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = DialogBrush();
+        wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+        RegisterClassW(&wc);
+    }
+    const int cw = 640, ch = 700;
+    int dpi = 96;
+    HWND dlg = CreateClientDialog(L"EasyPlayerFileInfo", L"파일 정보",
+                                  cw, ch, g_main, inst, &dpi,
+                                  WS_MINIMIZEBOX, true);
+    if (!dlg) return;
+    auto S = [dpi](int v) { return DpiScale(v, dpi); };
+    d.dlg = dlg;
+    d.font = MakeDpiFont(dpi);
+    auto setFont = [&](HWND c) {
+        if (d.font) SendMessageW(c, WM_SETFONT, (WPARAM)d.font, TRUE);
+    };
+    d.info = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
+            ES_READONLY | ES_AUTOVSCROLL,
+        S(20), S(16), S(cw - 40), S(148), dlg, nullptr, inst, nullptr);
+    setFont(d.info);
+    int y = 176;
+    for (int i = 0; i < 11; i++) {
+        HWND label = CreateWindowExW(
+            0, L"STATIC", kTagFieldLabels[i],
+            WS_CHILD | WS_VISIBLE | SS_RIGHT, S(20), S(y + 4),
+            S(104), S(22), dlg, nullptr, inst, nullptr);
+        setFont(label);
+        bool lyrics = i == 10;
+        int h = lyrics ? 72 : 28;
+        d.fields[i] = CreateWindowExW(
+            WS_EX_CLIENTEDGE, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+                (lyrics ? (ES_MULTILINE | ES_AUTOVSCROLL |
+                           WS_VSCROLL | ES_WANTRETURN)
+                        : 0),
+            S(134), S(y), S(cw - 154), S(h), dlg,
+            (HMENU)(intptr_t)(7110 + i), inst, nullptr);
+        setFont(d.fields[i]);
+        y += h + 6;
+    }
+    d.status = CreateWindowExW(
+        0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, S(20), S(y + 2),
+        S(cw - 260), S(40), dlg, nullptr, inst, nullptr);
+    setFont(d.status);
+    d.saveBtn = CreateWindowExW(
+        0, L"BUTTON", L"저장",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        S(cw - 232), S(ch - 52), S(104), S(34), dlg,
+        (HMENU)(intptr_t)7101, inst, nullptr);
+    setFont(d.saveBtn);
+    HWND closeBtn = CreateWindowExW(
+        0, L"BUTTON", L"닫기",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(cw - 124),
+        S(ch - 52), S(104), S(34), dlg, (HMENU)(intptr_t)IDCANCEL,
+        inst, nullptr);
+    setFont(closeBtn);
+    FillFileInfoDlg();
+    ShowWindow(dlg, SW_SHOWNOACTIVATE);
+    UpdateWindow(dlg);
+}
+
 static void ShowFileInfo() {
-    ShowModelessText(g_fileInfoWin, L"파일 정보", FileInfoText());
+    std::wstring file;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    if (file.empty() || !HasFileState()) {
+        ShowModelessText(g_fileInfoWin, L"파일 정보",
+                         L"열린 파일이 없습니다. 먼저 파일을 열어주세요.");
+        return;
+    }
+    ShowFileInfoDialog(file);
 }
 static void ApplyVolume() {
     char b[64];
@@ -15552,8 +16696,7 @@ static std::wstring PlaylistFileInfoText(const std::wstring& path) {
 static void ShowPlaylistFileInfo(int row) {
     const PlNode* n = PlaylistRowNode(row);
     if (!n || n->isFolder) return;
-    ShowModelessText(g_fileInfoWin, L"파일 정보",
-                     PlaylistFileInfoText(n->path));
+    ShowFileInfoDialog(n->path);
 }
 // Playlist right-click menu (v2.0.48): file rows get 재생 /
 // 목록에서 제거 / 파일 정보 / 파일 위치, folder rows keep the
@@ -18266,14 +19409,14 @@ static void RefreshUi() {
             std::string artist = g_mpv.GetString("metadata/by-key/artist");
             std::string album = g_mpv.GetString("metadata/by-key/album");
             std::wstring meta;
-            if (!artist.empty()) meta += Utf8ToWide(artist);
+            if (!artist.empty()) meta += RepairMojibake(artist);
             if (!title.empty()) {
                 if (!meta.empty()) meta += L" - ";
-                meta += Utf8ToWide(title);
+                meta += RepairMojibake(title);
             }
             if (!album.empty()) {
                 if (!meta.empty()) meta += L"  ·  ";
-                meta += Utf8ToWide(album);
+                meta += RepairMojibake(album);
             }
             if (!meta.empty()) text += L"\n" + meta;
             SetTextIfChanged(g_musicLabel, text.c_str());
@@ -18646,6 +19789,14 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
     switch (msg) {
     case WM_DROPFILES:
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    case WM_MOUSEWHEEL:
+        // Wheel over a slider is the main window's configured
+        // wheel function (default volume), never the stock
+        // trackbar's own thumb move (v2.0.51, user: "어느
+        // 부분에서는 탐색바가 움직이네"). Without this the seek
+        // bar seeked and the volume bar used its own step,
+        // while the video area changed volume.
+        return SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wp, lp);
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -18761,6 +19912,10 @@ static LRESULT CALLBACK BarButtonProc(HWND hwnd, UINT msg, WPARAM wp,
     if (it != g_subclassed.end()) orig = it->second;
     if (msg == WM_DROPFILES)
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    if (msg == WM_MOUSEWHEEL)
+        // Uniform wheel over bar buttons too (v2.0.51): the
+        // configured wheel function, same as the video area.
+        return SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wp, lp);
     if (msg == WM_MOUSEMOVE && g_hoverBtn != hwnd) {
         if (g_hoverBtn) InvalidateRect(g_hoverBtn, nullptr, FALSE);
         g_hoverBtn = hwnd;
@@ -18786,6 +19941,11 @@ static LRESULT CALLBACK DropForwardProc(HWND hwnd, UINT msg,
     if (it != g_subclassed.end()) orig = it->second;
     if (msg == WM_DROPFILES)
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    if (msg == WM_MOUSEWHEEL)
+        // Uniform wheel over bar labels/background (v2.0.51).
+        // Only main-window children get this proc, so the
+        // playlist and settings windows are unaffected.
+        return SendMessageW(GetParent(hwnd), WM_MOUSEWHEEL, wp, lp);
     return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
                 : DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -19580,7 +20740,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.50", std::wstring(kAppVersion) == L"2.0.50",
+    all &= check("version is 2.0.51", std::wstring(kAppVersion) == L"2.0.51",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -25339,6 +26499,270 @@ static int RunSelfTest(const std::wstring& file) {
                              "line, play brings front (v2.0.49)",
                              stage == 511, fb2);
             }
+            // Uniform main-window wheel (v2.0.51, user:
+            // "프로그램창에서 휠굴리면 소리만 변경 되면 되는데
+            // 어느 부분에서는 탐색바가 움직이네"). The stock
+            // trackbar consumed wheel over the seek bar and
+            // seeked. Now every region -- seek bar, volume
+            // bar, button, video, time label, bar background,
+            // main window -- runs the one configured wheel
+            // function: default volume only, no seek. When the
+            // user configures wheel=탐색, that function runs
+            // uniformly instead, seek bar included.
+            {
+                int prevWheelFn = g_set.mouseAct[0];
+                double prevVol = g_set.volume;
+                bool prevMuted = g_set.muted;
+                g_set.mouseAct[0] = 1;  // 볼륨 (default)
+                g_set.volume = 0.30;
+                g_set.muted = false;
+                RefreshUi();
+                HWND targets[] = {g_seek, g_vol,
+                                  GetDlgItem(main2, ID_PLAY),
+                                  g_video, g_time, g_barBg, main2};
+                const char* names[] = {"seek", "vol", "btn",
+                                       "video", "time", "barbg",
+                                       "main"};
+                bool wheelOk = true;
+                std::string wheelDetail;
+                for (int i = 0; i < 7; i++) {
+                    double v0 = g_set.volume;
+                    g_lastSeekMs = 0;
+                    SendMessageW(targets[i], WM_MOUSEWHEEL,
+                                 MAKEWPARAM(0, 120),
+                                 MAKELPARAM(10, 10));
+                    long sp = (long)SendMessageW(
+                        g_seek, TBM_GETPOS, 0, 0);
+                    // Slider must track playback position only
+                    // (RefreshUi), never jump by a wheel step.
+                    double dur = g_mpv.GetDouble("duration", 0);
+                    double pos = g_mpv.GetDouble("time-pos", 0);
+                    long want = dur > 0
+                                    ? (long)(pos / dur * 1000.0)
+                                    : sp;
+                    bool ok = targets[i] != nullptr &&
+                              std::abs(g_set.volume - (v0 + 0.05)) <
+                                  0.001 &&
+                              g_lastSeekMs == 0 &&
+                              std::labs(sp - want) <= 3;
+                    wheelOk = wheelOk && ok;
+                    char wb[96];
+                    snprintf(wb, sizeof wb,
+                             "%s vol=%.2f->%.2f seekMs=%lld "
+                             "seekPos=%ld ok=%d; ",
+                             names[i], v0, g_set.volume,
+                             g_lastSeekMs, sp, ok ? 1 : 0);
+                    wheelDetail += wb;
+                }
+                // Configured wheel=탐색 runs everywhere too,
+                // seek bar included, volume untouched.
+                g_set.mouseAct[0] = 2;  // 탐색
+                double volBefore = g_set.volume;
+                for (HWND t : {g_seek, g_video}) {
+                    g_lastSeekMs = 0;
+                    SendMessageW(t, WM_MOUSEWHEEL,
+                                 MAKEWPARAM(0, 120),
+                                 MAKELPARAM(10, 10));
+                    wheelOk = wheelOk && g_lastSeekMs > 0 &&
+                              g_set.volume == volBefore;
+                }
+                char wb2[96];
+                snprintf(wb2, sizeof wb2,
+                         "cfgSeek vol=%.2f seekMs=%lld",
+                         g_set.volume, g_lastSeekMs);
+                wheelDetail += wb2;
+                g_set.mouseAct[0] = prevWheelFn;
+                g_set.volume = prevVol;
+                g_set.muted = prevMuted;
+                RefreshUi();
+                all &= check("main window wheel uniform "
+                             "(v2.0.51)",
+                             wheelOk, wheelDetail);
+            }
+            // File tags (v2.0.51): CP949 ID3 (encoding byte 0)
+            // reads as Korean, mojibake from mpv/ffmpeg repairs,
+            // edit+save round-trips preserving album art and
+            // unknown frames, read-only save fails plainly.
+            // Synthetic file in D:\tmp only; when the user's
+            // real file copy D:\tmp\tagtest.mp3 is present it is
+            // parsed read-only and an edited copy is verified.
+            {
+                bool tagOk = true;
+                std::string tagDetail;
+                auto note = [&](const char* what, bool ok) {
+                    tagOk = tagOk && ok;
+                    tagDetail += what;
+                    tagDetail += ok ? "=1 " : "=0 ";
+                };
+                // Mojibake repair: Latin-1-decoded CP949 title.
+                std::string moji = WideToUtf8(
+                    L"\x00C0\x00D4\x00BC\x00FA\x00C0\x00CC "
+                    L"\x00B4\x00DE\x00BA\x00FB");
+                note("repair",
+                     RepairMojibake(moji) == L"입술이 달빛");
+                note("repairKeep",
+                     RepairMojibake("Caf\xC3\xA9") == L"Café" &&
+                         RepairMojibake(WideToUtf8(L"입술이 달빛")) ==
+                             L"입술이 달빛");
+                // Synthetic CP949-tagged mp3.
+                std::wstring tp = L"D:\\tmp\\easyplayer_selftest_tag.mp3";
+                {
+                    std::vector<unsigned char> data;
+                    auto frame = [&](const char* id,
+                                     std::vector<unsigned char> pl) {
+                        data.insert(data.end(), id, id + 4);
+                        size_t n = pl.size();
+                        data.push_back((unsigned char)(n >> 24));
+                        data.push_back((unsigned char)(n >> 16));
+                        data.push_back((unsigned char)(n >> 8));
+                        data.push_back((unsigned char)n);
+                        data.push_back(0);
+                        data.push_back(0);
+                        data.insert(data.end(), pl.begin(), pl.end());
+                    };
+                    std::vector<unsigned char> frames;
+                    // build frames into a temp via lambda capture
+                    // trick: frame() appends to data; header first
+                    // is inserted afterwards by size.
+                    frame("TIT2", {0, 0xC0, 0xD4, 0xBC, 0xFA, 0xC0,
+                                   0xCC, ' ', 0xB4, 0xDE, 0xBA, 0xFB,
+                                   0});
+                    frame("TPE1", {0, 0xBC, 0xD2, 0xB1, 0xD4, 0xB8,
+                                   0xF0, ' ', 0xBE, 0xC6, 0xC4, 0xAB,
+                                   0xBD, 0xC3, 0xBE, 0xC6, ' ', 0xB9,
+                                   0xEA, 0xB5, 0xE5, 0});
+                    frame("TCON", {0, 0xB7, 0xCF, '/', 0xB8, 0xDE,
+                                   0xC5, 0xBB, 0});
+                    frame("TRCK", {0, '4', 0});
+                    frame("APIC", {0, 'i', 'm', 'a', 'g', 'e', '/',
+                                   'j', 'p', 'e', 'g', 0, 3, 0, 0xFF,
+                                   0xD8, 0xFF, 0xE0, 'E', 'P', 'A',
+                                   'R', 'T', 0xFF, 0xD9});
+                    frame("TXXX", {0, 0, 'O', 'D', 'A', 'y'});
+                    size_t tagSize = data.size();
+                    std::vector<unsigned char> fileBytes = {
+                        'I', 'D', '3', 3, 0, 0,
+                        (unsigned char)((tagSize >> 21) & 0x7F),
+                        (unsigned char)((tagSize >> 14) & 0x7F),
+                        (unsigned char)((tagSize >> 7) & 0x7F),
+                        (unsigned char)(tagSize & 0x7F)};
+                    fileBytes.insert(fileBytes.end(), data.begin(), data.end());
+                    // dummy audio bytes (preserved verbatim)
+                    for (int i = 0; i < 4096; i++)
+                        fileBytes.push_back((unsigned char)(0xFF - (i & 0x3F)));
+                    // ID3v1 tail, CP949 title
+                    unsigned char v1[128] = {};
+                    memcpy(v1, "TAG", 3);
+                    unsigned char t1[] = {0xC0, 0xD4, 0xBC, 0xFA, 0xC0,
+                                          0xCC, ' ', 0xB4, 0xDE, 0xBA,
+                                          0xFB};
+                    memcpy(v1 + 3, t1, sizeof t1);
+                    v1[125] = 0;
+                    v1[126] = 4;
+                    v1[127] = 255;
+                    fileBytes.insert(fileBytes.end(), v1, v1 + 128);
+                    HANDLE fh = CreateFileW(
+                        tp.c_str(), GENERIC_WRITE, 0, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    DWORD wr = 0;
+                    WriteFile(fh, fileBytes.data(), (DWORD)fileBytes.size(),
+                              &wr, nullptr);
+                    CloseHandle(fh);
+                }
+                TagFields t0;
+                bool parsed = ParseId3Tags(tp, t0);
+                note("parse", parsed && t0.title == L"입술이 달빛" &&
+                                  t0.artist ==
+                                      L"소규모 아카시아 밴드" &&
+                                  t0.genre == L"록/메탈" &&
+                                  t0.track == L"4");
+                bool artListed = false;
+                for (auto& e : t0.extra)
+                    if (e.first == L"앨범아트") artListed = true;
+                note("artListed", artListed);
+                // Edit + save round-trip.
+                TagFields t1 = t0;
+                t1.title = L"새 제목 테스트";
+                t1.album = L"입술이 달빛";
+                t1.year = L"2006";
+                t1.composer = L"작곡가 이름";
+                t1.lyrics = L"첫 줄 가사\n둘째 줄";
+                std::wstring errT;
+                bool saved = WriteId3Tags(tp, t1, errT);
+                TagFields t2;
+                ParseId3Tags(tp, t2);
+                note("roundtrip",
+                     saved && t2.title == L"새 제목 테스트" &&
+                         t2.artist == L"소규모 아카시아 밴드" &&
+                         t2.album == L"입술이 달빛" &&
+                         t2.year == L"2006" &&
+                         t2.composer == L"작곡가 이름" &&
+                         t2.lyrics == L"첫 줄 가사\n둘째 줄" &&
+                         t2.genre == L"록/메탈" && t2.track == L"4");
+                // Album art + TXXX + audio bytes preserved.
+                {
+                    HANDLE fh = CreateFileW(
+                        tp.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                        nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+                    LARGE_INTEGER sz{};
+                    GetFileSizeEx(fh, &sz);
+                    std::string allBytes((size_t)sz.QuadPart, '\0');
+                    DWORD got = 0;
+                    ReadFile(fh, allBytes.data(), (DWORD)allBytes.size(), &got,
+                             nullptr);
+                    CloseHandle(fh);
+                    std::string dummy;
+                    for (int i = 0; i < 256; i++)
+                        dummy += (char)(0xFF - (i & 0x3F));
+                    note("preserved",
+                         allBytes.find("EPART") != std::string::npos &&
+                             allBytes.find("ODAy") != std::string::npos &&
+                             allBytes.find(dummy) !=
+                                 std::string::npos);
+                }
+                // Read-only: plain failure, file untouched.
+                SetFileAttributesW(tp.c_str(),
+                                   FILE_ATTRIBUTE_READONLY);
+                std::wstring err2;
+                bool roSaved = WriteId3Tags(tp, t1, err2);
+                note("readonly", !roSaved &&
+                                     err2.find(L"읽기 전용") !=
+                                         std::wstring::npos);
+                SetFileAttributesW(tp.c_str(),
+                                   FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(tp.c_str());
+                // The user's real file copy, when present:
+                // parse read-only, edit a copy, verify.
+                std::wstring real = L"D:\\tmp\\tagtest.mp3";
+                if (FileExists(real)) {
+                    TagFields rt;
+                    bool rp = ParseId3Tags(real, rt);
+                    note("realParse",
+                         rp && rt.title == L"입술이 달빛" &&
+                             rt.artist == L"소규모 아카시아 밴드" &&
+                             rt.album == L"입술이 달빛" &&
+                             rt.track == L"4" &&
+                             rt.genre == L"록/메탈");
+                    std::wstring copy = L"D:\\tmp\\tagtest-edit.mp3";
+                    CopyFileW(real.c_str(), copy.c_str(), FALSE);
+                    rt.title = L"입술이 달빛 (수정 테스트)";
+                    std::wstring err3;
+                    bool rs = WriteId3Tags(copy, rt, err3);
+                    TagFields rt2;
+                    ParseId3Tags(copy, rt2);
+                    note("realEdit",
+                         rs && rt2.title ==
+                                   L"입술이 달빛 (수정 테스트)" &&
+                             rt2.artist ==
+                                 L"소규모 아카시아 밴드");
+                    DeleteFileW(copy.c_str());
+                }
+                all &= check("file tags CP949 read/edit/save "
+                             "(v2.0.51)",
+                             tagOk, tagDetail);
+            }
+
             // Destroy without MainProc WM_DESTROY (it would shut
             // down the selftest mpv / delete the instance file).
             SetWindowLongPtrW(main2, GWLP_WNDPROC,
