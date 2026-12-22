@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.44";
+static const wchar_t* kAppVersion = L"2.0.45";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -561,6 +561,23 @@ struct ResumeEntry {
     double pos = 0;
     double dur = 0;
 };
+static bool IsAudioFile(const std::wstring& path);  // defined below
+// 단축키 (v2.0.45, user: 키보드/마우스 구분 + 수정 가능).
+// 키보드 값은 VK 코드에 Shift=0x100/Ctrl=0x200/Alt=0x400를 더한 값.
+static const int kHotkeyCount = 28;
+static const int kMouseSlotCount = 10;
+#define EP_HOTKEY_DEFAULTS { \
+    'M', 'T', 'B', 'F', 'O', VK_SPACE, VK_LEFT, VK_RIGHT, \
+    0x100 | VK_LEFT, 0x100 | VK_RIGHT, VK_OEM_COMMA, VK_OEM_PERIOD, \
+    VK_OEM_4, VK_OEM_6, VK_PRIOR, VK_NEXT, \
+    0x200 | '1', 0x200 | '2', 0x200 | '0', 'Z', 'X', \
+    0x100 | 'Z', 0x100 | 'X', VK_RETURN, VK_F11, VK_ESCAPE, \
+    VK_F1, 0x200 | 'U' }
+static const int kHotkeyDefaults[kHotkeyCount] = EP_HOTKEY_DEFAULTS;
+// 마우스 슬롯: 휠/Ctrl+휠/더블클릭/왼쪽/가운데/사이드뒤/사이드앞/
+// 오른쪽/우드래그 제스처/왼쪽 드래그. 값은 슬롯 종류별 기능 번호.
+#define EP_MOUSE_DEFAULTS {1, 1, 2, 0, 0, 7, 8, 9, 1, 1}
+static const int kMouseDefaults[kMouseSlotCount] = EP_MOUSE_DEFAULTS;
 
 // ---------- skin themes (stage 3) ----------
 // Palette applied to the main window bar (buttons/status/time), the
@@ -1567,7 +1584,9 @@ struct Settings {
     bool trayMinimize = false;  // 최소화 시 시스템 트레이 (기본 꺼짐)
     // 재생
     double defaultRate = 1.0;
-    bool resumePos = true;     // remember position per file
+    bool resumePos = false;    // 영상 이전 실행 위치 기억 (기본 꺼짐,
+                           // v2.0.45 user; 음악은 설정과 무관하게
+                           // 항상 처음부터 재생)
     int repeatMode = 0;        // 0 none (playlist once), 1 one file, 2 all
     bool shuffle = false;      // 끝나면 무작위 다음 파일
     // 폴더 드롭/등록 (v2.0.41, user): how a dropped or menu-picked
@@ -1612,6 +1631,11 @@ struct Settings {
     std::string subFileFormat = "smi";  // generated/translated subtitle file: "smi" (default, user) / "srt"
     // 음성인식·번역 (크롬)
     bool translateOn = true;
+    // 크롬 번역 시작 상태 (v2.0.45, user): 0 끄기(기본) / 1 켜기 /
+    // 2 이전 상태 유지. captionPrevOn은 마지막으로 켜고 끈 상태로,
+    // 이전 상태 유지와 마이그레이션 씨딩에 쓴다.
+    int captionStartMode = 0;
+    bool captionPrevOn = false;
     std::string captionLang = "ko-KR";   // live_caption_language
     std::string translateLang = "ko";    // live_translate_target_language
     // 음성인식 자막 생성 (whisper.cpp 로컬 엔진, stage 5)
@@ -1625,8 +1649,12 @@ struct Settings {
     bool barAutoHide = true;   // fullscreen menu bar auto-hide
     bool mouseGesture = true;  // right-drag gestures (v2.0.22)
     // Remappable letter hotkeys (v2.0.23), virtual-key codes A-Z.
+    // v2.0.45: hotkeys[]가 전체 키보드 단축키, 아래 5개는 구버전
+    // 호환용으로 hotkeys[0..4]와 동기화해 저장한다.
     int keyMute = 'M', keyTop = 'T', keyBookmark = 'B';
     int keyFull = 'F', keyOpen = 'O';
+    int hotkeys[kHotkeyCount] = EP_HOTKEY_DEFAULTS;
+    int mouseAct[kMouseSlotCount] = EP_MOUSE_DEFAULTS;
     bool alwaysOnTop = false;
     // 재생목록 창 크기 (v2.0.43, user): the size the user dragged
     // the playlist window to. 0 = never sized by hand (dock default:
@@ -1643,6 +1671,11 @@ struct Settings {
     std::vector<ResumeEntry> bookmarks;  // newest first, max 30 (dur unused)
 };
 static Settings g_set;
+// 시작 시 크롬 자막/번역 상태: 끄기=항상 꺼짐, 켜기=항상 켜짐,
+// 이전 상태 유지=종료 시점 상태 복원 (v2.0.45).
+static bool CaptionStartState(int mode, bool prevOn) {
+    return mode == 1 ? true : (mode == 2 ? prevOn : false);
+}
 static std::wstring g_settingsPathOverride;  // selftest only
 static bool g_settingsHadCaptionLang = false;  // upgrade adoption check
 static std::wstring SettingsPath() {
@@ -1697,7 +1730,7 @@ static void LoadSettings() {
     g_set.trayMinimize = getB("trayMinimize", false);
     g_set.shuffle = getB("shuffle", false);
     g_set.defaultRate = std::clamp(getD("defaultRate", 1.0), 0.25, 4.0);
-    g_set.resumePos = getB("resumePos", true);
+    g_set.resumePos = getB("resumePos", false);  // 기존 저장값은 존중
     g_set.repeatMode = std::clamp(getI("repeatMode", 0), 0, 2);
     g_set.folderDropAction = std::clamp(getI("folderDropAction", 1), 0, 2);
     g_set.folderDropRecursive = getB("folderDropRecursive", true);
@@ -1735,6 +1768,13 @@ static void LoadSettings() {
     if (g_set.subFileFormat != "smi" && g_set.subFileFormat != "srt")
         g_set.subFileFormat = "smi";
     g_set.translateOn = getB("translateOn", true);
+    {
+        // 키가 없으면(업데이트 첫 실행) 기본 끄기. 현재 상태는
+        // captionPrevOn에 씨딩해 이전 상태 유지로 바꿀 때 쓴다.
+        int csm = getI("captionStartMode", -1);
+        g_set.captionStartMode = csm < 0 ? 0 : std::clamp(csm, 0, 2);
+        g_set.captionPrevOn = getB("captionPrevOn", g_set.captionOn);
+    }
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
     g_set.translateLang = getS("translateLang", "ko");
@@ -1766,6 +1806,28 @@ static void LoadSettings() {
     g_set.keyBookmark = getKey("keyBookmark", 'B');
     g_set.keyFull = getKey("keyFull", 'F');
     g_set.keyOpen = getKey("keyOpen", 'O');
+    {
+        int legacy[5] = {g_set.keyMute, g_set.keyTop, g_set.keyBookmark,
+                         g_set.keyFull, g_set.keyOpen};
+        for (int i = 0; i < kHotkeyCount; i++) {
+            int def = i < 5 ? legacy[i] : kHotkeyDefaults[i];
+            int v = getI(("hotkey" + std::to_string(i)).c_str(), def);
+            int vk = v & 0xFF;
+            g_set.hotkeys[i] = (vk > 0 && (v & ~0x7FF) == 0) ? v : def;
+        }
+        g_set.keyMute = g_set.hotkeys[0] & 0xFF;
+        g_set.keyTop = g_set.hotkeys[1] & 0xFF;
+        g_set.keyBookmark = g_set.hotkeys[2] & 0xFF;
+        g_set.keyFull = g_set.hotkeys[3] & 0xFF;
+        g_set.keyOpen = g_set.hotkeys[4] & 0xFF;
+        for (int i = 0; i < kMouseSlotCount; i++) {
+            int def = kMouseDefaults[i];
+            if (i == 8) def = g_set.mouseGesture ? 1 : 0;
+            g_set.mouseAct[i] = std::clamp(
+                getI(("mouseAct" + std::to_string(i)).c_str(), def), 0, 11);
+        }
+        g_set.mouseGesture = g_set.mouseAct[8] != 0;
+    }
     g_set.alwaysOnTop = getB("alwaysOnTop", false);
     g_set.playlistW = std::clamp(getI("playlistW", 0), 0, 4000);
     if (g_set.playlistW > 0 && g_set.playlistW < 220) g_set.playlistW = 220;
@@ -1789,6 +1851,13 @@ static void LoadSettings() {
         e.dur = getD(("pos" + std::to_string(i) + "Dur").c_str(), 0);
         g_set.resume.push_back(e);
     }
+    // 음악 위치 기록은 적용하지 않는다 (v2.0.45 user): 옛 기록도
+    // 불러올 때 지워 다음 저장부터 남지 않게 한다.
+    g_set.resume.erase(std::remove_if(g_set.resume.begin(),
+        g_set.resume.end(),
+        [](const ResumeEntry& e) { return IsAudioFile(e.path); }),
+        g_set.resume.end());
+    if (IsAudioFile(g_set.lastFile)) { g_set.lastPos = 0; g_set.lastDur = 0; }
     g_set.bookmarks.clear();
     for (int i = 1; i <= 30; i++) {
         std::string p = getS(("bookmark" + std::to_string(i) + "Path").c_str(), "");
@@ -1857,6 +1926,8 @@ static void SaveSettings() {
     s += "subTranslateSource=" + g_set.subTranslateSource + "\n";
     s += "subFileFormat=" + g_set.subFileFormat + "\n";
     boolean("translateOn", g_set.translateOn);
+    integer("captionStartMode", g_set.captionStartMode);
+    boolean("captionPrevOn", g_set.captionPrevOn);
     s += "captionLang=" + g_set.captionLang + "\n";
     s += "translateLang=" + g_set.translateLang + "\n";
     s += "whisperModel=" + g_set.whisperModel + "\n";
@@ -1867,11 +1938,15 @@ static void SaveSettings() {
     s += "iconSet=" + g_set.iconSet + "\n";
     boolean("barAutoHide", g_set.barAutoHide);
     boolean("mouseGesture", g_set.mouseGesture);
-    integer("keyMute", g_set.keyMute);
-    integer("keyTop", g_set.keyTop);
-    integer("keyBookmark", g_set.keyBookmark);
-    integer("keyFull", g_set.keyFull);
-    integer("keyOpen", g_set.keyOpen);
+    integer("keyMute", g_set.hotkeys[0] & 0xFF);
+    integer("keyTop", g_set.hotkeys[1] & 0xFF);
+    integer("keyBookmark", g_set.hotkeys[2] & 0xFF);
+    integer("keyFull", g_set.hotkeys[3] & 0xFF);
+    integer("keyOpen", g_set.hotkeys[4] & 0xFF);
+    for (int i = 0; i < kHotkeyCount; i++)
+        integer(("hotkey" + std::to_string(i)).c_str(), g_set.hotkeys[i]);
+    for (int i = 0; i < kMouseSlotCount; i++)
+        integer(("mouseAct" + std::to_string(i)).c_str(), g_set.mouseAct[i]);
     boolean("alwaysOnTop", g_set.alwaysOnTop);
     integer("playlistW", g_set.playlistW);
     integer("playlistH", g_set.playlistH);
@@ -2088,7 +2163,15 @@ static void AddRecentFile(const std::wstring& path) {
     r.insert(r.begin(), path);
     if (r.size() > 20) r.resize(20);
 }
+// 재생 위치 기억 규칙 (v2.0.45, user: "음악 실행위치를 왜 기억하지?
+// 영상도 설정에서 이전 실행위치 기억 설정하면 기억해야지"):
+// 음악은 설정과 무관하게 항상 처음부터, 영상은 설정 > 재생의
+// "영상 이전 실행 위치 기억"을 켰을 때만 이어서 재생한다.
+static bool ResumeAppliesTo(const std::wstring& path) {
+    return g_set.resumePos && !IsAudioFile(path);
+}
 static double SavedResumePos(const std::wstring& path) {
+    if (IsAudioFile(path)) return 0;  // 옛 음악 기록도 적용 안 함
     for (auto& e : g_set.resume) {
         if (e.path == path) {
             // Only resume mid-file: near the start/end it is noise
@@ -2099,8 +2182,12 @@ static double SavedResumePos(const std::wstring& path) {
     }
     return 0;
 }
+static double ResumeStartPos(const std::wstring& path) {
+    return ResumeAppliesTo(path) ? SavedResumePos(path) : 0;
+}
 static void StoreResumePos(const std::wstring& path, double pos, double dur) {
     if (path.empty() || pos <= 0) return;
+    if (!ResumeAppliesTo(path)) return;  // 음악/설정 꺼짐: 저장 안 함
     auto& v = g_set.resume;
     v.erase(std::remove_if(v.begin(), v.end(),
                            [&](const ResumeEntry& e) { return e.path == path; }),
@@ -4701,6 +4788,7 @@ static void ApplyCaptionToggleState(bool prevCaptionOn);
 static void SetChromeCaption(bool on) {
     bool prev = g_set.captionOn;
     g_set.captionOn = on;
+    g_set.captionPrevOn = on;  // 이전 상태 유지용 기록
     SaveSettings();
     ApplyCaptionToggleState(prev);
     if (g_main) PostMessageW(g_main, WM_APP_UPDATE, 0, 0);
@@ -5885,9 +5973,18 @@ static void SaveCurrentPosition() {
     double dur = g_mpv.GetDouble("duration", 0);
     if (pos > 0) {
         g_set.lastFile = file;
-        g_set.lastPos = pos;
-        g_set.lastDur = dur;
-        if (g_set.resumePos) StoreResumePos(file, pos, dur);
+        if (ResumeAppliesTo(file)) {
+            g_set.lastPos = pos;
+            g_set.lastDur = dur;
+            StoreResumePos(file, pos, dur);
+        } else {
+            // 음악이거나 영상 위치 기억이 꺼져 있으면 위치를
+            // 저장하지 않는다. 음악의 옛 기록은 지우고, 영상의
+            // 옛 기록은 남겨 두되 적용하지 않는다(다시 켜면 사용).
+            g_set.lastPos = 0;
+            g_set.lastDur = 0;
+            if (IsAudioFile(file)) ClearResumePos(file);
+        }
     }
 }
 static void LoadFileAt(int index) {
@@ -5895,7 +5992,7 @@ static void LoadFileAt(int index) {
     SaveCurrentPosition();  // 이어보기: remember where the old file stopped
     g_playIndex = index;
     std::wstring path = g_playlist[index];
-    double startPos = g_set.resumePos ? SavedResumePos(path) : 0;
+    double startPos = ResumeStartPos(path);  // 음악은 항상 0
     if (g_pendingStartPos >= 0) {  // bookmark jump wins over resume
         startPos = g_pendingStartPos;
         g_pendingStartPos = -1;
@@ -6599,7 +6696,7 @@ static std::wstring HotkeyHelpText() {
         L"Ctrl+U\tURL 열기\n"
         L"Esc\t미니 모드 끄기 (전체화면이 아닐 때)\n"
         L"우클릭\t메뉴 (열기/재생/영상/소리/자막/재생목록/스킨)\n"
-        L"F1\t설정창 단축키 탭 (목록/바꾸기)\n\n"
+        L"F1\t설정창 단축키 탭 (키보드/마우스 구분, 수정 가능)\n\n"
         L"화면 클릭으로는 일시정지되지 않습니다. 재생/일시정지는 "
         L"스페이스바와 재생 버튼만 됩니다.";
 }
@@ -6756,63 +6853,157 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
     UpdateWindow(dlg);
 }
-// Remappable letter hotkeys (v2.0.23): 음소거/항상 위에/북마크/
-// 전체화면/파일 열기. Duplicates and fixed keys (Z/X/U) are rejected.
-// v2.0.28 (user: "단축키 설정창은 설정창에 있어야지"): there is no
-// separate hotkey window anymore. Changing keys lives in the
-// settings window's 단축키 tab (see SettingsProc tab 9); F1 and any
-// other entry point open that tab. Edits there are a draft applied
-// on 확인 and discarded on 취소, like every other settings tab.
+// 키보드/마우스 단축키 (v2.0.45, user: "단축키 설정 메뉴에는
+// 마우스와 키보드를 구분해서, 수정할수있도록해줘").
+// 키보드는 동작마다 키(수식키 포함)를 캡처해 바꾸고, 마우스는
+// 슬롯마다 기능을 드롭다운으로 고른다. 중복 키는 거부한다.
 static int* HotkeyPtr(int action) {
-    switch (action) {
-    case 0: return &g_set.keyMute;
-    case 1: return &g_set.keyTop;
-    case 2: return &g_set.keyBookmark;
-    case 3: return &g_set.keyFull;
-    case 4: return &g_set.keyOpen;
-    }
-    return nullptr;
+    return (action >= 0 && action < kHotkeyCount)
+               ? &g_set.hotkeys[action] : nullptr;
 }
 static const wchar_t* HotkeyActionName(int action) {
-    static const wchar_t* names[] = {L"음소거", L"항상 위에", L"북마크 추가",
-                                     L"전체화면", L"파일 열기"};
-    return (action >= 0 && action < 5) ? names[action] : L"";
+    static const wchar_t* names[kHotkeyCount] = {
+        L"음소거", L"항상 위에", L"북마크 추가", L"전체화면",
+        L"파일 열기", L"재생 / 일시정지", L"뒤로 탐색", L"앞으로 탐색",
+        L"이전 대사", L"다음 대사", L"한 프레임 뒤로",
+        L"한 프레임 앞으로", L"배속 느리게", L"배속 빠르게",
+        L"이전 챕터", L"다음 챕터", L"구간 반복 A 지점",
+        L"구간 반복 B 지점", L"구간 반복 해제", L"자막 지연 -",
+        L"자막 지연 +", L"오디오 지연 -", L"오디오 지연 +",
+        L"전체화면 (Enter)", L"전체화면 (F11)",
+        L"전체화면/미니 모드 끄기", L"단축키 설정 열기", L"URL 열기"};
+    return (action >= 0 && action < kHotkeyCount) ? names[action] : L"";
 }
-static bool TrySetHotkeyValue(int* keys, int action, int key) {
-    if (!keys || action < 0 || action >= 5) return false;
-    if (key < 'A' || key > 'Z') return false;
-    if (key == 'Z' || key == 'X' || key == 'U') return false;  // fixed
-    for (int i = 0; i < 5; i++)
-        if (i != action && keys[i] == key) return false;
-    keys[action] = key;
+static std::wstring HotkeyLabel(int packed) {
+    int vk = packed & 0xFF;
+    std::wstring out;
+    if (packed & 0x200) out += L"Ctrl+";
+    if (packed & 0x400) out += L"Alt+";
+    if (packed & 0x100) out += L"Shift+";
+    switch (vk) {
+    case VK_SPACE: out += L"Space"; break;
+    case VK_LEFT: out += L"←"; break;
+    case VK_RIGHT: out += L"→"; break;
+    case VK_UP: out += L"↑"; break;
+    case VK_DOWN: out += L"↓"; break;
+    case VK_RETURN: out += L"Enter"; break;
+    case VK_ESCAPE: out += L"Esc"; break;
+    case VK_PRIOR: out += L"PgUp"; break;
+    case VK_NEXT: out += L"PgDn"; break;
+    case VK_HOME: out += L"Home"; break;
+    case VK_END: out += L"End"; break;
+    case VK_DELETE: out += L"Del"; break;
+    case VK_BACK: out += L"Backspace"; break;
+    case VK_TAB: out += L"Tab"; break;
+    case VK_OEM_COMMA: out += L","; break;
+    case VK_OEM_PERIOD: out += L"."; break;
+    case VK_OEM_4: out += L"["; break;
+    case VK_OEM_6: out += L"]"; break;
+    case VK_OEM_MINUS: out += L"-"; break;
+    case VK_OEM_PLUS: out += L"="; break;
+    case VK_OEM_1: out += L";"; break;
+    case VK_OEM_7: out += L"'"; break;
+    case VK_OEM_2: out += L"/"; break;
+    case VK_OEM_5: out += L"\\"; break;
+    case VK_OEM_3: out += L"`"; break;
+    default:
+        if (vk >= VK_F1 && vk <= VK_F24)
+            out += L"F" + std::to_wstring(vk - VK_F1 + 1);
+        else if (vk >= 'A' && vk <= 'Z')
+            out += (wchar_t)vk;
+        else if (vk >= '0' && vk <= '9')
+            out += (wchar_t)vk;
+        else
+            out += L"키" + std::to_wstring(vk);
+        break;
+    }
+    return out;
+}
+static bool TrySetHotkeyValue(int* keys, int action, int packed) {
+    if (!keys || action < 0 || action >= kHotkeyCount) return false;
+    int vk = packed & 0xFF;
+    if (vk == 0 || (packed & ~0x7FF) != 0) return false;
+    // 수식키 자체는 단축키로 쓸 수 없다.
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU ||
+        vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL ||
+        vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU ||
+        vk == VK_LWIN || vk == VK_RWIN)
+        return false;
+    for (int i = 0; i < kHotkeyCount; i++)
+        if (i != action && keys[i] == packed) return false;  // 중복 거부
+    keys[action] = packed;
     return true;
 }
-static bool TrySetHotkey(int action, int key) {
-    int keys[5];
-    for (int i = 0; i < 5; i++) keys[i] = *HotkeyPtr(i);
-    if (!TrySetHotkeyValue(keys, action, key)) return false;
-    *HotkeyPtr(action) = key;
+static bool TrySetHotkey(int action, int packed) {
+    int keys[kHotkeyCount];
+    for (int i = 0; i < kHotkeyCount; i++) keys[i] = *HotkeyPtr(i);
+    if (!TrySetHotkeyValue(keys, action, packed)) return false;
+    *HotkeyPtr(action) = packed;
     return true;
+}
+// 마우스 슬롯/기능 이름. 슬롯 0,1=휠(기능 0없음 1볼륨 2탐색 3배속),
+// 8=우드래그 제스처(0끄기 1켜기), 9=왼쪽 드래그(0없음 1창 이동),
+// 나머지는 클릭 기능 번호.
+static const wchar_t* MouseSlotName(int slot) {
+    static const wchar_t* names[kMouseSlotCount] = {
+        L"마우스 휠", L"Ctrl+마우스 휠", L"더블클릭", L"왼쪽 클릭",
+        L"가운데 클릭", L"사이드 버튼 뒤로", L"사이드 버튼 앞으로",
+        L"오른쪽 클릭", L"우클릭 드래그 제스처", L"왼쪽 드래그"};
+    return (slot >= 0 && slot < kMouseSlotCount) ? names[slot] : L"";
+}
+static int MouseFunctionCount(int slot) {
+    if (slot == 0 || slot == 1) return 4;
+    if (slot == 8 || slot == 9) return 2;
+    return 12;
+}
+static const wchar_t* MouseFunctionName(int slot, int fn) {
+    static const wchar_t* wheel[] = {L"없음", L"볼륨", L"탐색", L"배속"};
+    static const wchar_t* gesture[] = {L"끄기", L"켜기 (←→ 탐색, ↑↓ 볼륨)"};
+    static const wchar_t* drag[] = {L"없음", L"창 이동"};
+    static const wchar_t* click[] = {
+        L"없음", L"재생 / 일시정지", L"전체화면", L"음소거",
+        L"파일 열기", L"재생목록", L"크롬 번역 켜기/끄기",
+        L"뒤로 탐색", L"앞으로 탐색", L"메뉴", L"정지", L"북마크 추가"};
+    if (fn < 0 || fn >= MouseFunctionCount(slot)) return L"없음";
+    if (slot == 0 || slot == 1) return wheel[fn];
+    if (slot == 8) return gesture[fn];
+    if (slot == 9) return drag[fn];
+    return click[fn];
 }
 static void OpenSettingsDialog(int initialTab = 0);  // fwd (settings, below)
 // Settings 단축키 tab draft (initialised from g_set when the
 // settings window opens; 확인 copies it into the applied settings).
-static int g_hotkeyDraft[5] = {'M', 'T', 'B', 'F', 'O'};
+static int g_hotkeyDraft[kHotkeyCount] = EP_HOTKEY_DEFAULTS;
+static int g_mouseDraft[kMouseSlotCount] = EP_MOUSE_DEFAULTS;
 static int g_hotkeyCapture = -1;  // action waiting for a key press
+static int g_hotkeySection = 0;   // 0 키보드, 1 마우스
 static void InitHotkeyDraft() {
-    for (int i = 0; i < 5; i++) g_hotkeyDraft[i] = *HotkeyPtr(i);
+    for (int i = 0; i < kHotkeyCount; i++) g_hotkeyDraft[i] = g_set.hotkeys[i];
+    for (int i = 0; i < kMouseSlotCount; i++) g_mouseDraft[i] = g_set.mouseAct[i];
     g_hotkeyCapture = -1;
+    g_hotkeySection = 0;
 }
 static void RefreshHotkeyDraftList(HWND list) {
     if (!list) return;
     int sel = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    for (int i = 0; i < 5; i++) {
-        std::wstring label = std::wstring(HotkeyActionName(i)) + L"\t" +
-                             std::wstring(1, (wchar_t)g_hotkeyDraft[i]);
-        SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+    if (g_hotkeySection == 0) {
+        for (int i = 0; i < kHotkeyCount; i++) {
+            std::wstring label = std::wstring(HotkeyActionName(i)) +
+                                 L"\t" + HotkeyLabel(g_hotkeyDraft[i]);
+            SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+        }
+        SendMessageW(list, LB_SETCURSEL,
+                     sel >= 0 && sel < kHotkeyCount ? sel : 0, 0);
+    } else {
+        for (int i = 0; i < kMouseSlotCount; i++) {
+            std::wstring label = std::wstring(MouseSlotName(i)) + L"\t" +
+                                 MouseFunctionName(i, g_mouseDraft[i]);
+            SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+        }
+        SendMessageW(list, LB_SETCURSEL,
+                     sel >= 0 && sel < kMouseSlotCount ? sel : 0, 0);
     }
-    SendMessageW(list, LB_SETCURSEL, sel >= 0 && sel < 5 ? sel : 0, 0);
 }
 static void ShowHotkeys() {
     // 단축키 tab of the settings window (v2.0.28); no separate window.
@@ -14120,6 +14311,7 @@ static void HandleMenuCommand(int id, bool fromPlaylist = false) {
     case ID_MENU_CLIP_SAVE: StartClipSave(); break;
     case ID_MENU_GESTURE:
         g_set.mouseGesture = !g_set.mouseGesture;
+        g_set.mouseAct[8] = g_set.mouseGesture ? 1 : 0;
         SaveSettings();
         break;
     case ID_MENU_FRAME_BACK: FrameStep(-1); break;
@@ -15050,7 +15242,8 @@ enum {
     SID_ICONSET, SID_AUDIO_DEVICE,
     SID_APPLY, SID_SUB_BACK_ON, SID_SUB_BACK_COLOR, SID_SUB_BACK_OPACITY,
     SID_ASSOC_SETTINGS, SID_FOLDER_ACTION, SID_FOLDER_RECURSIVE,
-    SID_FOLDER_MEDIA
+    SID_FOLDER_MEDIA, SID_CAPTION_START_MODE,
+    SID_HOTKEY_SEC_KB, SID_HOTKEY_SEC_MOUSE, SID_MOUSE_FN
 };
 static const int kSettingsHotkeyTab = 9;
 static const int kSettingsInfoTab = 10;
@@ -15091,6 +15284,7 @@ struct SetCtls {
     HWND subTrSource = nullptr, subTranslateBtn = nullptr;
     HWND subFormat = nullptr;
     HWND captionToggle = nullptr, translateToggle = nullptr;
+    HWND captionStartMode = nullptr;
     HWND captionLang = nullptr, translateLang = nullptr;
     HWND whisperModel = nullptr, whisperLang = nullptr;
     HWND whisperDevice = nullptr;
@@ -15101,6 +15295,8 @@ struct SetCtls {
     HWND theme = nullptr, iconSet = nullptr;
     HWND barAutoHide = nullptr, alwaysTop = nullptr;
     HWND hotkeyList = nullptr, hotkeyStatus = nullptr;
+    HWND hotkeySecKb = nullptr, hotkeySecMouse = nullptr;
+    HWND hotkeyChange = nullptr, mouseFn = nullptr, mouseFnLabel = nullptr;
 };
 static SetCtls g_ctl;
 static std::vector<AudioDevice> g_settingsAudioDevices;  // combo rows
@@ -15324,6 +15520,7 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
         d.subFileFormat = CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
     d.captionOn = CtlCheckedOr(g_ctl.captionToggle, d.captionOn);
     d.translateOn = CtlCheckedOr(g_ctl.translateToggle, d.translateOn);
+    d.captionStartMode = CtlSel(g_ctl.captionStartMode, d.captionStartMode);
     if (g_ctl.captionLang) {
         int capLang = CtlSel(g_ctl.captionLang, 0);
         if (capLang >= 0 && capLang < kLangCount)
@@ -15362,11 +15559,14 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.barAutoHide = CtlCheckedOr(g_ctl.barAutoHide, d.barAutoHide);
     d.alwaysOnTop = CtlCheckedOr(g_ctl.alwaysTop, d.alwaysOnTop);
     // 단축키 tab draft (v2.0.28): applied on 확인, discarded on 취소.
-    d.keyMute = g_hotkeyDraft[0];
-    d.keyTop = g_hotkeyDraft[1];
-    d.keyBookmark = g_hotkeyDraft[2];
-    d.keyFull = g_hotkeyDraft[3];
-    d.keyOpen = g_hotkeyDraft[4];
+    for (int i = 0; i < kHotkeyCount; i++) d.hotkeys[i] = g_hotkeyDraft[i];
+    for (int i = 0; i < kMouseSlotCount; i++) d.mouseAct[i] = g_mouseDraft[i];
+    d.keyMute = d.hotkeys[0] & 0xFF;
+    d.keyTop = d.hotkeys[1] & 0xFF;
+    d.keyBookmark = d.hotkeys[2] & 0xFF;
+    d.keyFull = d.hotkeys[3] & 0xFF;
+    d.keyOpen = d.hotkeys[4] & 0xFF;
+    d.mouseGesture = d.mouseAct[8] != 0;
     // Association tabs never built: preserve the current registry
     // state exactly (never unregister by omission).
     for (int i = 0; i < kVideoExtCount; i++)
@@ -15423,12 +15623,8 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(subBackOn);
     KEEP_LIVE(subBackColor);
     KEEP_LIVE(subBackOpacity);
-    KEEP_LIVE(keyMute);
-    KEEP_LIVE(keyTop);
-    KEEP_LIVE(keyBookmark);
-    KEEP_LIVE(keyFull);
-    KEEP_LIVE(keyOpen);
 #undef KEEP_LIVE
+    if (d.captionOn != old.captionOn) d.captionPrevOn = d.captionOn;
     d.lastFile = old.lastFile;
     d.lastPos = old.lastPos;
     d.lastDur = old.lastDur;
@@ -15561,6 +15757,33 @@ static void AddSettingsTiming(const char* name, long long us) {
 // never built, so 확인/적용 without visiting a tab changes
 // nothing there (association state is re-read, never cleared).
 static bool g_setTabCreated[kSettingsTabCount] = {};
+// 단축키 탭 키보드/마우스 섹션 전환 (v2.0.45): 목록 내용과
+// 마우스 기능 콤보/키 바꾸기 버튼 활성 상태를 맞춘다.
+static void RefreshHotkeySectionUi() {
+    bool mouse = g_hotkeySection == 1;
+    if (g_ctl.hotkeyChange) EnableWindow(g_ctl.hotkeyChange, !mouse);
+    if (g_ctl.mouseFnLabel) EnableWindow(g_ctl.mouseFnLabel, mouse);
+    if (g_ctl.mouseFn) {
+        EnableWindow(g_ctl.mouseFn, mouse);
+        SendMessageW(g_ctl.mouseFn, CB_RESETCONTENT, 0, 0);
+        int sel = g_ctl.hotkeyList
+                      ? (int)SendMessageW(g_ctl.hotkeyList, LB_GETCURSEL, 0, 0)
+                      : 0;
+        if (sel < 0 || sel >= kMouseSlotCount) sel = 0;
+        for (int i = 0; i < MouseFunctionCount(sel); i++)
+            SendMessageW(g_ctl.mouseFn, CB_ADDSTRING, 0,
+                         (LPARAM)MouseFunctionName(sel, i));
+        int fn = g_mouseDraft[sel];
+        if (fn < 0 || fn >= MouseFunctionCount(sel)) fn = 0;
+        SendMessageW(g_ctl.mouseFn, CB_SETCURSEL, fn, 0);
+    }
+    if (g_ctl.hotkeyStatus)
+        SetWindowTextW(g_ctl.hotkeyStatus,
+                       mouse ? L"마우스 항목을 고르고 기능을 선택하세요. "
+                               L"확인/적용을 눌러야 적용됩니다."
+                             : L"Ctrl+O 파일 열기는 고정입니다. 화면 클릭 "
+                               L"기본값은 없음이라 일시정지되지 않습니다.");
+}
 struct SettingsBuilder {
     HWND hwnd;
     HINSTANCE inst;
@@ -15716,7 +15939,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             }
             g_ctl.rate = combo(1, L"기본 배속:", y, rates, rateSel, SID_RATE);
             y += 40;
-            g_ctl.resume = check(1, L"이어보기 (파일마다 멈춘 위치 기억)",
+            g_ctl.resume = check(1, L"영상 이전 실행 위치 기억 (음악은 항상 처음부터)",
                                  y, g_set.resumePos, SID_RESUME);
             y += 32;
             g_ctl.repeat = combo(1, L"반복 재생:", y,
@@ -15740,8 +15963,9 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 {L"음악과 영상 둘 다", L"음악만", L"영상만"},
                 g_set.folderDropMedia, SID_FOLDER_MEDIA);
             y += 44;
-            note(1, L"이어보기 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
-                    L"파일은 처음부터 재생됩니다. 폴더 드롭 동작은 "
+            note(1, L"영상 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
+                    L"파일은 처음부터 재생됩니다. 음악 파일은 이 설정과 "
+                    L"무관하게 항상 처음부터 재생됩니다. 폴더 드롭 동작은 "
                     L"우클릭 메뉴의 폴더를 재생목록에 등록에도 "
                     L"적용됩니다.", y, 52);
         }
@@ -15944,11 +16168,15 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             int y = 44;
             g_ctl.captionToggle = check(5, L"크롬 실시간 자막 켜기", y,
                                         g_set.captionOn, SID_CAPTION_TOGGLE);
-            y += 28;
+            y += 26;
             g_ctl.translateToggle = check(5, L"실시간 번역 켜기", y,
                                           g_set.translateOn,
                                           SID_TRANSLATE_TOGGLE);
-            y += 32;
+            y += 30;
+            g_ctl.captionStartMode = combo(5, L"크롬 번역 시작 상태:", y,
+                {L"끄기", L"켜기", L"이전 상태 유지"},
+                g_set.captionStartMode, SID_CAPTION_START_MODE);
+            y += 34;
             std::vector<const wchar_t*> langs;
             int capSel = 0, trSel = 0;
             for (int i = 0; i < kLangCount; i++) {
@@ -15960,25 +16188,26 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             }
             g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, langs, capSel,
                                       SID_CAPTION_LANG);
-            y += 32;
+            y += 30;
             g_ctl.translateLang = combo(5, L"크롬 자막 번역 대상:", y, langs,
                                         trSel, SID_TRANSLATE_LANG);
-            y += 34;
+            y += 30;
             g_setCaption = button(5, L"크롬 자막 설정 열기", IX, y, 220,
                                   SID_CAPTION);
-            y += 36;
+            y += 32;
             note(5, L"언어를 바꾸면 크롬 설정을 실제로 바꿉니다. 처음 쓰는 "
                     L"언어는 크롬이 언어 팩을 내려받는 동안 자막이 늦게 "
                     L"나올 수 있습니다. 메인 바 '번역' 버튼과 같은 "
-                    L"켜기/끄기입니다.", y, 36);
-            y += 40;
+                    L"켜기/끄기입니다. 시작 상태 끄기면 실행 시 크롬을 "
+                    L"띄우지 않습니다.", y, 36);
+            y += 36;
             // 음성인식 자막 생성 (whisper.cpp, stage 5)
             note(5, L"영상 자막 추출: 아래 버튼으로 추출 창을 열면 "
                     L"현재 재생 파일이 선택된 상태로 나옵니다. 파일 "
                     L"처음부터 끝까지 인식하고 음성 언어 기본값은 "
                     L"자동인식입니다 (위 크롬 자막 언어와 별개).",
                  y, 36);
-            y += 44;
+            y += 40;
             {
                 // Downloaded models are marked in the list itself.
                 static std::wstring modelLabels[kWhisperModelCount];
@@ -15999,7 +16228,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                     WhisperModelInfoText(kWhisperModels[modelSel]).c_str(),
                     0, IX, y + 36, IW, 34, 0);
             }
-            y += 70;
+            y += 68;
             {
                 std::vector<const wchar_t*> wlangs;
                 wlangs.push_back(L"자동인식 (기본값)");
@@ -16014,18 +16243,18 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 g_ctl.whisperLang = combo(5, L"추출 음성 언어:", y, wlangs,
                                           langSel, SID_WHISPER_LANG);
             }
-            y += 34;
+            y += 30;
             g_ctl.whisperDevice = combo(5, L"추출 장치:", y,
                 {L"자동 (GPU 있으면 GPU, 없으면 CPU)",
                  L"GPU (실패하면 CPU로 재시도)", L"CPU만"},
                 g_set.whisperDevice == "gpu" ? 1
                     : (g_set.whisperDevice == "cpu" ? 2 : 0),
                 SID_WHISPER_DEVICE);
-            y += 34;
+            y += 30;
             g_ctl.whisperAutoTr = check(
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
                 g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
-            y += 30;
+            y += 28;
             g_ctl.whisperBtn = button(5, L"영상 자막 추출…", IX, y, 320,
                                       SID_WHISPER_GENERATE);
         }
@@ -16111,43 +16340,48 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
         }
         break;
     case 9:
-        // ---- 9 단축키 (v2.0.28: 설정창 안에) ----
+        // ---- 9 단축키 (v2.0.28 설정창 안, v2.0.45 키보드/마우스 구분) ----
         group(9);
         {
             int y = 44;
-            note(9, L"바꿀 항목을 고르고 [키 바꾸기]를 누른 뒤 새 키(A-Z)를 "
-                    L"누르세요. 확인을 눌러야 적용되고, 취소하면 원래 "
-                    L"단축키로 돌아갑니다. F1을 누르면 이 탭이 열립니다.",
+            note(9, L"키보드는 항목을 고르고 [키 바꾸기]를 누른 뒤 새 키를 "
+                    L"누르세요 (Ctrl/Shift/Alt 조합 가능, 중복은 거부). "
+                    L"마우스는 항목을 고르고 아래에서 기능을 고르세요. "
+                    L"확인/적용을 눌러야 적용됩니다.",
                  y, 40);
-            y += 46;
+            y += 44;
+            g_ctl.hotkeySecKb = button(9, L"키보드", IX, y, 140,
+                                       SID_HOTKEY_SEC_KB);
+            g_ctl.hotkeySecMouse = button(9, L"마우스", IX + 152, y, 140,
+                                          SID_HOTKEY_SEC_MOUSE);
+            y += 40;
             g_ctl.hotkeyList = mk(
                 9, L"LISTBOX", L"",
                 WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY |
                     LBS_NOINTEGRALHEIGHT,
-                IX, y, IW, 132, SID_HOTKEY_LIST);
+                IX, y, IW, 196, SID_HOTKEY_LIST);
             {
                 static int tabs[] = {220};
                 SendMessageW(g_ctl.hotkeyList, LB_SETTABSTOPS, 1,
                              (LPARAM)tabs);
             }
             RefreshHotkeyDraftList(g_ctl.hotkeyList);
-            y += 142;
-            button(9, L"키 바꾸기", IX, y, 140, SID_HOTKEY_CHANGE);
+            y += 204;
+            g_ctl.hotkeyChange = button(9, L"키 바꾸기", IX, y, 140,
+                                        SID_HOTKEY_CHANGE);
             button(9, L"기본값으로", IX + 152, y, 140, SID_HOTKEY_RESET);
+            g_ctl.mouseFnLabel = mk(9, L"STATIC", L"마우스 기능:", 0,
+                                    IX + 304, y + 6, 84, 20, 0);
+            g_ctl.mouseFn = mk(9, L"COMBOBOX", L"",
+                               CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                               IX + 392, y, 136, 240, SID_MOUSE_FN);
             y += 40;
             g_ctl.hotkeyStatus = mk(
                 9, L"STATIC",
-                L"Space/방향키/Z/X/Ctrl+U 등은 고정입니다.", 0, IX, y,
-                IW, 22, 0);
-            y += 30;
-            note(9, L"고정 단축키: Space 재생/일시정지 · ←/→ 탐색 · "
-                    L"Shift+←/→ 이전/다음 대사 · ,/. 한 프레임 · "
-                    L"[/] 배속 · PgUp/PgDn 챕터 · Ctrl+1/2/0 구간 반복 · "
-                    L"Z/X 자막 지연 · Shift+Z/X 오디오 지연 · "
-                    L"Enter/F11/더블클릭 전체화면 · Esc 전체화면 끄기 · "
-                    L"Ctrl+O 파일 열기 · Ctrl+U URL 열기 · 마우스 휠 볼륨 · "
-                    L"우클릭 메뉴. 화면 클릭으로는 일시정지되지 않습니다.",
-                 y, 92);
+                L"Ctrl+O 파일 열기는 고정입니다. 화면 클릭 기본값은 "
+                L"없음이라 일시정지되지 않습니다.", 0, IX, y,
+                IW, 36, 0);
+            RefreshHotkeySectionUi();
         }
         break;
     case 10:
@@ -16354,29 +16588,40 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                           L"눌러주세요.");
         return 0;
     }
-    case WM_KEYDOWN: {
-        // 단축키 tab key capture (v2.0.28).
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        // 단축키 tab key capture (v2.0.45: 수식키 조합 포함).
         if (g_hotkeyCapture >= 0) {
+            if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU ||
+                wp == VK_LSHIFT || wp == VK_RSHIFT ||
+                wp == VK_LCONTROL || wp == VK_RCONTROL ||
+                wp == VK_LMENU || wp == VK_RMENU)
+                return 0;  // 수식키만으로는 확정하지 않음
             int action = g_hotkeyCapture;
             g_hotkeyCapture = -1;
             if (wp == VK_ESCAPE) {
                 if (g_ctl.hotkeyStatus)
                     SetWindowTextW(g_ctl.hotkeyStatus,
                                    L"키 바꾸기를 취소했습니다");
-            } else if (TrySetHotkeyValue(g_hotkeyDraft, action,
-                                         (int)wp)) {
-                RefreshHotkeyDraftList(g_ctl.hotkeyList);
-                if (g_ctl.hotkeyStatus)
-                    SetWindowTextW(
-                        g_ctl.hotkeyStatus,
-                        (std::wstring(HotkeyActionName(action)) + L" = " +
-                         std::wstring(1, (wchar_t)wp) +
-                         L" (확인을 눌러야 적용됩니다)")
-                            .c_str());
-            } else if (g_ctl.hotkeyStatus) {
-                SetWindowTextW(g_ctl.hotkeyStatus,
-                               L"쓸 수 없는 키입니다 (중복이거나 고정 키 "
-                               L"Z/X/U)");
+            } else {
+                int packed = (int)wp;
+                if (GetKeyState(VK_SHIFT) & 0x8000) packed |= 0x100;
+                if (GetKeyState(VK_CONTROL) & 0x8000) packed |= 0x200;
+                if (GetKeyState(VK_MENU) & 0x8000) packed |= 0x400;
+                if (TrySetHotkeyValue(g_hotkeyDraft, action, packed)) {
+                    RefreshHotkeyDraftList(g_ctl.hotkeyList);
+                    if (g_ctl.hotkeyStatus)
+                        SetWindowTextW(
+                            g_ctl.hotkeyStatus,
+                            (std::wstring(HotkeyActionName(action)) +
+                             L" = " + HotkeyLabel(packed) +
+                             L" (확인을 눌러야 적용됩니다)")
+                                .c_str());
+                } else if (g_ctl.hotkeyStatus) {
+                    SetWindowTextW(g_ctl.hotkeyStatus,
+                                   L"쓸 수 없는 키입니다 (다른 동작과 "
+                                   L"중복됩니다)");
+                }
             }
             return 0;
         }
@@ -16514,27 +16759,62 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             else
                 SetStatusNote(L"라이선스 파일을 찾을 수 없습니다. 설치 "
                               L"폴더의 LICENSE-mpv.txt를 확인하세요.");
+        } else if (id == SID_HOTKEY_SEC_KB ||
+                   id == SID_HOTKEY_SEC_MOUSE) {
+            g_hotkeySection = id == SID_HOTKEY_SEC_MOUSE ? 1 : 0;
+            g_hotkeyCapture = -1;
+            RefreshHotkeyDraftList(g_ctl.hotkeyList);
+            SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, 0, 0);
+            RefreshHotkeySectionUi();
+        } else if (id == SID_HOTKEY_LIST &&
+                   HIWORD(wp) == LBN_SELCHANGE) {
+            if (g_hotkeySection == 1) RefreshHotkeySectionUi();
+        } else if (id == SID_MOUSE_FN && HIWORD(wp) == CBN_SELCHANGE) {
+            int sel = g_ctl.hotkeyList
+                          ? (int)SendMessageW(g_ctl.hotkeyList,
+                                              LB_GETCURSEL, 0, 0)
+                          : -1;
+            int fn = CtlSel(g_ctl.mouseFn, -1);
+            if (sel >= 0 && sel < kMouseSlotCount && fn >= 0 &&
+                fn < MouseFunctionCount(sel)) {
+                g_mouseDraft[sel] = fn;
+                RefreshHotkeyDraftList(g_ctl.hotkeyList);
+                SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, sel, 0);
+                if (g_ctl.hotkeyStatus)
+                    SetWindowTextW(
+                        g_ctl.hotkeyStatus,
+                        (std::wstring(MouseSlotName(sel)) + L" = " +
+                         MouseFunctionName(sel, fn) +
+                         L" (확인을 눌러야 적용됩니다)")
+                            .c_str());
+            }
         } else if (id == SID_HOTKEY_CHANGE) {
             int sel = g_ctl.hotkeyList
                           ? (int)SendMessageW(g_ctl.hotkeyList,
                                               LB_GETCURSEL, 0, 0)
                           : -1;
-            if (sel >= 0 && sel < 5) {
+            if (g_hotkeySection == 0 && sel >= 0 && sel < kHotkeyCount) {
                 g_hotkeyCapture = sel;
                 if (g_ctl.hotkeyStatus)
                     SetWindowTextW(
                         g_ctl.hotkeyStatus,
                         (std::wstring(HotkeyActionName(sel)) +
-                         L": 새 키를 눌러주세요 (A-Z, Esc 취소)")
+                         L": 새 키를 눌러주세요 (Ctrl/Shift/Alt 조합 "
+                         L"가능, Esc 취소)")
                             .c_str());
-                SetFocus(hwnd);  // next letter key goes to WM_KEYDOWN
+                SetFocus(hwnd);  // next key goes to WM_KEYDOWN
             }
         } else if (id == SID_HOTKEY_RESET) {
-            g_hotkeyDraft[0] = 'M'; g_hotkeyDraft[1] = 'T';
-            g_hotkeyDraft[2] = 'B'; g_hotkeyDraft[3] = 'F';
-            g_hotkeyDraft[4] = 'O';
+            if (g_hotkeySection == 0) {
+                for (int i = 0; i < kHotkeyCount; i++)
+                    g_hotkeyDraft[i] = kHotkeyDefaults[i];
+            } else {
+                for (int i = 0; i < kMouseSlotCount; i++)
+                    g_mouseDraft[i] = kMouseDefaults[i];
+            }
             g_hotkeyCapture = -1;
             RefreshHotkeyDraftList(g_ctl.hotkeyList);
+            RefreshHotkeySectionUi();
             if (g_ctl.hotkeyStatus)
                 SetWindowTextW(g_ctl.hotkeyStatus,
                                L"기본값으로 되돌렸습니다 (확인을 눌러야 "
@@ -16923,7 +17203,7 @@ static bool g_rDown = false;
 static bool HandleRightDragGesture(POINT up) {
     if (!g_rDown) return false;
     g_rDown = false;
-    if (!g_set.mouseGesture) return false;
+    if (g_set.mouseAct[8] == 0) return false;
     int dx = up.x - g_rDownPt.x, dy = up.y - g_rDownPt.y;
     if (std::abs(dx) < 48 && std::abs(dy) < 48) return false;
     if (std::abs(dx) >= std::abs(dy)) {
@@ -16965,6 +17245,42 @@ static POINT VideoMsgScreenPt(HWND hwnd, LPARAM lp) {
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ClientToScreen(hwnd, &pt);
     return pt;
+}
+// 마우스 클릭 기능 실행 (v2.0.45). fn은 MouseFunctionName의 클릭 번호.
+static void ExecuteMouseClickFn(int fn, POINT pt) {
+    switch (fn) {
+    case 1: TogglePlay(); break;
+    case 2: SetFullscreen(!g_fullscreen); break;
+    case 3: ToggleMute(); break;
+    case 4: OpenDialog(); break;
+    case 5: TogglePlaylistWindow(); break;
+    case 6: ToggleChromeCaption(); break;
+    case 7: SeekRel(-g_set.skipSec); break;
+    case 8: SeekRel(g_set.skipSec); break;
+    case 9: ShowContextMenu(pt.x, pt.y); break;
+    case 10: StopPlayback(); break;
+    case 11: AddBookmark(); break;
+    default: break;
+    }
+    RefreshUi();
+}
+// 휠 기능 실행: 1 볼륨, 2 탐색, 3 배속 (방향은 delta 부호).
+static void ExecuteMouseWheel(int slot, int delta) {
+    int fn = g_set.mouseAct[slot];
+    if (fn == 1) {
+        g_set.volume = std::clamp(g_set.volume + (delta > 0 ? 0.05 : -0.05),
+                                  0.0, 1.0);
+        if (g_set.volume > 0) g_set.muted = false;
+        SaveSettings();
+        ApplyVolume();
+    } else if (fn == 2) {
+        SeekRel(delta > 0 ? g_set.skipSec : -g_set.skipSec);
+    } else if (fn == 3) {
+        AdjustRate(delta > 0 ? 0.1 : -0.1);
+    } else {
+        return;
+    }
+    RefreshUi();
 }
 static void VideoPressBegin(HWND hwnd, LPARAM lp, bool dblCandidate) {
     // Clicking the video raises it in front of the subtitle editor
@@ -17011,7 +17327,7 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_dragMoved = true;
                 g_pendingDblClick = false;  // it is a drag, not a dblclick
             }
-            if (g_dragMoved) {
+            if (g_dragMoved && g_set.mouseAct[9] != 0) {
                 SetWindowPos(g_main, nullptr, g_dragWinStart.x + dx,
                              g_dragWinStart.y + dy, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -17038,12 +17354,26 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONUP: {
         bool wasDbl = g_pendingDblClick && !g_dragMoved;
+        bool wasDrag = g_dragMoved;
         g_dragDown = false;
         g_dragMoved = false;
         g_pendingDblClick = false;
         if (GetCapture() == hwnd) ReleaseCapture();
-        if (wasDbl) PostMessageW(g_main, WM_COMMAND, ID_FULL, 0);
+        POINT pt = VideoMsgScreenPt(hwnd, lp);
+        if (wasDbl) ExecuteMouseClickFn(g_set.mouseAct[2], pt);
+        else if (!wasDrag) ExecuteMouseClickFn(g_set.mouseAct[3], pt);
         return 0;
+    }
+    case WM_MBUTTONUP: {
+        POINT pt = VideoMsgScreenPt(hwnd, lp);
+        ExecuteMouseClickFn(g_set.mouseAct[4], pt);
+        return 0;
+    }
+    case WM_XBUTTONUP: {
+        POINT pt = VideoMsgScreenPt(hwnd, lp);
+        int slot = HIWORD(wp) == XBUTTON1 ? 5 : 6;
+        ExecuteMouseClickFn(g_set.mouseAct[slot], pt);
+        return TRUE;
     }
     case WM_CAPTURECHANGED:
         if ((HWND)lp != hwnd) {
@@ -17055,8 +17385,13 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: {
         POINT pt;
         GetCursorPos(&pt);
-        if (!HandleRightDragGesture(pt))
-            PostMessageW(g_main, WM_APP_CONTEXT, 0, MAKELPARAM(pt.x, pt.y));
+        if (!HandleRightDragGesture(pt)) {
+            if (g_set.mouseAct[7] == 9)
+                PostMessageW(g_main, WM_APP_CONTEXT, 0,
+                             MAKELPARAM(pt.x, pt.y));
+            else
+                ExecuteMouseClickFn(g_set.mouseAct[7], pt);
+        }
         return 0;
     }
     case WM_RBUTTONDOWN:
@@ -17550,12 +17885,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        g_set.volume = std::clamp(g_set.volume + (delta > 0 ? 0.05 : -0.05), 0.0, 1.0);
-        if (g_set.volume > 0) g_set.muted = false;
-        SaveSettings();
-        ApplyVolume();
-        RefreshUi();
+        bool ctrl = (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0;
+        ExecuteMouseWheel(ctrl ? 1 : 0, delta);
         return 0;
+    }
+    case WM_MBUTTONUP: {
+        POINT pt; GetCursorPos(&pt);
+        ExecuteMouseClickFn(g_set.mouseAct[4], pt);
+        return 0;
+    }
+    case WM_XBUTTONUP: {
+        POINT pt; GetCursorPos(&pt);
+        ExecuteMouseClickFn(g_set.mouseAct[HIWORD(wp) == XBUTTON1 ? 5 : 6],
+                            pt);
+        return TRUE;
     }
     case WM_ERASEBKGND: {
         RECT rc;
@@ -17809,62 +18152,55 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
-        // Settings/progress windows are modeless (v2.0.18): when the
-        // main window has focus its keys always work.
+        // 키보드 단축키 표 (v2.0.45): 설정 단축키 탭에서 바꾼 값이
+        // 그대로 적용된다. Ctrl+O만 고정.
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (!ctrl && !alt && wp >= 'A' && wp <= 'Z') {
-            // Remappable letter hotkeys (v2.0.23).
-            if ((int)wp == g_set.keyMute) { ToggleMute(); return 0; }
-            if ((int)wp == g_set.keyTop) { ToggleAlwaysOnTop(); return 0; }
-            if ((int)wp == g_set.keyBookmark) { AddBookmark(); return 0; }
-            if ((int)wp == g_set.keyFull) {
-                SetFullscreen(!g_fullscreen);
-                return 0;
-            }
-            if ((int)wp == g_set.keyOpen) { OpenDialog(); return 0; }
+        if (alt && wp == VK_F4) return DefWindowProcW(hwnd, msg, wp, lp);
+        if (ctrl && !alt && wp == 'O') { OpenDialog(); return 0; }
+        int packed = (int)wp | (shift ? 0x100 : 0) | (ctrl ? 0x200 : 0) |
+                     (alt ? 0x400 : 0);
+        int action = -1;
+        for (int i = 0; i < kHotkeyCount; i++)
+            if (g_set.hotkeys[i] == packed) { action = i; break; }
+        // Shift+문자키가 따로 없을 때는 문자 단축키로 처리 (기존 동작).
+        if (action < 0 && shift && !ctrl && !alt && wp >= 'A' && wp <= 'Z') {
+            for (int i = 0; i < kHotkeyCount; i++)
+                if (g_set.hotkeys[i] == (int)wp) { action = i; break; }
         }
-        switch (wp) {
-        case VK_SPACE: TogglePlay(); return 0;
-        case VK_LEFT:
-            if (shift) SubSeekLine(-1); else SeekRel(-g_set.skipSec);
-            return 0;
-        case VK_RIGHT:
-            if (shift) SubSeekLine(1); else SeekRel(g_set.skipSec);
-            return 0;
-        case VK_PRIOR: GoChapterRel(-1); return 0;
-        case VK_NEXT: GoChapterRel(1); return 0;
-        case VK_F1: ShowHotkeys(); return 0;
-        case VK_OEM_4: if (!ctrl && !alt) AdjustRate(-0.1); return 0;  // [
-        case VK_OEM_6: if (!ctrl && !alt) AdjustRate(0.1); return 0;   // ]
-        case VK_OEM_COMMA: if (!ctrl && !alt) FrameStep(-1); return 0;
-        case VK_OEM_PERIOD: if (!ctrl && !alt) FrameStep(1); return 0;
-        case '1': if (ctrl) SetAbPoint(false); return 0;
-        case '2': if (ctrl) SetAbPoint(true); return 0;
-        case '0': if (ctrl) ClearAbLoop(); return 0;
-        case 'Z':
-            if (!ctrl && !alt) {
-                if (shift) AdjustAudioDelay(-100); else AdjustSubDelay(-100);
-            }
-            return 0;
-        case 'X':
-            if (!ctrl && !alt) {
-                if (shift) AdjustAudioDelay(100); else AdjustSubDelay(100);
-            }
-            return 0;
-        case VK_RETURN:
-        case VK_F11: SetFullscreen(!g_fullscreen); return 0;
-        case VK_ESCAPE:
+        switch (action) {
+        case 0: ToggleMute(); break;
+        case 1: ToggleAlwaysOnTop(); break;
+        case 2: AddBookmark(); break;
+        case 3: case 23: case 24:
+            SetFullscreen(!g_fullscreen); break;
+        case 4: OpenDialog(); break;
+        case 5: TogglePlay(); break;
+        case 6: SeekRel(-g_set.skipSec); break;
+        case 7: SeekRel(g_set.skipSec); break;
+        case 8: SubSeekLine(-1); break;
+        case 9: SubSeekLine(1); break;
+        case 10: FrameStep(-1); break;
+        case 11: FrameStep(1); break;
+        case 12: AdjustRate(-0.1); break;
+        case 13: AdjustRate(0.1); break;
+        case 14: GoChapterRel(-1); break;
+        case 15: GoChapterRel(1); break;
+        case 16: SetAbPoint(false); break;
+        case 17: SetAbPoint(true); break;
+        case 18: ClearAbLoop(); break;
+        case 19: AdjustSubDelay(-100); break;
+        case 20: AdjustSubDelay(100); break;
+        case 21: AdjustAudioDelay(-100); break;
+        case 22: AdjustAudioDelay(100); break;
+        case 25:
             if (g_fullscreen) SetFullscreen(false);
             else if (g_miniMode) ToggleMiniMode();
-            return 0;
-        case 'U':
-            if (ctrl && !alt) OpenUrlDialog();
-            return 0;
-        case 'O':  // Ctrl+O always opens (plain letter is remappable)
-            if (ctrl && !alt) OpenDialog();
-            return 0;
+            break;
+        case 26: ShowHotkeys(); break;
+        case 27: OpenUrlDialog(); break;
+        default: break;
         }
         return 0;
     }
@@ -17875,7 +18211,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: {
         POINT pt;
         GetCursorPos(&pt);
-        if (!HandleRightDragGesture(pt)) ShowContextMenu(pt.x, pt.y);
+        if (!HandleRightDragGesture(pt))
+            ExecuteMouseClickFn(g_set.mouseAct[7], pt);
         return 0;
     }
     case WM_DROPFILES: {
@@ -18018,7 +18355,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.44", std::wstring(kAppVersion) == L"2.0.44",
+    all &= check("version is 2.0.45", std::wstring(kAppVersion) == L"2.0.45",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18044,6 +18381,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.subTranslateSource = "ja";
         g_set.subFileFormat = "srt";
         g_set.translateOn = false; g_set.captionLang = "ja-JP";
+        g_set.captionStartMode = 2; g_set.captionPrevOn = true;
         g_set.translateLang = "en";
         g_set.theme = "blue"; g_set.iconSet = "fluent";
         g_set.barAutoHide = false; g_set.alwaysOnTop = true;
@@ -18090,6 +18428,8 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.subFileFormat == "srt" &&
                      Settings().subFileFormat == "smi" &&
                      !g_set.translateOn && g_set.captionLang == "ja-JP" &&
+                     g_set.captionStartMode == 2 && g_set.captionPrevOn &&
+                     Settings().captionStartMode == 0 &&
                      g_set.translateLang == "en" && g_set.theme == "blue" &&
                      g_themeIndex == ThemeIndexFromName("blue") &&
                      g_set.iconSet == "fluent" &&
@@ -18896,7 +19236,41 @@ static int RunSelfTest(const std::wstring& file) {
                          std::string::npos &&
                      SanitizeLangCode("ko';evil", "ko-KR") == "ko-KR");
         // repeat / recent / resume / audio detection logic
+        // 재생 위치 기억 규칙 (v2.0.45): 기본 꺼짐, 음악은 설정과
+        // 무관하게 미저장·미적용, 영상은 켰을 때만 이어재생.
+        {
+            g_set = Settings();
+            bool defOff = !g_set.resumePos;
+            StoreResumePos(L"D:\\tmp\\v.mkv", 100, 600);
+            bool offNoStore = ResumeStartPos(L"D:\\tmp\\v.mkv") == 0 &&
+                              g_set.resume.empty();
+            g_set.resumePos = true;
+            StoreResumePos(L"D:\\tmp\\v.mkv", 100, 600);
+            bool videoOn = std::fabs(ResumeStartPos(L"D:\\tmp\\v.mkv") - 100) < 0.01;
+            StoreResumePos(L"D:\\tmp\\m.mp3", 100, 600);
+            bool musicNoStore = ResumeStartPos(L"D:\\tmp\\m.mp3") == 0 &&
+                                SavedResumePos(L"D:\\tmp\\m.mp3") == 0;
+            g_set.resume.push_back(ResumeEntry{L"D:\\tmp\\m.mp3", 100, 600});
+            bool musicOldIgnored = ResumeStartPos(L"D:\\tmp\\m.mp3") == 0 &&
+                                   SavedResumePos(L"D:\\tmp\\m.mp3") == 0;
+            g_set.resumePos = false;
+            bool videoOffIgnored = ResumeStartPos(L"D:\\tmp\\v.mkv") == 0;
+            all &= check("resume rule music/video (v2.0.45)",
+                         defOff && offNoStore && videoOn && musicNoStore &&
+                         musicOldIgnored && videoOffIgnored);
+        }
+        // 크롬 번역 시작 상태 (v2.0.45): 끄기 기본 / 켜기 / 이전 유지
+        {
+            Settings def;
+            all &= check("caption start mode (v2.0.45)",
+                         def.captionStartMode == 0 &&
+                         !CaptionStartState(0, true) &&
+                         CaptionStartState(1, false) &&
+                         CaptionStartState(2, true) &&
+                         !CaptionStartState(2, false));
+        }
         g_set = Settings();
+        g_set.resumePos = true;  // 아래 기존 resume 로직 검사용
         AddRecentFile(L"D:\\tmp\\a.mkv");
         AddRecentFile(L"D:\\tmp\\b.mkv");
         AddRecentFile(L"D:\\tmp\\a.mkv");
@@ -21981,13 +22355,27 @@ static int RunSelfTest(const std::wstring& file) {
                      urlOk && clipOk && clipSize > 10000 && miniOk, b);
     }
     {
-        int savedMute = g_set.keyMute;
-        bool remapOk = TrySetHotkey(0, 'N') && g_set.keyMute == 'N' &&
-                       !TrySetHotkey(1, 'N') &&   // duplicate rejected
-                       !TrySetHotkey(0, 'Z') &&   // fixed key rejected
-                       !TrySetHotkey(0, '1');     // non-letter rejected
-        g_set.keyMute = savedMute;
-        all &= check("hotkey remap units (v2.0.23)", remapOk, "");
+        int savedMute = g_set.hotkeys[0];
+        bool remapOk = TrySetHotkey(0, 'N') && g_set.hotkeys[0] == 'N' &&
+                       !TrySetHotkey(1, 'N') &&        // duplicate rejected
+                       !TrySetHotkey(0, 'Z') &&        // 자막 지연과 중복
+                       !TrySetHotkey(0, 0x200 | '1') &&  // Ctrl+1 중복
+                       TrySetHotkey(0, VK_F9) &&
+                       HotkeyLabel(0x200 | 0x100 | 'K') == L"Ctrl+Shift+K" &&
+                       HotkeyLabel(VK_SPACE) == L"Space";
+        g_set.hotkeys[0] = savedMute;
+        // 마우스 기본값 (v2.0.45): 휠 볼륨, 더블클릭 전체화면,
+        // 왼쪽 클릭 없음(일시정지 안 됨), 우클릭 메뉴, 제스처 켜짐.
+        Settings defSet;
+        remapOk = remapOk && defSet.mouseAct[0] == 1 &&
+                  defSet.mouseAct[2] == 2 && defSet.mouseAct[3] == 0 &&
+                  defSet.mouseAct[7] == 9 && defSet.mouseAct[8] == 1 &&
+                  defSet.mouseAct[9] == 1 &&
+                  defSet.hotkeys[5] == VK_SPACE &&
+                  defSet.hotkeys[8] == (0x100 | VK_LEFT) &&
+                  MouseFunctionCount(0) == 4 &&
+                  MouseFunctionCount(3) == 12;
+        all &= check("hotkey/mouse remap units (v2.0.45)", remapOk, "");
     }
     {
         // v2.0.28: 단축키 설정은 설정창 단축키 탭 안에 (별도 창 없음).
@@ -22007,7 +22395,7 @@ static int RunSelfTest(const std::wstring& file) {
                          L"단축키" &&
                      g_ctl.hotkeyList &&
                      SendMessageW(g_ctl.hotkeyList, LB_GETCOUNT, 0, 0) ==
-                         5;
+                         kHotkeyCount;
         bool draftOk = false, confirmOk = false, cancelOk = false;
         if (tabOk) {
             SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, 0, 0);
@@ -22027,6 +22415,29 @@ static int RunSelfTest(const std::wstring& file) {
             g_set = Settings();
             LoadSettings();
             confirmOk = confirmOk && g_set.keyMute == 'N';
+            // 마우스 섹션: 목록 10개, 더블클릭 기능을 재생으로 바꿔
+            // 확인하면 저장된다 (v2.0.45).
+            dlg = CreateSettingsWindow(nullptr, kSettingsHotkeyTab,
+                                       false);
+            SendMessageW(dlg, WM_COMMAND, SID_HOTKEY_SEC_MOUSE, 0);
+            bool mouseOk = g_hotkeySection == 1 &&
+                SendMessageW(g_ctl.hotkeyList, LB_GETCOUNT, 0, 0) ==
+                    kMouseSlotCount;
+            SendMessageW(g_ctl.hotkeyList, LB_SETCURSEL, 2, 0);
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_HOTKEY_LIST, LBN_SELCHANGE), 0);
+            SendMessageW(g_ctl.mouseFn, CB_SETCURSEL, 1, 0);
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_MOUSE_FN, CBN_SELCHANGE), 0);
+            mouseOk = mouseOk && g_mouseDraft[2] == 1 &&
+                      g_set.mouseAct[2] == 2;  // draft only
+            SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+            mouseOk = mouseOk && g_set.mouseAct[2] == 1;
+            g_set = Settings();
+            LoadSettings();
+            mouseOk = mouseOk && g_set.mouseAct[2] == 1 &&
+                      g_set.keyMute == 'N';
+            confirmOk = confirmOk && mouseOk;
             // Cancel discards: change to P, 취소, still N.
             dlg = CreateSettingsWindow(nullptr, kSettingsHotkeyTab,
                                        false);
@@ -23270,6 +23681,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     // Never register/unregister on startup; only refresh our own ProgID
     // command path if the user already registered extensions.
     RefreshFileAssocOnStartup();
+    // 크롬 번역 시작 상태 (v2.0.45): 끄기(기본)면 켜져 있던 상태로
+    // 저장돼 있어도 꺼진 채 시작하고 크롬을 띄우지 않는다.
+    g_set.captionOn = CaptionStartState(g_set.captionStartMode,
+                                        g_set.captionPrevOn);
     g_rate = g_set.defaultRate;
 
     // Common Controls v6 (manifest) themed controls everywhere.
