@@ -1650,22 +1650,39 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
 - **검증**: 빌드 오류·경고 0, selftest 72개 PASS. 목록창 캡처(12px,
   행 26, 시간 우측 정렬, 긴 이름 말줄임), 빈 영역 픽셀(다크
   27,30,36 → 라이트 243,245,248 추종), 음악 1100×720→736×253·
-  영상 복원 정확·수동 조절 크기 유지 확인. 툴팁 실측은 건너뜀
-  (아래 사고 참조). 버튼 글자 없음은 캡처 확인.
-- **⚠️ 툴팁 검증 하니스 사고 (2026-12-22 01:19)**: 다른 프로세스
-  소유의 `tooltips_class32` 창에 포인터를 담은 `TTM_ENUMTOOLSW`/
-  `TTM_GETTEXTW`를 SendMessage로 보내면, 받는 프로세스가 자기
-  주소 공간에서 남의 포인터를 역참조해 comctl32에서 크래시한다.
-  실제로 Explorer.EXE(01:19:53), EasyPlayer, KakaoTalk 등이 같은
-  comctl32 오프셋(0xd3c63)으로 연쇄 크래시했고, Tailscale GUI
-  클라이언트까지 죽으면서 무인 모드가 꺼져 있어 Tailscale이 스스로
-  연결을 끊었다(01:19:57 `client disconnected ... disconnecting
-  Tailscale`, WantRunning=false). PC는 켜진 채 밤새 돌았고 SSH만
-  끊긴 상태였다. **규칙: 다른 프로세스 창에 포인터 구조체 메시지를
-  보내지 말 것. 툴팁 검증은 VirtualAllocEx로 대상 프로세스에
-  메모리를 잡거나 UI Automation으로 할 것.** 재발 방지로 PC
+  영상 복원 정확·수동 조절 크기 유지 확인. 버튼 글자 없음은 캡처
+  확인. 툴팁 실측은 사고 뒤 안전한 방식(아래)으로 완료: 버튼 14개
+  툴팁을 읽어 배속 `재생 속도 1x`, CC `내장 자막 켜짐 (CC)`, 번역
+  `크롬 자막 꺼짐`(검증 시 captionOn=0) 등 상태 표시 확인.
+- **⚠️ 툴팁 검증 하니스 사고 (2026-12-22 01:19)와 정확한 규칙**:
+  사고 하니스(`tooltip39.ps1`)는 두 가지가 겹쳐 잘못됐다.
+  (1) `TTM_ENUMTOOLSW`(0x043A)/`TTM_GETTEXTW`(0x0438)는 `TOOLINFO*`를
+  받는 프로세스가 자기 주소 공간에서 역참조하는 메시지라, 하니스
+  (PowerShell) 프로세스의 포인터를 그대로 보내면 받는 쪽이 남의
+  포인터를 읽어 comctl32 접근 위반으로 크래시한다. 포인터 구조체
+  메시지는 같은 프로세스 안에서만 그 포인터가 유효하다.
+  (2) 대상을 EasyPlayer로 한정하지 않고 `EnumWindows`로 시스템 전체
+  `tooltips_class32` 창에 무차별 전송했다(`ti.hwnd` 필터는 메시지를
+  이미 보낸 뒤라 무의미). 그래서 Explorer.EXE(01:19:53), EasyPlayer,
+  KakaoTalk 등이 같은 comctl32 오프셋(0xd3c63)으로 연쇄 크래시했고,
+  Tailscale GUI 클라이언트까지 죽으면서 무인 모드가 꺼져 있어
+  Tailscale이 스스로 연결을 끊었다(01:19:57 `client disconnected ...
+  disconnecting Tailscale`, WantRunning=false). PC는 켜진 채 밤새
+  돌았고 SSH만 끊긴 상태였다. 참고로 앞선 `harness2.ps1`은 메시지
+  번호가 틀려(0x0414=`TTM_SETTIPTEXTCOLOR`, 0x0415=`TTM_GETDELAYTIME`)
+  포인터를 역참조하지 않아 무해했지만 툴팁 텍스트도 못 읽었다.
+  **규칙 (방식 전체 금지가 아니라 조건부 허용)**: 포인터 구조체
+  메시지를 외부 하니스에서 쓸 때는 버퍼를 대상 프로세스 메모리에
+  할당(`VirtualAllocEx` + `WriteProcessMemory`/`ReadProcessMemory`)하고,
+  대상 PID 소유 창에만 보낼 것(`GetWindowThreadProcessId` 필터).
+  시스템 전체 창을 열거해 무차별 전송하는 것은 금지. 대안은 UI
+  Automation이나 앱 자체 selftest(같은 프로세스 열거). 안전한 리더는
+  `tools/read_tooltips.ps1`(대상 PID 인자)로 저장소에 두었고, 더미
+  앱(툴팁 2개)과 EasyPlayer v2.0.39(버튼 툴팁 14개, 세션 0 실행,
+  settings 백업·해시 복원) 양쪽에서 대상 프로세스가 살아 있는 채로
+  텍스트를 읽는 것까지 실증했다(2026-12-22). 재발 방지로 PC
   Tailscale 무인 모드(`tailscale set --unattended=true`,
-  ForceDaemon=true)를 켰다.
+  ForceDaemon=true)도 켰다.
 - 배포: Setup.exe 106,775,039B + Setup.zip 105,802,735B(dist 2개만),
   programs 수동 배포(EasyPlayer만), 카드 v2.0.39·versions.json
   해시/크기 일치, 라이브 200·크기 일치, 구 v2.0.38 서버 파일 삭제.
