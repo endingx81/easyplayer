@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -68,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.38";
+static const wchar_t* kAppVersion = L"2.0.39";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -636,6 +638,22 @@ static COLORREF MixColor(COLORREF a, COLORREF b, double t) {
 }
 static COLORREF SliderRestColor(const ThemePalette& t) {
     return MixColor(t.barBg, t.barText, 0.42);
+}
+// v2.0.39 (user: "영상없이 열었는데 영상자리에 색을 스킨색으로"):
+// the empty video area (no file / music) is the skin bar color, not
+// black, and mpv's own background (letterbox / idle surface) follows
+// the skin too so the area never shows a black rectangle that
+// clashes with the bar under it.
+static std::string SkinBackgroundHex(const ThemePalette& t) {
+    char b[16];
+    snprintf(b, sizeof b, "#%02X%02X%02X", GetRValue(t.barBg),
+             GetGValue(t.barBg), GetBValue(t.barBg));
+    return b;
+}
+static void ApplySkinBackgroundToMpv() {
+    if (!g_mpv.h) return;
+    g_mpv.SetProp("background", "color");
+    g_mpv.SetProp("background-color", SkinBackgroundHex(Theme()));
 }
 // Main/playlist caption follows the skin (v2.0.29).
 static void ApplyThemeChrome(HWND hwnd) {
@@ -2317,6 +2335,7 @@ static void ServeAudio(SOCKET s, double start) {
 #define WM_APP_BATCH (WM_APP + 10)        // batch subtitle translation progress/done
 #define WM_APP_CLIP_DONE (WM_APP + 12)    // A-B clip save done (note string)
 #define WM_APP_RESTORE_OVERLAY_HIDE (WM_APP + 13)  // v2.0.33 restore overlay
+#define WM_APP_PLAYLIST_DUR (WM_APP + 14)  // v2.0.39 playlist duration probed
 
 // ---- modeless progress windows (v2.0.18) ----
 // BUG (user 2026-12-21 "추출중에 다른거 조작이 안되면 안되지", still
@@ -5317,6 +5336,7 @@ static long long g_captionRestartDueMs = 0;
 static bool MpvMuted() { return false; }
 static bool EnsureChromeForCaptions();  // defined in the caption section
 static void RefreshPlaylistUi();  // fwd
+static void AdjustWindowForMedia(bool music);  // fwd (v2.0.39)
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
 static void SetStatusNote(const std::wstring& note);  // fwd (menus)
@@ -5402,6 +5422,7 @@ static void ApplyMpvSettings() {
     // 오디오 지연 (네이티브 소리; 크롬 쪽은 ChromePosFor/동기화가 맞춤)
     snprintf(b, sizeof b, "%.3f", g_set.audioDelayMs / 1000.0);
     g_mpv.SetProp("audio-delay", b);
+    ApplySkinBackgroundToMpv();  // empty/letterbox area = skin color
     // 오디오 출력장치 (only re-set when the effective device
     // actually changes, so file loads do not restart the AO).
     ApplyAudioDevice();
@@ -5781,6 +5802,10 @@ static void LoadFileAt(int index) {
         }
         g_mpv.SetProp("pause", "no");
     }
+    // Music needs no video area: shrink now (video restores the
+    // pre-music size). Audio-only files with a video extension are
+    // caught by RefreshUi once the track list is known.
+    AdjustWindowForMedia(IsAudioFile(path));
     g_captionRestartDueMs = 0;  // this load supersedes a pending reload
     g_lastCorrectionMs = NowMs();
     g_pendingSubApply = true;
@@ -6675,6 +6700,8 @@ static int BarH() { return DpiScale(BAR_H, g_dpi); }
 static HFONT g_font = nullptr;
 static HFONT g_fontSemi = nullptr;   // bar text buttons / time
 static HFONT g_fontSmall = nullptr;  // status line
+static HFONT g_fontList = nullptr;      // playlist rows (v2.0.39: 12px, was 14)
+static HFONT g_fontListSemi = nullptr;  // playlist current row
 static HFONT g_iconFont = nullptr;
 static int g_barDividerX[2] = {-1, -1};  // group dividers (Layout)
 
@@ -6683,6 +6710,88 @@ static void TogglePlaylistWindow();     // fwd
 static void DockPlaylistToMain();       // fwd
 static HWND g_playlistWnd = nullptr;
 static bool g_playlistWasOpen = false;
+
+// v2.0.39 (user: "음악 재생 시 창크기를 줄여줘"): music shrinks the
+// window to a small bar+label size; video restores the exact rect
+// from before the shrink. A size the user picks by hand while in
+// music mode is never overridden: another music file does not
+// re-shrink it, and switching to video leaves the user's size
+// alone. Maximized/fullscreen windows are never resized.
+static bool g_musicWinActive = false;
+static bool g_musicWinUserSized = false;
+static RECT g_preMusicRect{};
+static RECT g_musicTargetRect{};
+enum class MusicWinAction { None, Shrink, Restore, ClearOnly };
+static MusicWinAction MusicWindowDecision(bool music, bool active,
+                                          bool userSized, bool zoomedOrFs) {
+    if (music) {
+        if (active || zoomedOrFs) return MusicWinAction::None;
+        return MusicWinAction::Shrink;
+    }
+    if (!active) return MusicWinAction::None;
+    if (zoomedOrFs || userSized) return MusicWinAction::ClearOnly;
+    return MusicWinAction::Restore;
+}
+static void AdjustWindowForMedia(bool music) {
+    if (!g_main || !IsWindow(g_main)) return;
+    bool zoomedOrFs = g_fullscreen || IsZoomed(g_main) || IsIconic(g_main);
+    MusicWinAction act = MusicWindowDecision(music, g_musicWinActive,
+                                             g_musicWinUserSized, zoomedOrFs);
+    if (act == MusicWinAction::None) return;
+    if (act == MusicWinAction::ClearOnly) {
+        g_musicWinActive = false;
+        g_musicWinUserSized = false;
+        return;
+    }
+    if (act == MusicWinAction::Shrink) {
+        GetWindowRect(g_main, &g_preMusicRect);
+        // Client 720 x (120 label area + bar) at 96 DPI: wide enough
+        // for the whole icon bar + volume, no video area wasted.
+        RECT rc{0, 0, DpiScale(720, g_dpi),
+                DpiScale(120, g_dpi) + BarH()};
+        DWORD style = (DWORD)GetWindowLongPtrW(g_main, GWL_STYLE);
+        DWORD exStyle = (DWORD)GetWindowLongPtrW(g_main, GWL_EXSTYLE);
+        using AdjustFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        static AdjustFn fn = []() -> AdjustFn {
+            HMODULE u = GetModuleHandleW(L"user32.dll");
+            return u ? (AdjustFn)GetProcAddress(
+                           u, "AdjustWindowRectExForDpi")
+                     : nullptr;
+        }();
+        if (fn) fn(&rc, style, FALSE, exStyle, (UINT)g_dpi);
+        else AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+        int w = std::min<int>(rc.right - rc.left,
+                              g_preMusicRect.right - g_preMusicRect.left);
+        int h = std::min<int>(rc.bottom - rc.top,
+                              g_preMusicRect.bottom - g_preMusicRect.top);
+        int x = g_preMusicRect.left, y = g_preMusicRect.top;
+        HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (GetMonitorInfoW(mon, &mi)) {
+            x = std::clamp(x, (int)mi.rcWork.left,
+                           std::max((int)mi.rcWork.left,
+                                    (int)mi.rcWork.right - w));
+            y = std::clamp(y, (int)mi.rcWork.top,
+                           std::max((int)mi.rcWork.top,
+                                    (int)mi.rcWork.bottom - h));
+        }
+        g_musicWinActive = true;  // before SetWindowPos: WM_GETMINMAXINFO
+        g_musicWinUserSized = false;
+        g_musicTargetRect = RECT{x, y, x + w, y + h};
+        SetWindowPos(g_main, nullptr, x, y, w, h,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {  // Restore
+        g_musicWinActive = false;
+        g_musicWinUserSized = false;
+        SetWindowPos(g_main, nullptr, g_preMusicRect.left,
+                     g_preMusicRect.top,
+                     g_preMusicRect.right - g_preMusicRect.left,
+                     g_preMusicRect.bottom - g_preMusicRect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g_playlistWnd && IsWindowVisible(g_playlistWnd))
+        DockPlaylistToMain();
+}
 
 
 // Cached theme brushes for WM_CTLCOLOR* (recreated when theme changes).
@@ -6714,6 +6823,10 @@ static void ApplyTheme(int index) {
     if (want == g_themeIndex) return;
     g_themeIndex = want;
     g_themeApplies++;
+    ApplySkinBackgroundToMpv();  // empty video area follows the skin
+    if (g_video)
+        RedrawWindow(g_video, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
     if (g_main) ApplyThemeChrome(g_main);
     if (g_playlistWnd) ApplyThemeChrome(g_playlistWnd);
     if (g_main) {
@@ -7462,18 +7575,22 @@ static void Layout() {
     g_barDividerX[0] = -1;
     // right group, anchored to the right edge:
     // speed, audio, CC (embedded subs), playlist, mute, volume(88px),
-    // update?, chrome caption toggle, fullscreen, settings
+    // update?, chrome caption toggle, fullscreen, settings.
+    // v2.0.39 (user: remove the state text on menu buttons): every
+    // button is icon-only at the same 38px width; on/off and the
+    // speed value live in the accent color + tooltip, not in text
+    // drawn on the button.
     bool upd = UpdateButtonVisible();
-    int rightW = S(68 + 6 + 38 + 6 + 64 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
-                   (upd ? 38 + 6 : 0) + 64 + 6 + 38 + 6 + 38);
+    int rightW = S(38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
+                   (upd ? 38 + 6 : 0) + 38 + 6 + 38 + 6 + 38);
     int rx = std::max(x + S(16), w - S(12) - rightW);
     auto rbtn = [&](HWND c, int cw) {
         mv(c, rx, by, S(cw), bh);
         rx += S(cw) + S(6);
     };
-    rbtn(g_btnSpeed, 68);
+    rbtn(g_btnSpeed, 38);
     rbtn(GetDlgItem(g_main, ID_AUDIO), 38);
-    rbtn(g_btnCc, 64);
+    rbtn(g_btnCc, 38);
     rbtn(GetDlgItem(g_main, ID_PLAYLIST), 38);
     g_barDividerX[1] = rx - S(3);
     rbtn(g_btnMute, 34);
@@ -7483,13 +7600,13 @@ static void Layout() {
         mv(g_btnUpdate, rx, by, S(38), bh);
         if (upd) rx += S(38) + S(6);
     }
-    rbtn(g_btnCaption, 64);
+    rbtn(g_btnCaption, 38);
     rbtn(GetDlgItem(g_main, ID_FULL), 38);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 38);
     if (g_status) mv(g_status, S(14), S(74), std::max(S(50), w - S(28)), S(16));
     if (g_musicLabel)
         moves.push_back({g_musicLabel, S(40),
-                         std::max(0, videoH - S(64)),
+                         std::max(0, (videoH - S(52)) / 2),
                          std::max(S(50), w - S(80)), S(52)});
     // Drop moves that would not change anything (v2.0.37).
     // Layout runs on menu open, bar show/hide, update-button
@@ -13628,6 +13745,184 @@ static bool g_playlistRefreshing = false;
 static const int PLAYLIST_W = 280;  // at 96 DPI
 static int PlaylistW() { return DpiScale(PLAYLIST_W, g_dpi); }
 
+// v2.0.39 (user: "목록창 폰트가 너무커.. 오른쪽 끝에 재생시간이
+// 나오게 해줘"): playlist rows get their own smaller type (12px at
+// 96 DPI, row 26 -- the main bar stays 14px) and every row shows the
+// file length right-aligned at the row's right edge. The name gets
+// the remaining width and ellipsizes before the time column, so a
+// long name can never run under the time.
+static const int kPlaylistFontPx = 12;   // at 96 DPI (was g_font 14)
+static const int kPlaylistRowH = 26;     // at 96 DPI (was 32)
+static std::wstring PlaylistDurationText(double sec) {
+    if (sec <= 0 || !std::isfinite(sec)) return L"--:--";
+    return Utf8ToWide(FmtTime(sec));
+}
+// Duration cache keyed by path: >0 known, -1 probed-but-unknown
+// (missing file / no Duration in the container / URL), absent = not
+// probed yet. Keyed by path (not index) so sort/remove/reload keep
+// the values already read.
+static std::mutex g_plDurMu;
+static std::map<std::wstring, double> g_plDurCache;
+static std::deque<std::wstring> g_plDurQueue;
+static std::map<std::wstring, bool> g_plDurQueued;
+static std::condition_variable g_plDurCv;
+static bool g_plDurWorkersStarted = false;
+// One file's length via the bundled ffmpeg header listing (same
+// parse as ProbeDurationSec, shorter timeout: a playlist row must
+// not sit on a hung network file for a minute).
+static double ProbePlaylistDurationSec(const std::wstring& path) {
+    if (path.empty() || IsUrlPath(path) || !FileExists(path)) return -1;
+    std::string listing;
+    RunFfmpeg(L"-i " + QuoteArg(path), 15000, &listing);
+    size_t pos = listing.find("Duration: ");
+    if (pos == std::string::npos) return -1;
+    int h = 0, m = 0;
+    double sec = 0;
+    if (sscanf_s(listing.c_str() + pos + 10, "%d:%d:%lf", &h, &m, &sec) != 3)
+        return -1;
+    double total = h * 3600 + m * 60 + sec;
+    return total > 0 ? total : -1;
+}
+static void PlaylistDurationWorker() {
+    for (;;) {
+        std::wstring path;
+        {
+            std::unique_lock<std::mutex> lk(g_plDurMu);
+            g_plDurCv.wait_for(lk, std::chrono::milliseconds(500), [] {
+                return !g_plDurQueue.empty() || !g_running;
+            });
+            if (!g_running) return;
+            if (g_plDurQueue.empty()) continue;
+            path = g_plDurQueue.front();
+            g_plDurQueue.pop_front();
+        }
+        double dur = ProbePlaylistDurationSec(path);
+        {
+            std::lock_guard<std::mutex> lk(g_plDurMu);
+            g_plDurCache[path] = dur;
+            g_plDurQueued.erase(path);
+        }
+        // Repaint on the UI thread; the window is only hidden (not
+        // destroyed) while the player runs, and IsWindow guards exit.
+        if (g_playlistWnd && IsWindow(g_playlistWnd))
+            PostMessageW(g_playlistWnd, WM_APP_PLAYLIST_DUR, 0, 0);
+    }
+}
+// Queue every not-yet-probed playlist file for background probing.
+// Only called while the playlist window is visible, so loading a big
+// folder with the list closed spawns no ffmpeg processes at all;
+// opening the list fills the times in progressively (4 workers)
+// without blocking the open.
+static void QueuePlaylistDurations() {
+    if (!g_playlistWnd || !IsWindowVisible(g_playlistWnd)) return;
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lk(g_plDurMu);
+        for (auto& path : g_playlist) {
+            if (g_plDurCache.count(path) || g_plDurQueued.count(path))
+                continue;
+            g_plDurQueued[path] = true;
+            g_plDurQueue.push_back(path);
+            added = true;
+        }
+        if (added && !g_plDurWorkersStarted) {
+            g_plDurWorkersStarted = true;
+            for (int i = 0; i < 4; i++)
+                std::thread(PlaylistDurationWorker).detach();
+        }
+    }
+    if (added) g_plDurCv.notify_all();
+}
+// Length to show for a row. The playing file trusts mpv (exact, and
+// the only source for URLs); everything else uses the probe cache.
+static double PlaylistRowDuration(int index) {
+    if (index < 0 || index >= (int)g_playlist.size()) return 0;
+    if (index == g_playIndex) {
+        double dur = g_mpv.GetDouble("duration", 0);
+        if (dur > 0) {
+            std::lock_guard<std::mutex> lk(g_plDurMu);
+            g_plDurCache[g_playlist[index]] = dur;
+            return dur;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_plDurMu);
+    auto it = g_plDurCache.find(g_playlist[index]);
+    return it == g_plDurCache.end() ? 0 : it->second;
+}
+// One playlist row: selection pill, play marker for the current
+// file, name (ellipsized into the space left of the time column),
+// length right-aligned at the right edge. Shared by WM_DRAWITEM and
+// the selftest capture so what is tested is what ships. Returns the
+// name rect actually used (selftest checks it never reaches the
+// time column).
+static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
+                             const std::wstring& label,
+                             const std::wstring& durText, bool sel,
+                             bool current, bool focused,
+                             const ThemePalette& t, int dpi, HFONT font,
+                             HFONT fontSemi) {
+    HBRUSH bg = CreateSolidBrush(t.listBg);
+    FillRect(dc, &rcItem, bg);
+    DeleteObject(bg);
+    RECT pill = rcItem;
+    InflateRect(&pill, -DpiScale(2, dpi), -DpiScale(2, dpi));
+    if (sel) {
+        HBRUSH sb = CreateSolidBrush(t.listSelBg);
+        HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+        HBRUSH ob = (HBRUSH)SelectObject(dc, sb);
+        RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
+                  DpiScale(8, dpi), DpiScale(8, dpi));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(sb);
+    }
+    if (current) {
+        RECT marker{pill.left + DpiScale(2, dpi), pill.top,
+                    pill.left + DpiScale(22, dpi), pill.bottom};
+        DrawBarIcon(dc, marker, ICON_PLAY, sel ? t.listSelText : t.accent,
+                    dpi, sel ? t.listSelBg : t.listBg);
+    }
+    SetBkMode(dc, TRANSPARENT);
+    // Reserve a uniform time column (at least "0:00:00" wide) so the
+    // name's ellipsis boundary lines up down the list; a 10h+ file
+    // widens its own column instead of overflowing.
+    SelectObject(dc, current && fontSemi ? fontSemi : font);
+    SIZE durSize{}, colSize{};
+    GetTextExtentPoint32W(dc, durText.c_str(), (int)durText.size(), &durSize);
+    GetTextExtentPoint32W(dc, L"0:00:00", 7, &colSize);
+    int timeW = std::max((int)durSize.cx, (int)colSize.cx);
+    RECT timeRc = pill;
+    timeRc.right -= DpiScale(8, dpi);
+    timeRc.left = timeRc.right - timeW;
+    timeRc.top += 1;
+    RECT nameRc = pill;
+    nameRc.left += DpiScale(24, dpi);
+    nameRc.right = timeRc.left - DpiScale(8, dpi);
+    if (nameRc.right < nameRc.left) nameRc.right = nameRc.left;
+    nameRc.top += 1;
+    SetTextColor(dc, sel ? t.listSelText : t.listText);
+    DrawTextW(dc, label.c_str(), -1, &nameRc,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                  DT_NOPREFIX);
+    // Time is secondary: muted against the row background (selected
+    // rows keep enough contrast on the selection pill).
+    SetTextColor(dc, sel ? MixColor(t.listSelBg, t.listSelText, 0.82)
+                         : MixColor(t.listBg, t.listText, 0.62));
+    DrawTextW(dc, durText.c_str(), -1, &timeRc,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (focused && !sel) {
+        LOGBRUSH lb{BS_SOLID, t.accent, 0};
+        HPEN ring = ExtCreatePen(PS_SOLID | PS_GEOMETRIC, 2, &lb, 0, nullptr);
+        HPEN op = (HPEN)SelectObject(dc, ring);
+        HBRUSH ob = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
+                  DpiScale(8, dpi), DpiScale(8, dpi));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(ring);
+    }
+    return nameRc;
+}
 static void RefreshPlaylistUi() {
     if (!g_playlistList) return;
     g_playlistRefreshing = true;
@@ -13639,6 +13934,7 @@ static void RefreshPlaylistUi() {
     if (g_playIndex >= 0)
         SendMessageW(g_playlistList, LB_SETCURSEL, g_playIndex, 0);
     g_playlistRefreshing = false;
+    QueuePlaylistDurations();  // no-op while the list is hidden
 }
 static void DockPlaylistToMain() {
     if (!g_playlistWnd || !g_main || g_fullscreen) return;
@@ -13674,7 +13970,7 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             0, 0, 100, 100, hwnd, (HMENU)1, inst, nullptr);
         ApplyThemeChrome(hwnd);
-        if (g_font) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
+        if (g_fontList) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_fontList, TRUE);
         DragAcceptFiles(hwnd, TRUE);
         RefreshPlaylistUi();
         return 0;
@@ -13701,70 +13997,47 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_MEASUREITEM: {
         auto* mis = (MEASUREITEMSTRUCT*)lp;
-        if (mis->CtlID == 1) { mis->itemHeight = (UINT)DpiScale(32, g_dpi); return TRUE; }
+        if (mis->CtlID == 1) { mis->itemHeight = (UINT)DpiScale(kPlaylistRowH, g_dpi); return TRUE; }
         return FALSE;
     }
     case WM_DRAWITEM: {
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlID != 1) return FALSE;
-        const ThemePalette& t = Theme();
-        bool sel = (dis->itemState & ODS_SELECTED) != 0;
-        // v2.0.29: rounded selection pill inset from the row, drawn
-        // play marker for the current track, no dotted focus rect.
-        HBRUSH bg = CreateSolidBrush(t.listBg);
-        FillRect(dis->hDC, &dis->rcItem, bg);
-        DeleteObject(bg);
-        if (dis->itemID == (UINT)-1) return TRUE;
-        RECT pill = dis->rcItem;
-        InflateRect(&pill, -DpiScale(2, g_dpi), -DpiScale(2, g_dpi));
-        if (sel) {
-            HBRUSH sb = CreateSolidBrush(t.listSelBg);
-            HPEN op = (HPEN)SelectObject(dis->hDC,
-                                         GetStockObject(NULL_PEN));
-            HBRUSH ob = (HBRUSH)SelectObject(dis->hDC, sb);
-            RoundRect(dis->hDC, pill.left, pill.top, pill.right,
-                      pill.bottom, DpiScale(8, g_dpi),
-                      DpiScale(8, g_dpi));
-            SelectObject(dis->hDC, ob);
-            SelectObject(dis->hDC, op);
-            DeleteObject(sb);
+        if (dis->itemID == (UINT)-1) {
+            HBRUSH bg = CreateSolidBrush(Theme().listBg);
+            FillRect(dis->hDC, &dis->rcItem, bg);
+            DeleteObject(bg);
+            return TRUE;
         }
-        bool current = (int)dis->itemID == g_playIndex;
-        if (current) {
-            RECT marker{pill.left + DpiScale(4, g_dpi), pill.top,
-                        pill.left + DpiScale(24, g_dpi), pill.bottom};
-            DrawBarIcon(dis->hDC, marker, ICON_PLAY,
-                        sel ? t.listSelText : t.accent, g_dpi,
-                        sel ? t.listSelBg : t.listBg);
+        int index = (int)dis->itemID;
+        std::wstring label;
+        if (index >= 0 && index < (int)g_playlist.size()) {
+            label = BaseName(g_playlist[index]);
+        } else {
+            wchar_t buf[512] = {};
+            SendMessageW(g_playlistList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
+            label = buf;
         }
-        wchar_t buf[512] = {};
-        SendMessageW(g_playlistList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
-        SetBkMode(dis->hDC, TRANSPARENT);
-        SetTextColor(dis->hDC, sel ? t.listSelText : t.listText);
-        if (current && g_fontSemi) SelectObject(dis->hDC, g_fontSemi);
-        else if (g_font) SelectObject(dis->hDC, g_font);
-        RECT tr = pill;
-        tr.left += DpiScale(28, g_dpi);
-        tr.right -= DpiScale(8, g_dpi);
-        tr.top += 1;
-        DrawTextW(dis->hDC, buf, -1, &tr,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                      DT_NOPREFIX);
-        if ((dis->itemState & ODS_FOCUS) && !sel) {
-            LOGBRUSH lb{BS_SOLID, t.accent, 0};
-            HPEN ring = ExtCreatePen(PS_SOLID | PS_GEOMETRIC, 2, &lb, 0,
-                                     nullptr);
-            HPEN op = (HPEN)SelectObject(dis->hDC, ring);
-            HBRUSH ob = (HBRUSH)SelectObject(
-                dis->hDC, GetStockObject(NULL_BRUSH));
-            RoundRect(dis->hDC, pill.left, pill.top, pill.right,
-                      pill.bottom, DpiScale(8, g_dpi),
-                      DpiScale(8, g_dpi));
-            SelectObject(dis->hDC, ob);
-            SelectObject(dis->hDC, op);
-            DeleteObject(ring);
-        }
+        DrawPlaylistItem(dis->hDC, dis->rcItem, label,
+                         PlaylistDurationText(PlaylistRowDuration(index)),
+                         (dis->itemState & ODS_SELECTED) != 0,
+                         index == g_playIndex,
+                         (dis->itemState & ODS_FOCUS) != 0, Theme(), g_dpi,
+                         g_fontList ? g_fontList : g_font,
+                         g_fontListSemi ? g_fontListSemi : g_fontSemi);
         return TRUE;
+    }
+    case WM_APP_PLAYLIST_DUR:
+        // A background probe landed; repaint the rows (times fill in
+        // progressively). No LB rebuild, so selection/scroll stay put.
+        if (g_playlistList) InvalidateRect(g_playlistList, nullptr, FALSE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        // Keep the name + time column usable when shrunk by hand.
+        auto* mmi = (MINMAXINFO*)lp;
+        mmi->ptMinTrackSize.x = DpiScale(220, g_dpi);
+        mmi->ptMinTrackSize.y = DpiScale(160, g_dpi);
+        return 0;
     }
     case WM_MOVING: {
         // Magnetic snap to the main window's left/right edge (28px).
@@ -15415,6 +15688,21 @@ static void RefreshUi() {
         std::string t = FmtTime(pos) + " / " + FmtTime(dur);
         SetTextIfChanged(g_time, Utf8ToWide(t).c_str());
     }
+    {
+        // Playlist current-row length comes from mpv; repaint the
+        // list once when it first becomes known / the track changes
+        // (v2.0.39), not on every 500ms tick.
+        static int lastPlIndex = -2;
+        static int lastPlDur = -1;
+        int durSec = dur > 0 ? (int)dur : 0;
+        if (g_playlistWnd && IsWindowVisible(g_playlistWnd) &&
+            (g_playIndex != lastPlIndex || durSec != lastPlDur)) {
+            lastPlIndex = g_playIndex;
+            lastPlDur = durSec;
+            if (g_playlistList)
+                InvalidateRect(g_playlistList, nullptr, FALSE);
+        }
+    }
     if (g_seek && !g_seekDragging && dur > 0) {
         long want = (long)(pos / dur * 1000.0);
         if (SendMessageW(g_seek, TBM_GETPOS, 0, 0) != want)
@@ -15460,6 +15748,34 @@ static void RefreshUi() {
             s += L" / " + g_statusNote;
         SetTextIfChanged(g_status, s.c_str());
     }
+    {
+        // Button state text moved to tooltips (v2.0.39): speed value
+        // and CC/caption on-off are readable on hover, while the
+        // buttons themselves are icon + accent only. Update only on
+        // change so the tooltip never flickers under the cursor.
+        static std::wstring lastSpeedTip, lastCcTip, lastCapTip;
+        auto updTip = [](HWND ctl, const std::wstring& tip,
+                         std::wstring& last) {
+            if (!g_tooltip || !ctl || tip == last) return;
+            last = tip;
+            TOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = g_main;
+            ti.uId = (UINT_PTR)ctl;
+            ti.lpszText = (LPWSTR)tip.c_str();
+            SendMessageW(g_tooltip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+        };
+        wchar_t sb[64];
+        swprintf(sb, 64, L"재생 속도 %.2gx", g_rate);
+        updTip(g_btnSpeed, sb, lastSpeedTip);
+        updTip(g_btnCc,
+               g_set.ccOn ? L"내장 자막 켜짐 (CC)" : L"내장 자막 꺼짐 (CC)",
+               lastCcTip);
+        updTip(g_btnCaption,
+               g_set.captionOn ? L"크롬 자막 켜짐" : L"크롬 자막 꺼짐",
+               lastCapTip);
+    }
     if (g_musicLabel) {
         std::wstring file;
         bool hasFile;
@@ -15490,6 +15806,10 @@ static void RefreshUi() {
         }
         bool vis = IsWindowVisible(g_musicLabel) != FALSE;
         if (vis != music) ShowWindow(g_musicLabel, music ? SW_SHOW : SW_HIDE);
+        // Shrink for music / restore for video (also catches
+        // audio-only files with a video extension once tracks are
+        // known). No-op in steady state and after a manual resize.
+        AdjustWindowForMedia(music);
     }
     {
         // Layout moves every control; only needed when the update
@@ -15864,6 +16184,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_font = MakeUiFont(g_dpi, 14, FW_NORMAL);
         g_fontSemi = MakeUiFont(g_dpi, 14, FW_SEMIBOLD);
         g_fontSmall = MakeUiFont(g_dpi, 13, FW_NORMAL);
+        g_fontList = MakeUiFont(g_dpi, kPlaylistFontPx, FW_NORMAL);
+        g_fontListSemi = MakeUiFont(g_dpi, kPlaylistFontPx, FW_SEMIBOLD);
         g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH, L"Segoe UI Symbol");
@@ -15871,8 +16193,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DisableDwmTransitions(hwnd);  // maximize/restore fit at once
         g_video = CreateWindowExW(0, L"STATIC", L"",
                                   WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
-                                      WS_CLIPSIBLINGS | SS_BLACKRECT |
-                                      SS_NOTIFY,
+                                      WS_CLIPSIBLINGS | SS_NOTIFY,
                                   0, 0, 100, 100, hwnd, nullptr, inst, nullptr);
         EnsureBarBgClass(inst);
         g_barBg = CreateWindowExW(0, L"EasyPlayerBarBg", L"",
@@ -15953,9 +16274,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_dpi = HIWORD(wp) ? HIWORD(wp) : 96;
         HFONT oldFont = g_font, oldIcon = g_iconFont;
         HFONT oldSemi = g_fontSemi, oldSmall = g_fontSmall;
+        HFONT oldList = g_fontList, oldListSemi = g_fontListSemi;
         g_font = MakeUiFont(g_dpi, 14, FW_NORMAL);
         g_fontSemi = MakeUiFont(g_dpi, 14, FW_SEMIBOLD);
         g_fontSmall = MakeUiFont(g_dpi, 13, FW_NORMAL);
+        g_fontList = MakeUiFont(g_dpi, kPlaylistFontPx, FW_NORMAL);
+        g_fontListSemi = MakeUiFont(g_dpi, kPlaylistFontPx, FW_SEMIBOLD);
         g_iconFont = CreateFontW(-DpiScale(16, g_dpi), 0, 0, 0, FW_NORMAL,
                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -15978,8 +16302,15 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         if (g_musicLabel)
             SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
-        if (g_playlistList)
-            SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_font, TRUE);
+        if (g_playlistList) {
+            SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_fontList, TRUE);
+            // Owner-draw-fixed rows keep the height from creation;
+            // rescale it with the new DPI (v2.0.39).
+            SendMessageW(g_playlistList, LB_SETITEMHEIGHT, 0,
+                         DpiScale(kPlaylistRowH, g_dpi));
+        }
+        if (oldList) DeleteObject(oldList);
+        if (oldListSemi) DeleteObject(oldListSemi);
         if (oldFont) DeleteObject(oldFont);
         if (oldIcon) DeleteObject(oldIcon);
         if (oldSemi) DeleteObject(oldSemi);
@@ -16023,8 +16354,29 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mmi = (MINMAXINFO*)lp;
-        mmi->ptMinTrackSize.x = 900;
-        mmi->ptMinTrackSize.y = 540;
+        if (g_musicWinActive) {
+            // Small music window (v2.0.39): still wide enough for
+            // the whole icon bar + volume slider.
+            mmi->ptMinTrackSize.x = DpiScale(676, g_dpi);
+            mmi->ptMinTrackSize.y = DpiScale(200, g_dpi);
+        } else {
+            mmi->ptMinTrackSize.x = 900;
+            mmi->ptMinTrackSize.y = 540;
+        }
+        return 0;
+    }
+    case WM_EXITSIZEMOVE: {
+        // A hand-picked size in music mode is the user's: mark it so
+        // AdjustWindowForMedia never re-shrinks or restores over it.
+        if (g_musicWinActive && !g_fullscreen && !IsZoomed(hwnd)) {
+            RECT rc;
+            GetWindowRect(hwnd, &rc);
+            if (rc.right - rc.left !=
+                    g_musicTargetRect.right - g_musicTargetRect.left ||
+                rc.bottom - rc.top !=
+                    g_musicTargetRect.bottom - g_musicTargetRect.top)
+                g_musicWinUserSized = true;
+        }
         return 0;
     }
     case WM_TIMER: {
@@ -16087,7 +16439,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
-        FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        // Empty area is skin-colored (v2.0.39), never black; the
+        // video child covers this while a video is playing.
+        FillRect((HDC)wp, &rc, BarBrush());
         if (BarShown()) {
             RECT bar = rc;
             bar.top = std::max(0L, rc.bottom - BarH());
@@ -16157,11 +16511,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_SETTINGS: icon = ICON_SETTINGS; break;
         default: break;
         }
-        // Icon-only buttons carry an accessibility label as window
-        // text; only speed/CC/번역 draw icon + label.
-        if (icon != ICON_NONE && icon != ICON_SPEED &&
-            icon != ICON_CC && icon != ICON_TRANSLATE)
-            text[0] = L'\0';
+        // Icon only (v2.0.39, user: no state text on menu buttons):
+        // window text stays as the accessibility label / play-state
+        // marker, on/off shows as accent color, values in tooltips.
+        if (icon != ICON_NONE) text[0] = L'\0';
         HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
         DrawBarButton(dis->hDC, dis->rcItem, icon, text, accent,
                       mutedToggle,
@@ -16551,7 +16904,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.38", std::wstring(kAppVersion) == L"2.0.38",
+    all &= check("version is 2.0.39", std::wstring(kAppVersion) == L"2.0.39",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -16781,12 +17134,12 @@ static int RunSelfTest(const std::wstring& file) {
                               {ICON_PLAY, L"", 44, false, false},
                               {ICON_BACK, L"", 38, false, false},
                               {ICON_FWD, L"", 38, false, false}};
-                Btn right[] = {{ICON_SPEED, L"1.0x", 68, false, false},
+                Btn right[] = {{ICON_SPEED, L"", 38, false, false},
                                {ICON_AUDIO, L"", 38, false, false},
-                               {ICON_CC, L"CC", 64, true, false},
+                               {ICON_CC, L"", 38, true, false},
                                {ICON_PLAYLIST, L"", 38, false, false},
                                {ICON_SPEAKER, L"", 34, false, false},
-                               {ICON_TRANSLATE, L"번역", 64, true, false},
+                               {ICON_TRANSLATE, L"", 38, true, false},
                                {ICON_FULL, L"", 38, false, false},
                                {ICON_SETTINGS, L"", 38, false, false}};
                 int x = 12;
@@ -16797,8 +17150,8 @@ static int RunSelfTest(const std::wstring& file) {
                                   false, false, t, 96, semi);
                     x += b.w + 6;
                 }
-                int rightW = 68 + 6 + 38 + 6 + 64 + 6 + 38 + 6 + 34 +
-                             6 + 88 + 6 + 64 + 6 + 38 + 6 + 38;
+                int rightW = 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 +
+                             6 + 88 + 6 + 38 + 6 + 38 + 6 + 38;
                 int rx = W - 12 - rightW;
                 for (size_t i = 0; i < sizeof(right) / sizeof(right[0]);
                      i++) {
@@ -16909,6 +17262,174 @@ static int RunSelfTest(const std::wstring& file) {
                            std::abs((minX + maxX) / 2 - 46) <= 3 &&
                            std::abs((minY + maxY) / 2 - 36) <= 3;
                 SelectObject(dc, old);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+            }
+            // v2.0.39 playlist rows: smaller font, length at the
+            // right edge, long names ellipsize before the time.
+            {
+                HFONT listFont = MakeUiFont(96, kPlaylistFontPx, FW_NORMAL);
+                HFONT listSemi = MakeUiFont(96, kPlaylistFontPx, FW_SEMIBOLD);
+                const int W = PLAYLIST_W, H = kPlaylistRowH * 5;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ oldBmp = SelectObject(dc, bmp);
+                const ThemePalette& t = kThemes[0];
+                struct Row { const wchar_t* name; double dur; bool sel;
+                             bool cur; };
+                Row rows[] = {
+                    {L"ep1.mkv", 3725, true, true},
+                    {L"아주 긴 파일 이름 테스트 시즌1 에피소드 12 최종본 "
+                     L"리마스터 1080p.mkv", 754, false, false},
+                    {L"길이 모르는 파일.mkv", 0, false, false},
+                    {L"선택된 긴 파일 이름 역시 말줄임 되어야 합니다 "
+                     L"추가 텍스트.mkv", 7384, true, false},
+                    {L"짧은 클립.mp4", 7, false, false},
+                };
+                RECT nameRcs[5]{};
+                for (int i = 0; i < 5; i++) {
+                    RECT r{0, i * kPlaylistRowH, W, (i + 1) * kPlaylistRowH};
+                    nameRcs[i] = DrawPlaylistItem(
+                        dc, r, rows[i].name,
+                        PlaylistDurationText(rows[i].dur), rows[i].sel,
+                        rows[i].cur, false, t, 96, listFont, listSemi);
+                }
+                auto px = [&](int x, int y) {
+                    unsigned char* b =
+                        (unsigned char*)bits + ((size_t)y * W + x) * 4;
+                    return RGB(b[2], b[1], b[0]);
+                };
+                bool plOk = kPlaylistFontPx < 14 && kPlaylistRowH < 32 &&
+                            PlaylistDurationText(3725) == L"1:02:05" &&
+                            PlaylistDurationText(754) == L"12:34" &&
+                            PlaylistDurationText(7) == L"0:07" &&
+                            PlaylistDurationText(0) == L"--:--" &&
+                            PlaylistDurationText(-1) == L"--:--";
+                int maxX[5] = {-1, -1, -1, -1, -1};
+                for (int i = 0; i < 5; i++) {
+                    COLORREF rowBg = rows[i].sel ? t.listSelBg : t.listBg;
+                    for (int y = i * kPlaylistRowH + 3;
+                         y < (i + 1) * kPlaylistRowH - 3; y++)
+                        for (int x = 200; x < W; x++)
+                            if (px(x, y) != rowBg && px(x, y) != t.listBg)
+                                maxX[i] = std::max(maxX[i], x);
+                    // time ink reaches the right edge (pill right-8)
+                    // on every row, whatever the name length
+                    plOk = plOk && maxX[i] >= W - 18 && maxX[i] <= W - 8;
+                    // name rect stops before the time column
+                    plOk = plOk && nameRcs[i].right < W - 40;
+                }
+                // long-name row: the gap between name rect and time
+                // column stays clean (ellipsis, no run-under)
+                for (int y = kPlaylistRowH + 3; y < 2 * kPlaylistRowH - 3; y++)
+                    for (int x = nameRcs[1].right + 1;
+                         x < nameRcs[1].right + 8; x++)
+                        if (px(x, y) != t.listBg) plOk = false;
+                // list font really is smaller than the bar font
+                TEXTMETRICW tmList{}, tmBar{};
+                SelectObject(dc, listFont);
+                GetTextMetricsW(dc, &tmList);
+                SelectObject(dc, font);
+                GetTextMetricsW(dc, &tmBar);
+                plOk = plOk && tmList.tmHeight < tmBar.tmHeight;
+                // probe: real file > 0, missing/URL unknown
+                double probed = file.empty()
+                                    ? 1
+                                    : ProbePlaylistDurationSec(file);
+                plOk = plOk && probed > 0 &&
+                       ProbePlaylistDurationSec(
+                           L"D:\\tmp\\easyplayer_no_such_file.mkv") < 0 &&
+                       ProbePlaylistDurationSec(
+                           L"https://example.com/a.mp4") < 0;
+                bool cap = writeBmp(
+                    L"D:\\tmp\\easyplayer_playlist_v2039.bmp", bits, W, H);
+                char pd[160];
+                snprintf(pd, sizeof pd,
+                         "fontPx=%d rowH=%d maxX=%d,%d,%d,%d,%d "
+                         "nameRight=%d probed=%.1f cap=%d",
+                         kPlaylistFontPx, kPlaylistRowH, maxX[0], maxX[1],
+                         maxX[2], maxX[3], maxX[4], nameRcs[1].right,
+                         probed, cap ? 1 : 0);
+                all &= check("playlist smaller font + right-edge length "
+                             "(v2.0.39)",
+                             plOk && cap, pd);
+                SelectObject(dc, oldBmp);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                DeleteObject(listFont);
+                DeleteObject(listSemi);
+            }
+            // v2.0.39: icon-only buttons (on/off = accent, no state
+            // text), skin-colored empty area, music window decision.
+            {
+                const int W = 38 * 3 + 12, H = 36;
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = W;
+                bi.bmiHeader.biHeight = -H;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                void* bits = nullptr;
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS,
+                                               &bits, nullptr, 0);
+                HGDIOBJ oldBmp = SelectObject(dc, bmp);
+                const ThemePalette& t = kThemes[0];
+                RECT rOn{0, 0, 38, 36}, rOff{44, 0, 82, 36},
+                    rSpeed{88, 0, 126, 36};
+                DrawBarButton(dc, rOn, ICON_TRANSLATE, L"", true, false,
+                              false, false, false, false, t, 96, semi);
+                DrawBarButton(dc, rOff, ICON_TRANSLATE, L"", false, true,
+                              false, false, false, false, t, 96, semi);
+                DrawBarButton(dc, rSpeed, ICON_SPEED, L"", false, false,
+                              false, false, false, false, t, 96, semi);
+                auto px = [&](int x, int y) {
+                    unsigned char* b =
+                        (unsigned char*)bits + ((size_t)y * W + x) * 4;
+                    return RGB(b[2], b[1], b[0]);
+                };
+                // pill corners carry the state color: accent when on,
+                // muted toggle fill when off, plain bar for speed
+                bool btnOk = px(4, 4) == t.accent &&
+                             px(48, 4) == t.toggleOffBg &&
+                             px(92, 4) == t.barBg &&
+                             px(4, 4) != px(48, 4);
+                bool skinOk = SkinBackgroundHex(kThemes[0]) == "#1B1E24" &&
+                              SkinBackgroundHex(kThemes[1]) == "#F3F5F8";
+                using A = MusicWinAction;
+                bool musicOk =
+                    MusicWindowDecision(true, false, false, false) ==
+                        A::Shrink &&
+                    MusicWindowDecision(true, true, false, false) ==
+                        A::None &&
+                    MusicWindowDecision(true, true, true, false) ==
+                        A::None &&
+                    MusicWindowDecision(true, false, false, true) ==
+                        A::None &&
+                    MusicWindowDecision(false, true, false, false) ==
+                        A::Restore &&
+                    MusicWindowDecision(false, true, true, false) ==
+                        A::ClearOnly &&
+                    MusicWindowDecision(false, true, false, true) ==
+                        A::ClearOnly &&
+                    MusicWindowDecision(false, false, false, false) ==
+                        A::None;
+                char bd[128];
+                snprintf(bd, sizeof bd, "on=%06X off=%06X skin=%s",
+                         (unsigned)px(4, 4), (unsigned)px(48, 4),
+                         SkinBackgroundHex(kThemes[0]).c_str());
+                all &= check("icon-only buttons + skin empty area + "
+                             "music window decision (v2.0.39)",
+                             btnOk && skinOk && musicOk, bd);
+                SelectObject(dc, oldBmp);
                 DeleteObject(bmp);
                 DeleteDC(dc);
             }
@@ -17735,6 +18256,16 @@ static int RunSelfTest(const std::wstring& file) {
     all &= check("libmpv load", g_mpv.LoadDll(err), WideToUtf8(err));
     if (g_mpv.dll) {
         all &= check("mpv init (vo=null)", g_mpv.Init(nullptr, true, err), WideToUtf8(err));
+    }
+    if (g_mpv.h) {
+        ApplySkinBackgroundToMpv();
+        std::string bgMode = g_mpv.GetString("background");
+        std::string bgColor = g_mpv.GetString("background-color");
+        all &= check("mpv background = skin color (v2.0.39)",
+                     bgColor == SkinBackgroundHex(Theme()) ||
+                         bgColor == "#FF" + SkinBackgroundHex(Theme()).substr(1),
+                     "mode=" + bgMode + " color=" + bgColor +
+                         " want=" + SkinBackgroundHex(Theme()));
     }
     if (g_mpv.h) {
         g_set.aspectMode = 1; g_set.rotation = 90;
