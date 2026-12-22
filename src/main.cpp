@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.43";
+static const wchar_t* kAppVersion = L"2.0.44";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -2160,7 +2160,6 @@ struct PlNode {
     bool isFolder = false;
     std::wstring path;   // folder path, or file path
     int depth = 0;
-    bool collapsed = false;  // folder rows only
     int fileIndex = -1;      // file rows: index into g_playlist
 };
 static std::vector<PlNode> g_plNodes;
@@ -2188,20 +2187,13 @@ static bool PlaylistNodesConsistent() {
     }
     return files == (int)g_playlist.size();
 }
-// Node indices visible with collapsed folders hiding their subtree.
+// Every node is a visible row: folders are always shown expanded
+// (v2.0.44, user: "폴더 축소 확장 기능은 없애줘" -- the v2.0.43
+// collapse/expand was removed entirely).
 static std::vector<int> VisiblePlaylistNodes(
     const std::vector<PlNode>& nodes) {
     std::vector<int> out;
-    int hideDepth = -1;  // hide nodes deeper than this while >= 0
-    for (size_t i = 0; i < nodes.size(); i++) {
-        if (hideDepth >= 0) {
-            if (nodes[i].depth > hideDepth) continue;
-            hideDepth = -1;
-        }
-        out.push_back((int)i);
-        if (nodes[i].isFolder && nodes[i].collapsed)
-            hideDepth = nodes[i].depth;
-    }
+    for (size_t i = 0; i < nodes.size(); i++) out.push_back((int)i);
     return out;
 }
 // File indices under a node: itself for a file row, every descendant
@@ -2224,7 +2216,7 @@ static std::vector<int> NodeDescendantFiles(
 }
 // Drop deleted files from the tree, renumber the survivors with
 // oldToNew (old file index -> new, -1 = deleted), and prune folder
-// rows left with no files under them. Collapsed state survives.
+// rows left with no files under them.
 static std::vector<PlNode> PrunePlaylistNodes(
     const std::vector<PlNode>& nodes,
     const std::vector<int>& oldToNew) {
@@ -6185,14 +6177,22 @@ static size_t AppendPlaylistTree(const std::vector<std::wstring>& files,
 // Put collected folder files into the playlist per the folder-drop
 // action setting (0 append only / 1 append+play first added /
 // 2 replace+play). Shared by folder drop and the menu picker.
+// appendOnly (v2.0.44, user: "실행창과 목록창에 파일 추가할때
+// 다르게 동작하게 해줘"): entries that start from the playlist
+// window only add to the list -- whatever is playing keeps
+// playing ("목록에 파일 추가하면 실행중인건 그냥 두고 목록이
+// 추가되어야지"); the setting governs the main window only.
 static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
                                const std::vector<PlNode>& nodes,
-                               const std::wstring& what) {
+                               const std::wstring& what,
+                               bool appendOnly = false) {
     if (files.empty()) {
         SetStatusNote(what + L": 재생할 미디어 파일이 없습니다");
         return;
     }
-    int action = std::clamp(g_set.folderDropAction, 0, 2);
+    int action = appendOnly
+                     ? 0
+                     : std::clamp(g_set.folderDropAction, 0, 2);
     if (action == 2) {
         ReplacePlaylistTree(files, nodes);
         LoadFileAt(0);
@@ -6209,11 +6209,49 @@ static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
                   (action == 0 ? L"재생목록에 추가"
                                : L"재생목록에 등록하고 재생"));
 }
-// Drop entry (main + playlist windows): plain files replace the
-// playlist and play at once (existing behavior); when a folder is
-// among the dropped paths the folder settings decide.
-static void HandleDroppedPaths(const std::vector<std::wstring>& paths) {
+// Drop entry, split by window (v2.0.44, user): on the main
+// (실행) window plain files replace the playlist and play at once
+// and a folder follows the folder settings, as before; on the
+// playlist (목록) window everything only joins the list -- the
+// playing file keeps playing and nothing starts by itself, even
+// when nothing is playing yet (double-click/Enter starts it).
+static void HandleDroppedPaths(const std::vector<std::wstring>& paths,
+                               bool playlistOnly = false) {
     if (paths.empty()) return;
+    if (playlistOnly) {
+        if (paths.size() == 1 && IsPlaylistFile(paths[0])) {
+            auto list = ParsePlaylistFile(paths[0]);
+            if (list.empty()) {
+                SetStatusNote(
+                    L"재생목록 파일에 재생할 파일이 없습니다: " +
+                    BaseName(paths[0]));
+                return;
+            }
+            std::vector<PlNode> nodes;
+            for (auto& f : list) {
+                PlNode n;
+                n.path = f;
+                nodes.push_back(n);
+            }
+            AppendPlaylistTree(list, nodes);
+            RefreshPlaylistUi(g_playIndex >= 0 ? -2 : 0);
+            SetStatusNote(L"재생목록에 " +
+                          std::to_wstring(list.size()) + L"개 추가");
+            return;
+        }
+        std::vector<PlNode> nodes;
+        std::vector<std::wstring> files;
+        ExpandDroppedPathsTree(paths, nullptr, nodes, files);
+        if (files.empty()) {
+            SetStatusNote(L"재생할 미디어 파일이 없습니다");
+            return;
+        }
+        AppendPlaylistTree(files, nodes);
+        RefreshPlaylistUi(g_playIndex >= 0 ? -2 : 0);
+        SetStatusNote(L"재생목록에 " + std::to_wstring(files.size()) +
+                      L"개 추가");
+        return;
+    }
     if (paths.size() == 1 && IsPlaylistFile(paths[0])) {
         // handled by LoadFiles below
     } else {
@@ -7033,7 +7071,6 @@ enum {
     ID_MENU_SORT_ASC, ID_MENU_SORT_DESC, ID_MENU_SHUFFLE,
     ID_MENU_ALWAYS_TOP, ID_MENU_WINSIZE_100, ID_MENU_WINSIZE_50,
     ID_MENU_WINSIZE_FIT, ID_PL_PLAY, ID_PL_REMOVE, ID_PL_EXPLORER,
-    ID_PL_TOGGLE,
     ID_MENU_FOLDER_TO_PLAYLIST,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
@@ -12990,11 +13027,12 @@ static void OpenFolderDialog(bool recursive = false) {
 // 폴더를 재생목록에 등록 (v2.0.41, user): pick a folder and add it
 // per the folder settings (action / subfolders / music-video),
 // same as dropping the folder onto the player.
-static void OpenFolderToPlaylistDialog() {
+static void OpenFolderToPlaylistDialog(bool appendOnly = false) {
     BROWSEINFOW bi{};
-    bi.hwndOwner = g_main;
-    bi.lpszTitle =
-        L"폴더를 재생목록에 등록 — 동작 방식은 설정 > 재생에서 고릅니다";
+    bi.hwndOwner = appendOnly && g_playlistWnd ? g_playlistWnd : g_main;
+    bi.lpszTitle = appendOnly
+        ? L"폴더를 재생목록에 등록 — 목록에만 추가하고 재생 중인 파일은 그대로 둡니다"
+        : L"폴더를 재생목록에 등록 — 동작 방식은 설정 > 재생에서 고릅니다";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
@@ -13005,7 +13043,7 @@ static void OpenFolderToPlaylistDialog() {
     std::vector<PlNode> nodes;
     std::vector<std::wstring> files;
     ExpandDroppedPathsTree({path}, nullptr, nodes, files);
-    AddFilesToPlaylist(files, nodes, L"폴더 등록");
+    AddFilesToPlaylist(files, nodes, L"폴더 등록", appendOnly);
 }
 
 static void SavePlaylistDialog() {
@@ -13858,7 +13896,7 @@ static HMENU BuildContextMenu() {
     AppendMenuW(m, MF_STRING, ID_MENU_EXIT, L"종료");
     return m;
 }
-static void HandleMenuCommand(int id) {
+static void HandleMenuCommand(int id, bool fromPlaylist = false) {
     if (id >= ID_SPEED_BASE && id < ID_SPEED_BASE + kRateCount) {
         SetRate(kRates[id - ID_SPEED_BASE]);
         if (g_main) RefreshUi();
@@ -14019,7 +14057,9 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_OPEN: OpenDialog(); break;
     case ID_MENU_OPEN_FOLDER: OpenFolderDialog(); break;
     case ID_MENU_OPEN_FOLDER_REC: OpenFolderDialog(true); break;
-    case ID_MENU_FOLDER_TO_PLAYLIST: OpenFolderToPlaylistDialog(); break;
+    case ID_MENU_FOLDER_TO_PLAYLIST:
+        OpenFolderToPlaylistDialog(fromPlaylist);
+        break;
     case ID_MENU_PLAYLIST_SAVE: SavePlaylistDialog(); break;
     case ID_MENU_PLAYLIST_LOAD: LoadPlaylistDialog(); break;
     case ID_MENU_SORT_ASC:
@@ -14299,14 +14339,28 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
         SelectObject(dc, op);
         DeleteObject(sb);
     }
-    if (current) {
+    if (current && !isFolder) {
         RECT marker{pill.left + DpiScale(2, dpi), pill.top,
                     pill.left + DpiScale(22, dpi), pill.bottom};
         DrawBarIcon(dc, marker, ICON_PLAY, sel ? t.listSelText : t.accent,
                     dpi, sel ? t.listSelBg : t.listBg);
     }
     SetBkMode(dc, TRANSPARENT);
-    (void)isFolder;  // folder rows carry the ▸/▾ glyph in the label
+    // Folder rows carry the icon set's folder glyph (v2.0.44,
+    // user: "폴더는 폴더 아이콘이 보여야 폴더인줄 알지") -- the
+    // same official folder-open glyph the open button uses, so it
+    // follows the selected icon set; never hand-drawn. It sits in
+    // the indent slot before the name, accent-colored while a file
+    // under it is playing (folder rows get no play marker/bold).
+    if (isFolder) {
+        int iconX = pill.left + DpiScale(24, dpi) + indentPx;
+        RECT iconRc{iconX, pill.top, iconX + DpiScale(18, dpi),
+                    pill.bottom};
+        DrawBarIcon(dc, iconRc, ICON_OPEN,
+                    sel ? t.listSelText
+                        : (current ? t.accent : t.listText),
+                    dpi, sel ? t.listSelBg : t.listBg);
+    }
     // Reserve a uniform time column (at least "0:00:00" wide) so the
     // name's ellipsis boundary lines up down the list; a 10h+ file
     // widens its own column instead of overflowing.
@@ -14323,7 +14377,8 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
     timeRc.left = timeRc.right - timeW;
     timeRc.top += 1;
     RECT nameRc = pill;
-    nameRc.left += DpiScale(24, dpi) + indentPx;
+    nameRc.left += DpiScale(24, dpi) + indentPx +
+                   (isFolder ? DpiScale(20, dpi) : 0);
     nameRc.right = timeRc.left - DpiScale(8, dpi);
     if (nameRc.right < nameRc.left) nameRc.right = nameRc.left;
     nameRc.top += 1;
@@ -14351,17 +14406,16 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
     }
     return nameRc;
 }
-// Row label: folder rows show ▾/▸ + folder name; file rows the
-// file name. Indent comes from node depth at draw time.
+// Row label: the folder/file name only -- folder rows are told
+// apart by the folder icon drawn before the name (v2.0.44; the
+// v2.0.43 ▾/▸ collapse glyph is gone with the feature). Indent
+// comes from node depth at draw time.
 static std::wstring PlaylistNodeLabel(const PlNode& n) {
     std::wstring name = BaseName(n.path);
     if (name.empty()) name = n.path;  // drive root "D:\\"
-    if (n.isFolder) return (n.collapsed ? L"▸ " : L"▾ ") + name;
     return name;
 }
-// Visible row index of a file, or of its nearest visible ancestor
-// folder when the file is hidden inside a collapsed folder; -1
-// when there is nothing to select.
+// Visible row index of a file; -1 when there is nothing to select.
 static int PlaylistRowForFile(int fileIndex) {
     if (fileIndex < 0) return -1;
     int nodeIdx = -1;
@@ -14374,20 +14428,11 @@ static int PlaylistRowForFile(int fileIndex) {
     if (nodeIdx < 0) return -1;
     for (size_t r = 0; r < g_plVisible.size(); r++)
         if (g_plVisible[r] == nodeIdx) return (int)r;
-    // Hidden by a collapsed ancestor: select that folder row.
-    int depth = g_plNodes[nodeIdx].depth;
-    for (int i = nodeIdx - 1; i >= 0; i--) {
-        if (g_plNodes[i].depth < depth) {
-            depth = g_plNodes[i].depth;
-            for (size_t r = 0; r < g_plVisible.size(); r++)
-                if (g_plVisible[r] == i) return (int)r;
-        }
-    }
     return -1;
 }
 // selIndex -2 = select the playing file's row; -1 = no selection;
 // >=0 = select that file's row (caret too). selNode >= 0 selects
-// that node row instead (folder collapse keeps its own row).
+// that node row instead.
 // Multi-selection (Shift/Ctrl, v2.0.41) is cleared back to the
 // single row here; callers that must keep a selection position
 // pass it explicitly.
@@ -14437,16 +14482,6 @@ static int PlaylistRowPlayTarget(int row) {
 static void PlayPlaylistRow(int row) {
     int target = PlaylistRowPlayTarget(row);
     if (target >= 0) LoadFileAt(target);
-}
-// Collapse/expand a folder row, keeping it selected.
-static void TogglePlaylistFolderRow(int row) {
-    if (row < 0 || row >= (int)g_plVisible.size()) return;
-    int ni = g_plVisible[row];
-    if (ni < 0 || ni >= (int)g_plNodes.size() ||
-        !g_plNodes[ni].isFolder)
-        return;
-    g_plNodes[ni].collapsed = !g_plNodes[ni].collapsed;
-    RefreshPlaylistUiSel(-1, ni);
 }
 // Pure removal math (selftested): deleting rows, possibly including
 // the playing one. playNext >= 0 means "start playing this new
@@ -14574,10 +14609,12 @@ static void RemovePlaylistIndices(const std::vector<int>& indices) {
 // Playlist list subclass: Delete removes the selection, Enter /
 // double-click plays the caret row, and drops landing on the list
 // (which covers the whole playlist window) forward to the playlist
-// window handler. Selecting a row never plays it (v2.0.43, user:
-// "파일 선택하면 바로 실행하지마 그럼 삭제하기가 불편하자나
-// 더블클릭이나 엔터로 실행해야지") -- plain click, Shift/Ctrl
-// range select and arrow keys only move the selection.
+// window handler. Clicking an unselected row only selects it, so
+// selecting for Del never jumps playback; clicking a row that is
+// already selected plays it (v2.0.44, user: "선택된 항목 클릭하면
+// 실행해, 선택안한 파일 실행할때만 더블클릭"). Shift/Ctrl clicks
+// and arrow keys only move the selection. Folder rows follow the
+// same rule (selected folder click plays its first file).
 static std::map<HWND, WNDPROC> g_subclassed;  // defined here (v2.0.41)
 static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
                                          WPARAM wp, LPARAM lp) {
@@ -14602,58 +14639,46 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
             if (caret >= 0) PlayPlaylistRow(caret);
             return 0;
         }
-        if (wp == VK_LEFT || wp == VK_RIGHT) {
-            // Folder rows collapse/expand with the arrow keys.
-            int caret =
-                (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-            const PlNode* n = PlaylistRowNode(caret);
-            if (n && n->isFolder &&
-                n->collapsed == (wp == VK_RIGHT)) {
-                TogglePlaylistFolderRow(caret);
-                return 0;
-            }
-        }
         break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
         bool multi = (wp & (MK_CONTROL | MK_SHIFT)) != 0;
-        // Clicking a folder row's ▸/▾ glyph toggles it instead of
-        // playing (double-click elsewhere on the folder plays its
-        // first file).
         int hitRow = -1;
-        bool glyphHit = false;
+        bool wasSelected = false;
         {
             LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
             if (HIWORD(hit) == 0) {
                 hitRow = (int)LOWORD(hit);
-                const PlNode* n = PlaylistRowNode(hitRow);
-                if (n && n->isFolder) {
-                    RECT ir{};
-                    SendMessageW(hwnd, LB_GETITEMRECT, hitRow,
-                                 (LPARAM)&ir);
-                    int glyphRight = ir.left + DpiScale(24, g_dpi) +
-                                     DpiScale(14 * n->depth, g_dpi) +
-                                     DpiScale(16, g_dpi);
-                    glyphHit = GET_X_LPARAM(lp) < glyphRight;
-                }
+                wasSelected = SendMessageW(hwnd, LB_GETSEL, hitRow,
+                                           0) > 0;
             }
         }
         LRESULT r = forward();
         SetFocus(hwnd);
-        if (glyphHit && !multi) {
-            if (msg == WM_LBUTTONDOWN)
-                TogglePlaylistFolderRow(hitRow);
-            return r;
-        }
-        if (msg == WM_LBUTTONDBLCLK && !multi) {
-            int caret =
-                (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
-            const PlNode* n = PlaylistRowNode(caret);
-            // File row: play unless already playing (existing).
-            // Folder row: play its first file.
-            if (n && (n->isFolder ||
-                      n->fileIndex != g_playIndex))
-                PlayPlaylistRow(caret);
+        if (!multi && hitRow >= 0 &&
+            (msg == WM_LBUTTONDBLCLK || wasSelected)) {
+            // Double-click plays; a plain click plays only when
+            // the row was already selected before this click
+            // (v2.0.44). The first press of a double-click on an
+            // unselected row only selects, and the DBLCLK message
+            // (not a second DOWN) plays it once. Double-clicking
+            // an already-selected row plays on the first press;
+            // the DBLCLK that follows must not restart it, so the
+            // row/time of the last click-play is remembered.
+            static int lastClickPlayRow = -1;
+            static long long lastClickPlayMs = 0;
+            long long now = NowMs();
+            bool dup = msg == WM_LBUTTONDBLCLK &&
+                       hitRow == lastClickPlayRow &&
+                       now - lastClickPlayMs < 700;
+            const PlNode* n = PlaylistRowNode(hitRow);
+            int target = PlaylistRowPlayTarget(hitRow);
+            if (!dup && n && target >= 0 &&
+                target != g_playIndex) {
+                PlayPlaylistRow(hitRow);
+                lastClickPlayRow = hitRow;
+                lastClickPlayMs = now;
+            }
         }
         return r;
     }
@@ -14856,10 +14881,11 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_COMMAND:
-        // Selection change never plays (v2.0.43, user): click,
-        // Shift/Ctrl select and arrow keys only select, so Del
-        // right after selecting cannot jump playback. Double-click
-        // and Enter play (PlaylistListProc).
+        // Selection change itself never plays: selecting an
+        // unselected row, Shift/Ctrl select and arrow keys only
+        // select, so Del right after selecting cannot jump
+        // playback. Clicking an already-selected row, double-click
+        // and Enter play (PlaylistListProc, v2.0.44).
         return 0;
     case WM_KEYDOWN:
         // Del also works when the playlist window itself (not
@@ -14870,8 +14896,10 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         break;
     case WM_DROPFILES: {
+        // Playlist-window drop: add only, never start playback
+        // (v2.0.44, user).
         auto files = ReadDropFiles((HDROP)wp);
-        if (!files.empty()) HandleDroppedPaths(files);
+        if (!files.empty()) HandleDroppedPaths(files, true);
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -14901,10 +14929,6 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AppendMenuW(m, f, ID_PL_PLAY,
                     selNode && selNode->isFolder ? L"폴더 첫 파일 재생"
                                                  : L"재생");
-        if (selNode && selNode->isFolder)
-            AppendMenuW(m, MF_STRING, ID_PL_TOGGLE,
-                        selNode->collapsed ? L"폴더 펼치기"
-                                           : L"폴더 접기");
         AppendMenuW(m, f, ID_PL_REMOVE,
                     selNode && selNode->isFolder
                         ? L"폴더 전체 목록에서 제거\tDel"
@@ -14930,8 +14954,6 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         DestroyMenu(m);
         if (cmd == ID_PL_PLAY && sel >= 0) {
             PlayPlaylistRow(sel);
-        } else if (cmd == ID_PL_TOGGLE && sel >= 0) {
-            TogglePlaylistFolderRow(sel);
         } else if (cmd == ID_PL_REMOVE && sel >= 0) {
             RemovePlaylistIndices(SelectedPlaylistIndices());
         } else if (cmd == ID_PL_EXPLORER && sel >= 0 && selNode) {
@@ -14945,7 +14967,8 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                               arg.c_str(), nullptr, SW_SHOWNORMAL);
             }
         } else if (cmd) {
-            HandleMenuCommand(cmd);
+            // Entries from the playlist window add only (v2.0.44).
+            HandleMenuCommand(cmd, true);
         }
         return 0;
     }
@@ -17995,7 +18018,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.43", std::wstring(kAppVersion) == L"2.0.43",
+    all &= check("version is 2.0.44", std::wstring(kAppVersion) == L"2.0.44",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18530,8 +18553,9 @@ static int RunSelfTest(const std::wstring& file) {
                 all &= check("folder collect/drop expand + playlist "
                              "removal math (v2.0.41)", foldOk);
             }
-            // v2.0.43: playlist tree rows, collapse, folder delete,
-            // no bold current row, select != play, dock size kept.
+            // v2.0.43 tree/dock/no-bold + v2.0.44: folder icon,
+            // no collapse, selected-row click plays, playlist-
+            // window adds never interrupt playback.
             {
                 std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
                 // fixture from the v2.0.41 block: a.mp3 b.mp4 e.srt
@@ -18551,21 +18575,11 @@ static int RunSelfTest(const std::wstring& file) {
                 bool treeOk =
                     files.size() == 4 &&
                     labelSeq(nodes, VisiblePlaylistNodes(nodes)) ==
-                        L"0:▾ easyplayer_selftest_folder41;"
-                        L"1:▾ sub;2:c.flac;2:d.mkv;1:a.mp3;1:b.mp4;";
-                // collapse root hides everything under it; collapse
-                // sub hides only its files
-                auto collapsedRoot = nodes;
-                collapsedRoot[0].collapsed = true;
+                        L"0:easyplayer_selftest_folder41;"
+                        L"1:sub;2:c.flac;2:d.mkv;1:a.mp3;1:b.mp4;";
+                // no collapse (v2.0.44): every node is a row
                 treeOk = treeOk &&
-                    VisiblePlaylistNodes(collapsedRoot).size() == 1;
-                auto collapsedSub = nodes;
-                collapsedSub[1].collapsed = true;
-                treeOk = treeOk &&
-                    labelSeq(collapsedSub,
-                             VisiblePlaylistNodes(collapsedSub)) ==
-                        L"0:▾ easyplayer_selftest_folder41;"
-                        L"1:▸ sub;1:a.mp3;1:b.mp4;";
+                    VisiblePlaylistNodes(nodes).size() == nodes.size();
                 // non-recursive: root + direct files only
                 std::vector<PlNode> flatNodes;
                 std::vector<std::wstring> flatFiles;
@@ -18573,7 +18587,7 @@ static int RunSelfTest(const std::wstring& file) {
                                   flatFiles);
                 treeOk = treeOk && flatFiles.size() == 2 &&
                     labelSeq(flatNodes, VisiblePlaylistNodes(flatNodes)) ==
-                        L"0:▾ easyplayer_selftest_folder41;"
+                        L"0:easyplayer_selftest_folder41;"
                         L"1:a.mp3;1:b.mp4;";
                 // folder descendant expansion + play target + prune
                 AssignNodeFileIndices(nodes, 0);
@@ -18589,7 +18603,7 @@ static int RunSelfTest(const std::wstring& file) {
                 auto pruned = PrunePlaylistNodes(nodes, {-1, -1, 0, 1});
                 treeOk = treeOk &&
                     labelSeq(pruned, VisiblePlaylistNodes(pruned)) ==
-                        L"0:▾ easyplayer_selftest_folder41;"
+                        L"0:easyplayer_selftest_folder41;"
                         L"1:a.mp3;1:b.mp4;" &&
                     pruned[1].fileIndex == 0 && pruned[2].fileIndex == 1;
                 // delete everything: no rows left, folders pruned
@@ -18644,31 +18658,40 @@ static int RunSelfTest(const std::wstring& file) {
                         for (int x = 26; x < W - 2; x++)
                             if (ink(x, y) != ink(x, y + kPlaylistRowH))
                                 boldOk = false;
-                    // folder row indent shifts the name right
+                    // folder row: icon ink before the name, and
+                    // indent shifts icon+name right (v2.0.44)
                     RECT nameFlat = DrawPlaylistItem(
-                        dc, r0, L"▾ sub", L"2개", false, false, false, t,
+                        dc, r0, L"sub", L"2개", false, false, false, t,
                         96, lf, 0, true);
+                    int iconInk = 0;
+                    for (int y = 2; y < kPlaylistRowH - 2; y++)
+                        for (int x = 24; x < nameFlat.left - 2; x++)
+                            if (ink(x, y)) iconInk++;
                     RECT nameDeep = DrawPlaylistItem(
-                        dc, r1, L"▾ sub", L"2개", false, false, false, t,
+                        dc, r1, L"sub", L"2개", false, false, false, t,
                         96, lf, 28, true);
-                    boldOk = boldOk &&
+                    boldOk = boldOk && iconInk > 10 &&
                              nameDeep.left == nameFlat.left + 28;
                     SelectObject(dc, oldBmp);
                     DeleteObject(bmp);
                     DeleteDC(dc);
                     DeleteObject(lf);
                 }
-                // select != play: LBN_SELCHANGE on the real playlist
-                // window must not move the playing index; the row
-                // play target (Enter/double-click) still resolves,
-                // folder row -> first descendant file.
+                // Click rules on the real playlist window
+                // (v2.0.44): unselected click selects only,
+                // selected click plays, double-click plays,
+                // Shift click only selects. Playlist-window adds
+                // keep the playing index; main-window drop plays.
                 bool selOk = false;
+                int selStageOut = -1;
                 {
                     auto savedList = g_playlist;
                     auto savedNodes = g_plNodes;
                     int savedIndex = g_playIndex;
                     Settings savedSet2 = g_set;
                     g_set.captionOn = false;
+                    g_set.folderDropRecursive = true;
+                    g_set.folderDropMedia = 0;
                     ReplacePlaylistTree(files, nodes);
                     g_playIndex = 2;  // a.mp3
                     // This section runs before the main window
@@ -18711,15 +18734,53 @@ static int RunSelfTest(const std::wstring& file) {
                                      MAKEWPARAM(1, LBN_SELCHANGE),
                                      (LPARAM)g_playlistList);
                         selOk = selOk && g_playIndex == 2;
-                        // collapse root via the row toggle: 1 row left
-                        TogglePlaylistFolderRow(0);
-                        selOk = selOk &&
-                            (int)SendMessageW(g_playlistList,
-                                              LB_GETCOUNT, 0, 0) == 1;
-                        TogglePlaylistFolderRow(0);
-                        selOk = selOk &&
-                            (int)SendMessageW(g_playlistList,
-                                              LB_GETCOUNT, 0, 0) == 6;
+                        int selStage = 0;
+                        auto clickRow = [&](int row, WPARAM keys,
+                                            UINT msg) {
+                            RECT ir{};
+                            SendMessageW(g_playlistList,
+                                         LB_GETITEMRECT, row,
+                                         (LPARAM)&ir);
+                            SendMessageW(
+                                g_playlistList, msg, keys,
+                                MAKELPARAM(60, (ir.top + ir.bottom) / 2));
+                        };
+                        // rows: 0 root 1 sub 2 c.flac 3 d.mkv
+                        //       4 a.mp3 5 b.mp4 (playIndex 2 = a.mp3)
+                        clickRow(3, MK_LBUTTON, WM_LBUTTONDOWN);
+                        selOk = selOk && g_playIndex == 2 &&
+                            SendMessageW(g_playlistList, LB_GETSEL,
+                                         3, 0) > 0;
+                        if (selOk) selStage = 1;
+                        clickRow(3, MK_LBUTTON, WM_LBUTTONDOWN);
+                        selOk = selOk && g_playIndex == 1;  // d.mkv
+                        if (selOk) selStage = 2;
+                        clickRow(5, MK_LBUTTON, WM_LBUTTONDOWN);
+                        selOk = selOk && g_playIndex == 1;
+                        clickRow(5, MK_LBUTTON, WM_LBUTTONDBLCLK);
+                        selOk = selOk && g_playIndex == 3;  // b.mp4
+                        if (selOk) selStage = 3;
+                        clickRow(2, MK_LBUTTON | MK_SHIFT,
+                                 WM_LBUTTONDOWN);
+                        selOk = selOk && g_playIndex == 3;
+                        if (selOk) selStage = 4;
+                        // playlist-window adds: append only, the
+                        // playing file is untouched (v2.0.44)
+                        HandleDroppedPaths({base + L"\\a.mp3"}, true);
+                        selOk = selOk && g_playlist.size() == 5 &&
+                                g_playIndex == 3;
+                        if (selOk) selStage = 5;
+                        HandleDroppedPaths({base}, true);
+                        selOk = selOk && g_playlist.size() == 9 &&
+                                g_playIndex == 3 &&
+                                g_plNodes.size() == 13;  // +folder tree
+                        if (selOk) selStage = 6;
+                        // main-window drop: replace + play at once
+                        HandleDroppedPaths({base + L"\\b.mp4"}, false);
+                        selOk = selOk && g_playlist.size() == 1 &&
+                                g_playIndex == 0;
+                        if (selOk) selStage = 7;
+                        selStageOut = selStage;
                     }
                     if (createdHere && g_playlistWnd) {
                         DestroyWindow(g_playlistWnd);
@@ -18733,11 +18794,12 @@ static int RunSelfTest(const std::wstring& file) {
                 }
                 char td[160];
                 snprintf(td, sizeof td,
-                         "tree=%d dock=%d bold=%d sel=%d files=%zu",
+                         "tree=%d dock=%d bold=%d sel=%d stage=%d "
+                         "files=%zu",
                          treeOk ? 1 : 0, dockOk ? 1 : 0, boldOk ? 1 : 0,
-                         selOk ? 1 : 0, files.size());
-                all &= check("playlist tree/collapse/no-bold/"
-                             "select-no-play/dock-size (v2.0.43)",
+                         selOk ? 1 : 0, selStageOut, files.size());
+                all &= check("playlist tree/folder-icon/no-collapse/"
+                             "click-play/add-split/dock (v2.0.44)",
                              treeOk && dockOk && boldOk && selOk, td);
             }
             // v2.0.39: icon-only buttons (on/off = accent, no state
