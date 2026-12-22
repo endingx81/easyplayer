@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.45";
+static const wchar_t* kAppVersion = L"2.0.46";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -824,7 +824,7 @@ enum BarIcon {
     ICON_NONE = 0, ICON_OPEN, ICON_PLAY, ICON_PAUSE, ICON_BACK,
     ICON_FWD, ICON_SPEED, ICON_AUDIO, ICON_CC, ICON_TRANSLATE,
     ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED, ICON_UPDATE, ICON_FULL,
-    ICON_SETTINGS
+    ICON_SETTINGS, ICON_REPEAT, ICON_REPEAT_ONE
 };
 struct SvgIconElement {
     int type;           // 0 = path, 1 = rect, 2 = circle
@@ -909,6 +909,19 @@ static const SvgIconElement kLucide_settings[] = {
     {0, "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915", 0, 0, 0, 0, 0, 0},
     {2, nullptr, 12, 12, 3, 0, 0, 0},
 };
+static const SvgIconElement kLucide_repeat[] = {
+    {0, "m17 2 4 4-4 4", 0, 0, 0, 0, 0, 0},
+    {0, "M3 11v-1a4 4 0 0 1 4-4h14", 0, 0, 0, 0, 0, 0},
+    {0, "m7 22-4-4 4-4", 0, 0, 0, 0, 0, 0},
+    {0, "M21 13v1a4 4 0 0 1-4 4H3", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kLucide_repeat_1[] = {
+    {0, "m17 2 4 4-4 4", 0, 0, 0, 0, 0, 0},
+    {0, "M3 11v-1a4 4 0 0 1 4-4h14", 0, 0, 0, 0, 0, 0},
+    {0, "m7 22-4-4 4-4", 0, 0, 0, 0, 0, 0},
+    {0, "M21 13v1a4 4 0 0 1-4 4H3", 0, 0, 0, 0, 0, 0},
+    {0, "M11 10h1v4", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsLucide[] = {
     {"folder-open", kLucide_folder_open, (int)(sizeof(kLucide_folder_open) / sizeof(kLucide_folder_open[0]))},
     {"play", kLucide_play, (int)(sizeof(kLucide_play) / sizeof(kLucide_play[0]))},
@@ -925,6 +938,8 @@ static const SvgIconGlyph kIconsLucide[] = {
     {"download", kLucide_download, (int)(sizeof(kLucide_download) / sizeof(kLucide_download[0]))},
     {"maximize", kLucide_maximize, (int)(sizeof(kLucide_maximize) / sizeof(kLucide_maximize[0]))},
     {"settings", kLucide_settings, (int)(sizeof(kLucide_settings) / sizeof(kLucide_settings[0]))},
+    {"repeat", kLucide_repeat, (int)(sizeof(kLucide_repeat) / sizeof(kLucide_repeat[0]))},
+    {"repeat-1", kLucide_repeat_1, (int)(sizeof(kLucide_repeat_1) / sizeof(kLucide_repeat_1[0]))},
 };
 static const SvgIconElement kTabler_folder_open[] = {
     {0, "M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2", 0, 0, 0, 0, 0, 0},
@@ -1005,6 +1020,15 @@ static const SvgIconElement kTabler_settings[] = {
     {0, "M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065", 0, 0, 0, 0, 0, 0},
     {0, "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kTabler_repeat[] = {
+    {0, "M4 12v-3a3 3 0 0 1 3 -3h13m-3 -3l3 3l-3 3", 0, 0, 0, 0, 0, 0},
+    {0, "M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kTabler_repeat_once[] = {
+    {0, "M4 12v-3a3 3 0 0 1 3 -3h13m-3 -3l3 3l-3 3", 0, 0, 0, 0, 0, 0},
+    {0, "M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3", 0, 0, 0, 0, 0, 0},
+    {0, "M11 11l1 -1v4", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsTabler[] = {
     {"folder-open", kTabler_folder_open, (int)(sizeof(kTabler_folder_open) / sizeof(kTabler_folder_open[0]))},
     {"player-play", kTabler_player_play, (int)(sizeof(kTabler_player_play) / sizeof(kTabler_player_play[0]))},
@@ -1021,6 +1045,8 @@ static const SvgIconGlyph kIconsTabler[] = {
     {"download", kTabler_download, (int)(sizeof(kTabler_download) / sizeof(kTabler_download[0]))},
     {"maximize", kTabler_maximize, (int)(sizeof(kTabler_maximize) / sizeof(kTabler_maximize[0]))},
     {"settings", kTabler_settings, (int)(sizeof(kTabler_settings) / sizeof(kTabler_settings[0]))},
+    {"repeat", kTabler_repeat, (int)(sizeof(kTabler_repeat) / sizeof(kTabler_repeat[0]))},
+    {"repeat-once", kTabler_repeat_once, (int)(sizeof(kTabler_repeat_once) / sizeof(kTabler_repeat_once[0]))},
 };
 static const SvgIconElement kFluent_folder_open[] = {
     {0, "M3.50014 6.25C3.50014 5.2835 4.28364 4.5 5.25014 4.5H8.12882C8.32773 4.5 8.5185 4.57902 8.65915 4.71967L10.7198 6.78033C10.8605 6.92098 11.0512 7 11.2501 7H16.7501C17.7166 7 18.5001 7.7835 18.5001 8.75C18.5001 8.83602 18.5146 8.91866 18.5413 8.99561L8.71867 8.99561C7.37893 8.99561 6.14095 9.71035 5.47108 10.8706L3.50014 14.2844V6.25ZM2.00036 17.7883C2.02089 19.5656 3.468 21 5.25014 21H11.0001C11.0292 21 11.058 20.9983 11.0862 20.9951H16.2812C17.6209 20.9951 18.8589 20.2804 19.5288 19.1201L22.5596 13.8706C23.7748 11.7657 22.3337 9.14964 19.9567 9.00214C19.9848 8.92334 20.0001 8.83846 20.0001 8.75C20.0001 6.95507 18.5451 5.5 16.7501 5.5H11.5608L9.71981 3.65901C9.29786 3.23705 8.72556 3 8.12882 3H5.25014C3.45522 3 2.00014 4.45507 2.00014 6.25V17.71C1.9999 17.7362 1.99997 17.7623 2.00036 17.7883ZM8.71867 10.4956L19.745 10.4956C21.0921 10.4956 21.9341 11.9539 21.2605 13.1206L18.2297 18.3701C17.8278 19.0663 17.085 19.4951 16.2812 19.4951H5.25485C3.9077 19.4951 3.06573 18.0368 3.7393 16.8701L6.77011 11.6206C7.17204 10.9245 7.91482 10.4956 8.71867 10.4956Z", 0, 0, 0, 0, 0, 0},
@@ -1067,6 +1093,12 @@ static const SvgIconElement kFluent_full_screen_maximize[] = {
 static const SvgIconElement kFluent_settings[] = {
     {0, "M12.0122 2.25C12.7462 2.25846 13.4773 2.34326 14.1937 2.50304C14.5064 2.57279 14.7403 2.83351 14.7758 3.15196L14.946 4.67881C15.0231 5.37986 15.615 5.91084 16.3206 5.91158C16.5103 5.91188 16.6979 5.87238 16.8732 5.79483L18.2738 5.17956C18.5651 5.05159 18.9055 5.12136 19.1229 5.35362C20.1351 6.43464 20.8889 7.73115 21.3277 9.14558C21.4223 9.45058 21.3134 9.78203 21.0564 9.9715L19.8149 10.8866C19.4607 11.1468 19.2516 11.56 19.2516 11.9995C19.2516 12.4389 19.4607 12.8521 19.8157 13.1129L21.0582 14.0283C21.3153 14.2177 21.4243 14.5492 21.3297 14.8543C20.8911 16.2685 20.1377 17.5649 19.1261 18.6461C18.9089 18.8783 18.5688 18.9483 18.2775 18.8206L16.8712 18.2045C16.4688 18.0284 16.0068 18.0542 15.6265 18.274C15.2463 18.4937 14.9933 18.8812 14.945 19.3177L14.7759 20.8444C14.741 21.1592 14.5122 21.4182 14.204 21.4915C12.7556 21.8361 11.2465 21.8361 9.79803 21.4915C9.48991 21.4182 9.26105 21.1592 9.22618 20.8444L9.05736 19.32C9.00777 18.8843 8.75434 18.498 8.37442 18.279C7.99451 18.06 7.5332 18.0343 7.1322 18.2094L5.72557 18.8256C5.43422 18.9533 5.09403 18.8833 4.87678 18.6509C3.86462 17.5685 3.11119 16.2705 2.6732 14.8548C2.57886 14.5499 2.68786 14.2186 2.94485 14.0293L4.18818 13.1133C4.54232 12.8531 4.75147 12.4399 4.75147 12.0005C4.75147 11.561 4.54232 11.1478 4.18771 10.8873L2.94516 9.97285C2.6878 9.78345 2.5787 9.45178 2.67337 9.14658C3.11212 7.73215 3.86594 6.43564 4.87813 5.35462C5.09559 5.12236 5.43594 5.05259 5.72724 5.18056L7.12762 5.79572C7.53056 5.97256 7.9938 5.94585 8.37577 5.72269C8.75609 5.50209 9.00929 5.11422 9.05817 4.67764L9.22824 3.15196C9.26376 2.83335 9.49786 2.57254 9.8108 2.50294C10.5281 2.34342 11.26 2.25865 12.0122 2.25ZM12.0124 3.7499C11.5583 3.75524 11.1056 3.79443 10.6578 3.86702L10.5489 4.84418C10.4471 5.75368 9.92003 6.56102 9.13042 7.01903C8.33597 7.48317 7.36736 7.53903 6.52458 7.16917L5.62629 6.77456C5.05436 7.46873 4.59914 8.25135 4.27852 9.09168L5.07632 9.67879C5.81513 10.2216 6.25147 11.0837 6.25147 12.0005C6.25147 12.9172 5.81513 13.7793 5.0771 14.3215L4.27805 14.9102C4.59839 15.752 5.05368 16.5361 5.626 17.2316L6.53113 16.8351C7.36923 16.4692 8.33124 16.5227 9.12353 16.9794C9.91581 17.4361 10.4443 18.2417 10.548 19.1526L10.657 20.1365C11.5466 20.2878 12.4555 20.2878 13.3451 20.1365L13.4541 19.1527C13.5549 18.2421 14.0828 17.4337 14.876 16.9753C15.6692 16.5168 16.6332 16.463 17.4728 16.8305L18.3772 17.2267C18.949 16.5323 19.4041 15.7495 19.7247 14.909L18.9267 14.3211C18.1879 13.7783 17.7516 12.9162 17.7516 11.9995C17.7516 11.0827 18.1879 10.2206 18.9258 9.67847L19.7227 9.09109C19.4021 8.25061 18.9468 7.46784 18.3748 6.77356L17.4783 7.16737C17.113 7.32901 16.7178 7.4122 16.3187 7.41158C14.849 7.41004 13.6155 6.30355 13.4551 4.84383L13.3462 3.8667C12.9007 3.7942 12.4526 3.75512 12.0124 3.7499ZM11.9997 8.24995C14.0708 8.24995 15.7497 9.92888 15.7497 12C15.7497 14.071 14.0708 15.75 11.9997 15.75C9.92863 15.75 8.2497 14.071 8.2497 12C8.2497 9.92888 9.92863 8.24995 11.9997 8.24995ZM11.9997 9.74995C10.7571 9.74995 9.7497 10.7573 9.7497 12C9.7497 13.2426 10.7571 14.25 11.9997 14.25C13.2423 14.25 14.2497 13.2426 14.2497 12C14.2497 10.7573 13.2423 9.74995 11.9997 9.74995Z", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kFluent_arrow_repeat_all[] = {
+    {0, "m14.61 2.47l-.077-.067a.75.75 0 0 0-.983.067l-.068.078a.755.755 0 0 0 .068.987l1.971 1.977H8.5l-.233.004C4.785 5.639 2 8.51 2 12.036c0 1.69.64 3.23 1.692 4.39l.072.069a.751.751 0 0 0 1.08-1.033l-.2-.231A5 5 0 0 1 3.5 12.035c0-2.771 2.239-5.018 5-5.018h6.881l-1.832 1.84l-.067.078a.755.755 0 0 0 .068.987a.75.75 0 0 0 1.06 0l3.182-3.193l.067-.078a.755.755 0 0 0-.067-.987zm5.62 5.101a.751.751 0 0 0-1.05 1.066a5 5 0 0 1 1.32 3.398c0 2.772-2.239 5.019-5 5.019H8.558l1.905-1.911l.074-.086a.755.755 0 0 0-.007-.902l-.067-.077l-.084-.073a.75.75 0 0 0-.9.006l-.076.067l-3.182 3.194l-.073.085a.755.755 0 0 0 .006.902l.067.077l3.182 3.194l.084.072c.293.22.71.195.976-.073a.755.755 0 0 0 .068-.987l-.068-.077l-1.899-1.906H15.5l.233-.004C19.215 18.432 22 15.56 22 12.035a6.5 6.5 0 0 0-1.697-4.395z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kFluent_arrow_repeat_1[] = {
+    {0, "m14.61 2.47l-.077-.067a.75.75 0 0 0-.983.067l-.068.078a.755.755 0 0 0 .068.987l1.971 1.977H8.5l-.233.004C4.785 5.639 2 8.51 2 12.036c0 1.69.64 3.23 1.692 4.39l.072.069a.751.751 0 0 0 1.08-1.033l-.2-.231A5 5 0 0 1 3.5 12.035c0-2.771 2.239-5.018 5-5.018h6.881l-1.832 1.84l-.067.078a.755.755 0 0 0 .068.987a.75.75 0 0 0 1.06 0l3.182-3.193l.067-.078a.755.755 0 0 0-.067-.987zm5.62 5.101a.751.751 0 0 0-1.05 1.066a5 5 0 0 1 1.31 3.09c.539.28 1.032.632 1.47 1.044q.04-.363.04-.736a6.5 6.5 0 0 0-1.697-4.395zM8.558 17.054h2.457a6.6 6.6 0 0 0 .07 1.505h-2.52l1.9 1.906l.066.077a.755.755 0 0 1-.067.987a.75.75 0 0 1-.976.073l-.084-.073l-3.182-3.193l-.067-.077a.755.755 0 0 1-.006-.902l.073-.085l3.182-3.194l.077-.067a.75.75 0 0 1 .899-.006l.084.073l.068.077a.755.755 0 0 1 .005.902l-.073.085zM23 17.5a5.5 5.5 0 1 1-11 0a5.5 5.5 0 0 1 11 0m-4.885-3.487a.5.5 0 0 0-.562.263a4.8 4.8 0 0 1-.613.828c-.334.373-.744.739-1.164.949a.5.5 0 1 0 .448.894c.489-.244.926-.616 1.276-.977v4.53a.5.5 0 0 0 1 0v-6a.5.5 0 0 0-.385-.487", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsFluent[] = {
     {"folder_open", kFluent_folder_open, (int)(sizeof(kFluent_folder_open) / sizeof(kFluent_folder_open[0]))},
     {"play", kFluent_play, (int)(sizeof(kFluent_play) / sizeof(kFluent_play[0]))},
@@ -1083,6 +1115,8 @@ static const SvgIconGlyph kIconsFluent[] = {
     {"arrow_download", kFluent_arrow_download, (int)(sizeof(kFluent_arrow_download) / sizeof(kFluent_arrow_download[0]))},
     {"full_screen_maximize", kFluent_full_screen_maximize, (int)(sizeof(kFluent_full_screen_maximize) / sizeof(kFluent_full_screen_maximize[0]))},
     {"settings", kFluent_settings, (int)(sizeof(kFluent_settings) / sizeof(kFluent_settings[0]))},
+    {"arrow_repeat_all", kFluent_arrow_repeat_all, (int)(sizeof(kFluent_arrow_repeat_all) / sizeof(kFluent_arrow_repeat_all[0]))},
+    {"arrow_repeat_1", kFluent_arrow_repeat_1, (int)(sizeof(kFluent_arrow_repeat_1) / sizeof(kFluent_arrow_repeat_1[0]))},
 };
 static const SvgIconElement kPhosphor_folder_open[] = {
     {0, "M245,110.64A16,16,0,0,0,232,104H216V88a16,16,0,0,0-16-16H130.67L102.94,51.2a16.14,16.14,0,0,0-9.6-3.2H40A16,16,0,0,0,24,64V208h0a8,8,0,0,0,8,8H211.1a8,8,0,0,0,7.59-5.47l28.49-85.47A16.05,16.05,0,0,0,245,110.64ZM93.34,64,123.2,86.4A8,8,0,0,0,128,88h72v16H69.77a16,16,0,0,0-15.18,10.94L40,158.7V64Zm112,136H43.1l26.67-80H232Z", 0, 0, 0, 0, 0, 0},
@@ -1129,6 +1163,12 @@ static const SvgIconElement kPhosphor_corners_out[] = {
 static const SvgIconElement kPhosphor_gear[] = {
     {0, "M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm88-29.84q.06-2.16,0-4.32l14.92-18.64a8,8,0,0,0,1.48-7.06,107.21,107.21,0,0,0-10.88-26.25,8,8,0,0,0-6-3.93l-23.72-2.64q-1.48-1.56-3-3L186,40.54a8,8,0,0,0-3.94-6,107.71,107.71,0,0,0-26.25-10.87,8,8,0,0,0-7.06,1.49L130.16,40Q128,40,125.84,40L107.2,25.11a8,8,0,0,0-7.06-1.48A107.6,107.6,0,0,0,73.89,34.51a8,8,0,0,0-3.93,6L67.32,64.27q-1.56,1.49-3,3L40.54,70a8,8,0,0,0-6,3.94,107.71,107.71,0,0,0-10.87,26.25,8,8,0,0,0,1.49,7.06L40,125.84Q40,128,40,130.16L25.11,148.8a8,8,0,0,0-1.48,7.06,107.21,107.21,0,0,0,10.88,26.25,8,8,0,0,0,6,3.93l23.72,2.64q1.49,1.56,3,3L70,215.46a8,8,0,0,0,3.94,6,107.71,107.71,0,0,0,26.25,10.87,8,8,0,0,0,7.06-1.49L125.84,216q2.16.06,4.32,0l18.64,14.92a8,8,0,0,0,7.06,1.48,107.21,107.21,0,0,0,26.25-10.88,8,8,0,0,0,3.93-6l2.64-23.72q1.56-1.48,3-3L215.46,186a8,8,0,0,0,6-3.94,107.71,107.71,0,0,0,10.87-26.25,8,8,0,0,0-1.49-7.06Zm-16.1-6.5a73.93,73.93,0,0,1,0,8.68,8,8,0,0,0,1.74,5.48l14.19,17.73a91.57,91.57,0,0,1-6.23,15L187,173.11a8,8,0,0,0-5.1,2.64,74.11,74.11,0,0,1-6.14,6.14,8,8,0,0,0-2.64,5.1l-2.51,22.58a91.32,91.32,0,0,1-15,6.23l-17.74-14.19a8,8,0,0,0-5-1.75h-.48a73.93,73.93,0,0,1-8.68,0,8,8,0,0,0-5.48,1.74L100.45,215.8a91.57,91.57,0,0,1-15-6.23L82.89,187a8,8,0,0,0-2.64-5.1,74.11,74.11,0,0,1-6.14-6.14,8,8,0,0,0-5.1-2.64L46.43,170.6a91.32,91.32,0,0,1-6.23-15l14.19-17.74a8,8,0,0,0,1.74-5.48,73.93,73.93,0,0,1,0-8.68,8,8,0,0,0-1.74-5.48L40.2,100.45a91.57,91.57,0,0,1,6.23-15L69,82.89a8,8,0,0,0,5.1-2.64,74.11,74.11,0,0,1,6.14-6.14A8,8,0,0,0,82.89,69L85.4,46.43a91.32,91.32,0,0,1,15-6.23l17.74,14.19a8,8,0,0,0,5.48,1.74,73.93,73.93,0,0,1,8.68,0,8,8,0,0,0,5.48-1.74L155.55,40.2a91.57,91.57,0,0,1,15,6.23L173.11,69a8,8,0,0,0,2.64,5.1,74.11,74.11,0,0,1,6.14,6.14,8,8,0,0,0,5.1,2.64l22.58,2.51a91.32,91.32,0,0,1,6.23,15l-14.19,17.74A8,8,0,0,0,199.87,123.66Z", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kPhosphor_repeat[] = {
+    {0, "M24,128A72.08,72.08,0,0,1,96,56H204.69L194.34,45.66a8,8,0,0,1,11.32-11.32l24,24a8,8,0,0,1,0,11.32l-24,24a8,8,0,0,1-11.32-11.32L204.69,72H96a56.06,56.06,0,0,0-56,56,8,8,0,0,1-16,0Zm200-8a8,8,0,0,0-8,8,56.06,56.06,0,0,1-56,56H51.31l10.35-10.34a8,8,0,0,0-11.32-11.32l-24,24a8,8,0,0,0,0,11.32l24,24a8,8,0,0,0,11.32-11.32L51.31,200H160a72.08,72.08,0,0,0,72-72A8,8,0,0,0,224,120Z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kPhosphor_repeat_once[] = {
+    {0, "M24,128A72.08,72.08,0,0,1,96,56H204.69L194.34,45.66a8,8,0,0,1,11.32-11.32l24,24a8,8,0,0,1,0,11.32l-24,24a8,8,0,0,1-11.32-11.32L204.69,72H96a56.06,56.06,0,0,0-56,56,8,8,0,0,1-16,0Zm200-8a8,8,0,0,0-8,8,56.06,56.06,0,0,1-56,56H51.31l10.35-10.34a8,8,0,0,0-11.32-11.32l-24,24a8,8,0,0,0,0,11.32l24,24a8,8,0,0,0,11.32-11.32L51.31,200H160a72.08,72.08,0,0,0,72-72A8,8,0,0,0,224,120m-88,40a8,8,0,0,0,8-8V104a8,8,0,0,0-11.58-7.16l-16,8a8,8,0,1,0,7.16,14.31l4.42-2.21V152A8,8,0,0,0,136,160Z", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsPhosphor[] = {
     {"folder-open", kPhosphor_folder_open, (int)(sizeof(kPhosphor_folder_open) / sizeof(kPhosphor_folder_open[0]))},
     {"play", kPhosphor_play, (int)(sizeof(kPhosphor_play) / sizeof(kPhosphor_play[0]))},
@@ -1145,6 +1185,8 @@ static const SvgIconGlyph kIconsPhosphor[] = {
     {"download", kPhosphor_download, (int)(sizeof(kPhosphor_download) / sizeof(kPhosphor_download[0]))},
     {"corners-out", kPhosphor_corners_out, (int)(sizeof(kPhosphor_corners_out) / sizeof(kPhosphor_corners_out[0]))},
     {"gear", kPhosphor_gear, (int)(sizeof(kPhosphor_gear) / sizeof(kPhosphor_gear[0]))},
+    {"repeat", kPhosphor_repeat, (int)(sizeof(kPhosphor_repeat) / sizeof(kPhosphor_repeat[0]))},
+    {"repeat-once", kPhosphor_repeat_once, (int)(sizeof(kPhosphor_repeat_once) / sizeof(kPhosphor_repeat_once[0]))},
 };
 
 // Icon set registry: color theme (kThemes) and icon set are
@@ -1587,7 +1629,9 @@ struct Settings {
     bool resumePos = false;    // 영상 이전 실행 위치 기억 (기본 꺼짐,
                            // v2.0.45 user; 음악은 설정과 무관하게
                            // 항상 처음부터 재생)
-    int repeatMode = 0;        // 0 none (playlist once), 1 one file, 2 all
+    int repeatMode = 2;        // 0 none, 1 one file, 2 all (기본 전체반복,
+                               // v2.0.46 user: 메인 바 반복 버튼)
+    bool repeatDefaultV46 = true;  // 전체반복 기본값 1회 마이그레이션 완료
     bool shuffle = false;      // 끝나면 무작위 다음 파일
     // 폴더 드롭/등록 (v2.0.41, user): how a dropped or menu-picked
     // folder enters the playlist.
@@ -1731,7 +1775,13 @@ static void LoadSettings() {
     g_set.shuffle = getB("shuffle", false);
     g_set.defaultRate = std::clamp(getD("defaultRate", 1.0), 0.25, 4.0);
     g_set.resumePos = getB("resumePos", false);  // 기존 저장값은 존중
-    g_set.repeatMode = std::clamp(getI("repeatMode", 0), 0, 2);
+    g_set.repeatDefaultV46 = getB("repeatDefaultV46", false);
+    // v2.0.46: 반복 버튼 도입과 함께 기본값을 전체반복으로. 구버전이
+    // 저장해 둔 repeatMode=0(기본값이었음)을 한 번만 전체반복으로
+    // 올리고, 이후 사용자가 고른 값은 그대로 존중한다.
+    g_set.repeatMode = g_set.repeatDefaultV46
+        ? std::clamp(getI("repeatMode", 2), 0, 2) : 2;
+    g_set.repeatDefaultV46 = true;
     g_set.folderDropAction = std::clamp(getI("folderDropAction", 1), 0, 2);
     g_set.folderDropRecursive = getB("folderDropRecursive", true);
     g_set.folderDropMedia = std::clamp(getI("folderDropMedia", 0), 0, 2);
@@ -1896,6 +1946,7 @@ static void SaveSettings() {
     num("defaultRate", g_set.defaultRate);
     boolean("resumePos", g_set.resumePos);
     integer("repeatMode", g_set.repeatMode);
+    boolean("repeatDefaultV46", g_set.repeatDefaultV46);
     integer("folderDropAction", g_set.folderDropAction);
     boolean("folderDropRecursive", g_set.folderDropRecursive);
     integer("folderDropMedia", g_set.folderDropMedia);
@@ -2139,6 +2190,16 @@ static int NextIndexOnEof(int index, int count, int repeatMode) {
     if (index + 1 < count) return index + 1;           // advance
     if (repeatMode == 2) return 0;                     // all: wrap
     return -1;
+}
+// Main-bar repeat button cycle (v2.0.46, user): 반복없음 ->
+// 전체반복 -> 한개반복 -> 반복없음. Internal values stay
+// 0 none / 1 one / 2 all (settings combo + menu order unchanged).
+static int NextRepeatMode(int mode) {
+    return mode == 0 ? 2 : (mode == 2 ? 1 : 0);
+}
+static const wchar_t* RepeatModeLabel(int mode) {
+    return mode == 1 ? L"한개반복"
+                     : (mode == 2 ? L"전체반복" : L"반복없음");
 }
 // Fine rate adjustment ([ / ] keys): 0.25..4.0 in 0.1 steps.
 static double ClampRate(double r) {
@@ -7232,6 +7293,7 @@ static void SyncTick() {
 enum {
     ID_OPEN = 1001, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
     ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS, ID_CAPTION_TOGGLE,
+    ID_REPEAT,
     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC,
     ID_MENU_PLAY = 2001, ID_MENU_BACK, ID_MENU_FWD, ID_MENU_PLAYLIST,
     ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CAPTION_TOGGLE,
@@ -7279,6 +7341,7 @@ static const int kSubDelaySteps[] = {-1000, -500, -100, 0, 100, 500,
                                      1000};  // 0 = 초기화 (v2.0.27)
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
 static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
+static HWND g_btnRepeat = nullptr;  // 반복 모드 순환 (v2.0.46)
 static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
 static HWND g_musicLabel = nullptr;  // 음악 파일명/메타데이터 표시 (영상 영역 하단)
 static HWND g_tooltip = nullptr;
@@ -7456,7 +7519,7 @@ static void ApplyTheme(int index) {
         RedrawWindow(g_main, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
         int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
-                     ID_CC, ID_PLAYLIST, ID_MUTE, ID_UPDATE,
+                     ID_CC, ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                      ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
                      ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC};
         for (int id : ids) {
@@ -7482,7 +7545,7 @@ static void ApplyIconSet(int index);
 static void InvalidateBarButtons() {
     if (!g_main) return;
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
-                 ID_CC, ID_PLAYLIST, ID_MUTE, ID_UPDATE,
+                 ID_CC, ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                  ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
@@ -8197,14 +8260,15 @@ static void Layout() {
     btn(GetDlgItem(g_main, ID_FWD), 38);
     g_barDividerX[0] = -1;
     // right group, anchored to the right edge:
-    // speed, audio, CC (embedded subs), playlist, mute, volume(88px),
+    // speed, audio, CC (embedded subs), playlist, repeat, mute,
+    // volume(88px),
     // update?, chrome caption toggle, fullscreen, settings.
     // v2.0.39 (user: remove the state text on menu buttons): every
     // button is icon-only at the same 38px width; on/off and the
     // speed value live in the accent color + tooltip, not in text
     // drawn on the button.
     bool upd = UpdateButtonVisible();
-    int rightW = S(38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
+    int rightW = S(38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
                    (upd ? 38 + 6 : 0) + 38 + 6 + 38 + 6 + 38);
     int rx = std::max(x + S(16), w - S(12) - rightW);
     auto rbtn = [&](HWND c, int cw) {
@@ -8215,6 +8279,7 @@ static void Layout() {
     rbtn(GetDlgItem(g_main, ID_AUDIO), 38);
     rbtn(g_btnCc, 38);
     rbtn(GetDlgItem(g_main, ID_PLAYLIST), 38);
+    rbtn(g_btnRepeat, 38);  // 반복없음/전체/한개 순환 (v2.0.46)
     g_barDividerX[1] = rx - S(3);
     rbtn(g_btnMute, 34);
     if (g_vol) mv(g_vol, rx, by + S(4), S(88), S(28));
@@ -8333,8 +8398,8 @@ static void Layout() {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     };
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
-                 ID_PLAYLIST, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
-                 ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
+                 ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL,
+                 ID_SETTINGS, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
     setVis(g_barBg, BarShown());
     setVis(g_btnUpdate, BarShown() && upd);
     for (int id : ids) setVis(GetDlgItem(g_main, id), BarShown());
@@ -14126,6 +14191,7 @@ static void HandleMenuCommand(int id, bool fromPlaylist = false) {
     if (id >= ID_REPEAT_BASE && id < ID_REPEAT_BASE + 3) {
         g_set.repeatMode = id - ID_REPEAT_BASE;
         SaveSettings();
+        InvalidateBarButtons();  // 메인 바 반복 버튼 상태 갱신
         return;
     }
     if (id >= ID_ASPECT_BASE && id < ID_ASPECT_BASE + 4) {
@@ -14397,17 +14463,34 @@ static void ShowContextMenu(int x, int y) {
 // ---------- playlist window (separate, docked, magnetic) ----------
 static HWND g_playlistList = nullptr;
 static bool g_playlistRefreshing = false;
+// Playing-row animation (v2.0.46): frame advances on a playlist
+// timer only while the window is visible and playback runs.
+static int g_plAnimFrame = 0;
+static bool g_plAnimTimerOn = false;
+static const UINT_PTR kPlaylistAnimTimerId = 77;
 static const int PLAYLIST_W = 280;  // at 96 DPI
 
 // v2.0.39 (user: "목록창 폰트가 너무커.. 오른쪽 끝에 재생시간이
 // 나오게 해줘"): playlist rows get their own smaller type (12px at
 // 96 DPI, row 26 -- the main bar stays 14px; 11px/23 in v2.0.41,
-// 10px/21 in v2.0.42) and every row shows the
+// 10px/21 in v2.0.42, back to 11px/23 in v2.0.46 per user
+// "목록 폰트 1포인트 올리고") and every row shows the
 // file length right-aligned at the row's right edge. The name gets
 // the remaining width and ellipsizes before the time column, so a
 // long name can never run under the time.
-static const int kPlaylistFontPx = 10;   // at 96 DPI (11 in v2.0.41)
-static const int kPlaylistRowH = 21;     // at 96 DPI (23 in v2.0.41)
+static const int kPlaylistFontPx = 11;   // at 96 DPI (10 in v2.0.42)
+static const int kPlaylistRowH = 23;     // at 96 DPI (21 in v2.0.42)
+// Playing-row equalizer bar height in 96-DPI px (v2.0.46, user:
+// "플래이중인건 움직이는 아이콘으로 만들어줘"). Three bars cycle
+// through offset heights; pure function so selftest can prove the
+// frames actually differ. Paused rows draw the pause glyph instead.
+static int PlaylistEqBarH(int frame, int bar) {
+    static const int kHeights[4][3] = {
+        {5, 11, 7}, {10, 6, 12}, {7, 12, 5}, {12, 8, 10}};
+    int f = ((frame % 4) + 4) % 4;
+    int b = std::clamp(bar, 0, 2);
+    return kHeights[f][b];
+}
 static std::wstring PlaylistDurationText(double sec) {
     if (sec <= 0 || !std::isfinite(sec)) return L"--:--";
     return Utf8ToWide(FmtTime(sec));
@@ -14515,7 +14598,8 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
                              const std::wstring& durText, bool sel,
                              bool current, bool focused,
                              const ThemePalette& t, int dpi, HFONT font,
-                             int indentPx = 0, bool isFolder = false) {
+                             int indentPx = 0, bool isFolder = false,
+                             int animFrame = 0, bool paused = false) {
     HBRUSH bg = CreateSolidBrush(t.listBg);
     FillRect(dc, &rcItem, bg);
     DeleteObject(bg);
@@ -14532,10 +14616,34 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
         DeleteObject(sb);
     }
     if (current && !isFolder) {
-        RECT marker{pill.left + DpiScale(2, dpi), pill.top,
-                    pill.left + DpiScale(22, dpi), pill.bottom};
-        DrawBarIcon(dc, marker, ICON_PLAY, sel ? t.listSelText : t.accent,
-                    dpi, sel ? t.listSelBg : t.listBg);
+        // Animated equalizer bars while playing (v2.0.46); the
+        // pause glyph while paused, so the row never claims motion
+        // that is not happening. No bold either way (v2.0.43).
+        COLORREF markerColor = sel ? t.listSelText : t.accent;
+        if (paused) {
+            RECT marker{pill.left + DpiScale(2, dpi), pill.top,
+                        pill.left + DpiScale(22, dpi), pill.bottom};
+            DrawBarIcon(dc, marker, ICON_PAUSE, markerColor, dpi,
+                        sel ? t.listSelBg : t.listBg);
+        } else {
+            int barW = std::max(2, DpiScale(3, dpi));
+            int gap = std::max(1, DpiScale(2, dpi));
+            int totalW = barW * 3 + gap * 2;
+            int x = pill.left + DpiScale(12, dpi) - totalW / 2;
+            int base = pill.bottom - DpiScale(5, dpi);
+            HBRUSH barBrush = CreateSolidBrush(markerColor);
+            HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+            HBRUSH ob = (HBRUSH)SelectObject(dc, barBrush);
+            for (int i = 0; i < 3; i++) {
+                int bh = DpiScale(PlaylistEqBarH(animFrame, i), dpi);
+                RoundRect(dc, x, base - bh, x + barW, base,
+                          barW, barW);
+                x += barW + gap;
+            }
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(barBrush);
+        }
     }
     SetBkMode(dc, TRANSPARENT);
     // Folder rows carry the icon set's folder glyph (v2.0.44,
@@ -14556,7 +14664,8 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
     // Reserve a uniform time column (at least "0:00:00" wide) so the
     // name's ellipsis boundary lines up down the list; a 10h+ file
     // widens its own column instead of overflowing.
-    // No bold for the playing row (v2.0.43, user): the ▶ marker and
+    // No bold for the playing row (v2.0.43, user): the animated
+    // marker and
     // the accent name color carry "now playing", same weight as
     // every other row, folder rows included.
     SelectObject(dc, font);
@@ -14656,6 +14765,37 @@ static void RefreshPlaylistUiSel(int selIndex, int selNode) {
 }
 static void RefreshPlaylistUi(int selIndex) {
     RefreshPlaylistUiSel(selIndex, -1);
+}
+// Repaint only the playing row (animation frames, pause flips):
+// invalidating the whole list every 140ms would flicker and burn
+// CPU for one 20px marker.
+static void InvalidateCurrentPlaylistRow() {
+    if (!g_playlistList || !g_playlistWnd ||
+        !IsWindowVisible(g_playlistWnd))
+        return;
+    int row = PlaylistRowForFile(g_playIndex);
+    if (row < 0) return;
+    RECT rc{};
+    if (SendMessageW(g_playlistList, LB_GETITEMRECT, row,
+                     (LPARAM)&rc) != LB_ERR)
+        InvalidateRect(g_playlistList, &rc, FALSE);
+}
+// Animation runs only while the list is visible, a file is loaded
+// and playback is not paused; hidden/paused stops the timer so it
+// costs nothing (v2.0.46).
+static void UpdatePlaylistAnimTimer() {
+    if (!g_playlistWnd) { g_plAnimTimerOn = false; return; }
+    bool hasFile;
+    { std::lock_guard<std::mutex> lk(g_st.mu); hasFile = g_st.hasFile; }
+    bool want = IsWindowVisible(g_playlistWnd) && hasFile &&
+                g_playIndex >= 0 && !g_mpv.GetFlag("pause", false);
+    if (want && !g_plAnimTimerOn) {
+        SetTimer(g_playlistWnd, kPlaylistAnimTimerId, 140, nullptr);
+        g_plAnimTimerOn = true;
+    } else if (!want && g_plAnimTimerOn) {
+        KillTimer(g_playlistWnd, kPlaylistAnimTimerId);
+        g_plAnimTimerOn = false;
+    }
 }
 // Node behind a visible row, or nullptr.
 static const PlNode* PlaylistRowNode(int row) {
@@ -14952,6 +15092,19 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AllowDropMessages(g_playlistList);
         g_subclassed[g_playlistList] = (WNDPROC)SetWindowLongPtrW(
             g_playlistList, GWLP_WNDPROC, (LONG_PTR)PlaylistListProc);
+        // Size the list to the client area now: a hidden window may
+        // not get WM_SIZE until shown, leaving the list at its
+        // 100x100 creation size (v2.0.46 selftest: row 5 fell
+        // outside the list and synthetic clicks missed).
+        {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int pad = DpiScale(6, g_dpi);
+            MoveWindow(g_playlistList, pad, pad,
+                       std::max(0, (int)(rc.right - rc.left) - pad * 2),
+                       std::max(0, (int)(rc.bottom - rc.top) - pad * 2),
+                       TRUE);
+        }
         RefreshPlaylistUi();
         return 0;
     }
@@ -15018,13 +15171,27 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             label = buf;
             rightText = PlaylistDurationText(0);
         }
+        bool rowPaused = current && !isFolder &&
+                         g_mpv.GetFlag("pause", false);
         DrawPlaylistItem(dis->hDC, dis->rcItem, label, rightText,
                          (dis->itemState & ODS_SELECTED) != 0, current,
                          (dis->itemState & ODS_FOCUS) != 0, Theme(), g_dpi,
                          g_fontList ? g_fontList : g_font, indent,
-                         isFolder);
+                         isFolder, g_plAnimFrame, rowPaused);
         return TRUE;
     }
+    case WM_TIMER:
+        if (wp == kPlaylistAnimTimerId) {
+            // Stop conditions re-checked every frame: hiding the
+            // window or pausing kills the timer via the updater.
+            UpdatePlaylistAnimTimer();
+            if (g_plAnimTimerOn) {
+                g_plAnimFrame++;
+                InvalidateCurrentPlaylistRow();
+            }
+            return 0;
+        }
+        break;
     case WM_APP_PLAYLIST_DUR:
         // A background probe landed; repaint the rows (times fill in
         // progressively). No LB rebuild, so selection/scroll stay put.
@@ -15167,9 +15334,12 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         g_dockSide = 0;
+        UpdatePlaylistAnimTimer();  // hidden: animation timer stops
         InvalidateBarButtons();
         return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, kPlaylistAnimTimerId);
+        g_plAnimTimerOn = false;
         g_playlistWnd = nullptr;
         g_playlistList = nullptr;
         return 0;
@@ -15189,17 +15359,20 @@ static void TogglePlaylistWindow() {
         DockPlaylistToMain();
         ShowWindow(g_playlistWnd, SW_SHOW);
         RefreshPlaylistUi();
+        UpdatePlaylistAnimTimer();
         InvalidateBarButtons();
         return;
     }
     if (IsWindowVisible(g_playlistWnd) && g_dockSide != 0) {
         ShowWindow(g_playlistWnd, SW_HIDE);
         g_dockSide = 0;
+        UpdatePlaylistAnimTimer();
     } else {
         g_dockSide = 1;
         DockPlaylistToMain();
         ShowWindow(g_playlistWnd, SW_SHOW);
         RefreshPlaylistUi();
+        UpdatePlaylistAnimTimer();
     }
     InvalidateBarButtons();  // 목록 버튼 켜짐 색 갱신
     SetFocus(g_main);
@@ -17044,7 +17217,8 @@ static void RefreshUi() {
         static int lastSig = -1;
         int sig = (g_set.captionOn ? 1 : 0) | (g_set.ccOn ? 2 : 0) |
                   ((g_playlistWnd && IsWindowVisible(g_playlistWnd)) ? 4 : 0) | (g_set.muted ? 8 : 0) |
-                  ((int)std::hash<std::string>{}(g_set.theme) << 4) | (paused ? 128 : 0);
+                  ((int)std::hash<std::string>{}(g_set.theme) << 4) | (paused ? 128 : 0) |
+                  (g_set.repeatMode << 8);
         if (sig != lastSig) {
             lastSig = sig;
             InvalidateBarButtons();
@@ -17068,6 +17242,14 @@ static void RefreshUi() {
             if (g_playlistList)
                 InvalidateRect(g_playlistList, nullptr, FALSE);
         }
+        // Pause flip swaps the animated marker for the pause glyph
+        // (and back); the animation timer follows visibility/pause.
+        static int lastPlPaused = -1;
+        if ((paused ? 1 : 0) != lastPlPaused) {
+            lastPlPaused = paused ? 1 : 0;
+            InvalidateCurrentPlaylistRow();
+        }
+        UpdatePlaylistAnimTimer();
     }
     if (g_seek && !g_seekDragging && dur > 0) {
         long want = (long)(pos / dur * 1000.0);
@@ -17119,7 +17301,8 @@ static void RefreshUi() {
         // and CC/caption on-off are readable on hover, while the
         // buttons themselves are icon + accent only. Update only on
         // change so the tooltip never flickers under the cursor.
-        static std::wstring lastSpeedTip, lastCcTip, lastCapTip;
+        static std::wstring lastSpeedTip, lastCcTip, lastCapTip,
+            lastRepeatTip;
         auto updTip = [](HWND ctl, const std::wstring& tip,
                          std::wstring& last) {
             if (!g_tooltip || !ctl || tip == last) return;
@@ -17141,6 +17324,13 @@ static void RefreshUi() {
         updTip(g_btnCaption,
                g_set.captionOn ? L"크롬 자막 켜짐" : L"크롬 자막 꺼짐",
                lastCapTip);
+        // Repeat state lives in the tooltip, never as button text
+        // (v2.0.39 rule); the icon/accent shows it at a glance.
+        updTip(g_btnRepeat,
+               std::wstring(L"반복: ") +
+                   RepeatModeLabel(g_set.repeatMode) +
+                   L" (누르면 반복없음→전체반복→한개반복)",
+               lastRepeatTip);
     }
     if (g_musicLabel) {
         std::wstring file;
@@ -17678,6 +17868,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         mkBtn(ID_AUDIO, L"오디오 트랙", L"오디오 트랙");
         g_btnCc = mkBtn(ID_CC, L"CC", L"내장 자막 (CC)", false);
         mkBtn(ID_PLAYLIST, L"재생목록", L"재생목록");
+        g_btnRepeat = mkBtn(ID_REPEAT, L"반복",
+                            L"반복: 전체반복 (누르면 반복없음→전체반복→한개반복)");
         g_btnMute = mkBtn(ID_MUTE, L"음소거", L"음소거");
         g_btnUpdate = mkBtn(ID_UPDATE, L"업데이트", L"새 버전 있음 — 업데이트");
         ShowWindow(g_btnUpdate, SW_HIDE);
@@ -17744,8 +17936,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  L"Segoe UI Symbol");
         // Re-font bar controls (icon buttons keep the icon font).
         int iconIds[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_AUDIO,
-                         ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL,
-                         ID_SETTINGS};
+                         ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
+                         ID_FULL, ID_SETTINGS};
         for (int id : iconIds) {
             HWND c = GetDlgItem(hwnd, id);
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_iconFont, TRUE);
@@ -17948,6 +18140,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CC: accent = g_set.ccOn; break;
         case ID_PLAYLIST:
             accent = g_playlistWnd && IsWindowVisible(g_playlistWnd); break;
+        case ID_REPEAT:
+            // 반복없음 = muted/off look, 전체/한개 = accent on.
+            accent = g_set.repeatMode != 0;
+            mutedToggle = g_set.repeatMode == 0;
+            break;
         case ID_MUTE: accent = g_set.muted; break;
         case ID_UPDATE: accent = true; break;
         default: break;
@@ -17969,6 +18166,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_CC: icon = ICON_CC; break;
         case ID_CAPTION_TOGGLE: icon = ICON_TRANSLATE; break;
         case ID_PLAYLIST: icon = ICON_PLAYLIST; break;
+        case ID_REPEAT:
+            icon = g_set.repeatMode == 1 ? ICON_REPEAT_ONE : ICON_REPEAT;
+            break;
         case ID_MUTE: icon = g_set.muted ? ICON_MUTED : ICON_SPEAKER; break;
         case ID_UPDATE: icon = ICON_UPDATE; break;
         case ID_FULL: icon = ICON_FULL; break;
@@ -18137,6 +18337,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_AUDIO: ShowButtonMenu(GetDlgItem(hwnd, ID_AUDIO), BuildAudioMenu()); return 0;
         case ID_CC: ShowButtonMenu(g_btnCc, BuildSubMenu()); return 0;
         case ID_PLAYLIST: TogglePlaylistWindow(); break;
+        case ID_REPEAT:
+            // 반복없음 -> 전체반복 -> 한개반복 순환 (v2.0.46).
+            g_set.repeatMode = NextRepeatMode(g_set.repeatMode);
+            SaveSettings();
+            SetStatusNote(std::wstring(L"반복: ") +
+                          RepeatModeLabel(g_set.repeatMode));
+            break;
         case ID_MUTE: ToggleMute(); break;
         case ID_UPDATE: OpenSettingsDialog(10); return 0;
         case ID_CAPTION_TOGGLE:
@@ -18355,7 +18562,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.45", std::wstring(kAppVersion) == L"2.0.45",
+    all &= check("version is 2.0.46", std::wstring(kAppVersion) == L"2.0.46",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -18406,6 +18613,7 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.folderDropAction == 0 &&
                      !g_set.folderDropRecursive &&
                      g_set.folderDropMedia == 1 &&
+                     Settings().repeatMode == 2 &&
                      Settings().folderDropAction == 1 &&
                      Settings().folderDropRecursive &&
                      Settings().folderDropMedia == 0 &&
@@ -18604,6 +18812,7 @@ static int RunSelfTest(const std::wstring& file) {
                                {ICON_AUDIO, L"", 38, false, false},
                                {ICON_CC, L"", 38, true, false},
                                {ICON_PLAYLIST, L"", 38, false, false},
+                               {ICON_REPEAT, L"", 38, true, false},
                                {ICON_SPEAKER, L"", 34, false, false},
                                {ICON_TRANSLATE, L"", 38, true, false},
                                {ICON_FULL, L"", 38, false, false},
@@ -18616,7 +18825,7 @@ static int RunSelfTest(const std::wstring& file) {
                                   false, false, t, 96, semi);
                     x += b.w + 6;
                 }
-                int rightW = 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 +
+                int rightW = 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 +
                              6 + 88 + 6 + 38 + 6 + 38 + 6 + 38;
                 int rx = W - 12 - rightW;
                 for (size_t i = 0; i < sizeof(right) / sizeof(right[0]);
@@ -18627,7 +18836,7 @@ static int RunSelfTest(const std::wstring& file) {
                                   b.muted, false, false, false, false, t,
                                   96, semi);
                     rx += b.w + 6;
-                    if (i == 4) {  // volume slider after mute
+                    if (i == 5) {  // volume slider after mute
                         RECT volRc{rx, 38, rx + 88, 66};
                         RECT vch{rx + 10, 50, rx + 78, 54};
                         RECT vth{rx + 56, 42, rx + 67, 62};
@@ -18772,7 +18981,7 @@ static int RunSelfTest(const std::wstring& file) {
                         (unsigned char*)bits + ((size_t)y * W + x) * 4;
                     return RGB(b[2], b[1], b[0]);
                 };
-                bool plOk = kPlaylistFontPx == 10 && kPlaylistRowH == 21 &&
+                bool plOk = kPlaylistFontPx == 11 && kPlaylistRowH == 23 &&
                             kSettingsFontPx == 12 &&
                             PlaylistDurationText(3725) == L"1:02:05" &&
                             PlaylistDurationText(754) == L"12:34" &&
@@ -18817,6 +19026,44 @@ static int RunSelfTest(const std::wstring& file) {
                            L"https://example.com/a.mp4") < 0;
                 bool cap = writeBmp(
                     L"D:\\tmp\\easyplayer_playlist_v2039.bmp", bits, W, H);
+                // Animated playing marker (v2.0.46): frame 0 vs 1
+                // must differ in the marker slot, paused must differ
+                // from both (pause glyph, no motion claim), and the
+                // pure height table must cycle.
+                {
+                    auto markerInk = [&]() {
+                        std::string sig;
+                        for (int y = 2; y < kPlaylistRowH - 2; y++)
+                            for (int x = 2; x < 24; x++)
+                                sig += px(x, y) == t.listSelBg ? '.' : '#';
+                        return sig;
+                    };
+                    RECT r0{0, 0, W, kPlaylistRowH};
+                    DrawPlaylistItem(dc, r0, rows[0].name,
+                                     PlaylistDurationText(rows[0].dur),
+                                     true, true, false, t, 96, listFont,
+                                     0, false, 0, false);
+                    std::string frame0 = markerInk();
+                    DrawPlaylistItem(dc, r0, rows[0].name,
+                                     PlaylistDurationText(rows[0].dur),
+                                     true, true, false, t, 96, listFont,
+                                     0, false, 1, false);
+                    std::string frame1 = markerInk();
+                    DrawPlaylistItem(dc, r0, rows[0].name,
+                                     PlaylistDurationText(rows[0].dur),
+                                     true, true, false, t, 96, listFont,
+                                     0, false, 1, true);
+                    std::string pausedSig = markerInk();
+                    bool animOk = frame0 != frame1 &&
+                                  pausedSig != frame0 &&
+                                  pausedSig != frame1 &&
+                                  PlaylistEqBarH(0, 0) !=
+                                      PlaylistEqBarH(1, 0) &&
+                                  PlaylistEqBarH(4, 1) ==
+                                      PlaylistEqBarH(0, 1);
+                    all &= check("playlist playing animation frames "
+                                 "(v2.0.46)", animOk);
+                }
                 char pd[160];
                 snprintf(pd, sizeof pd,
                          "fontPx=%d rowH=%d maxX=%d,%d,%d,%d,%d "
@@ -18824,8 +19071,8 @@ static int RunSelfTest(const std::wstring& file) {
                          kPlaylistFontPx, kPlaylistRowH, maxX[0], maxX[1],
                          maxX[2], maxX[3], maxX[4], nameRcs[1].right,
                          probed, cap ? 1 : 0);
-                all &= check("playlist smaller font + right-edge length "
-                             "(v2.0.42)",
+                all &= check("playlist font 11px + right-edge length "
+                             "(v2.0.46)",
                              plOk && cap, pd);
                 SelectObject(dc, oldBmp);
                 DeleteObject(bmp);
@@ -19024,12 +19271,19 @@ static int RunSelfTest(const std::wstring& file) {
                 // keep the playing index; main-window drop plays.
                 bool selOk = false;
                 int selStageOut = -1;
+                int selIdxAfter5 = -99, selIdxAfterDbl = -99;
+                int selHit5 = -99, selSel5 = -99;
+                int selListH = -99, selRow5Top = -99, selTopIdx = -99;
                 {
                     auto savedList = g_playlist;
                     auto savedNodes = g_plNodes;
                     int savedIndex = g_playIndex;
                     Settings savedSet2 = g_set;
                     g_set.captionOn = false;
+                    // Pin repeat off: fake files EOF instantly and
+                    // the v2.0.46 default (전체반복) would advance
+                    // the index under the click assertions.
+                    g_set.repeatMode = 0;
                     g_set.folderDropRecursive = true;
                     g_set.folderDropMedia = 0;
                     ReplacePlaylistTree(files, nodes);
@@ -19057,6 +19311,15 @@ static int RunSelfTest(const std::wstring& file) {
                             nullptr);
                         createdHere = g_playlistWnd != nullptr;
                     }
+                    // Row height grew to 23px in v2.0.46; a playlist
+                    // window left small by an earlier section would
+                    // put row 5 outside the list client area and
+                    // the synthetic clicks would miss. Size it so
+                    // all 6 rows are clickable.
+                    if (g_playlistWnd)
+                        SetWindowPos(g_playlistWnd, nullptr, 0, 0, 280,
+                                     480, SWP_NOZORDER | SWP_NOACTIVATE |
+                                              SWP_NOMOVE);
                     RefreshPlaylistUi();
                     selOk = g_playlistList &&
                             (int)SendMessageW(g_playlistList,
@@ -19096,8 +19359,29 @@ static int RunSelfTest(const std::wstring& file) {
                         selOk = selOk && g_playIndex == 1;  // d.mkv
                         if (selOk) selStage = 2;
                         clickRow(5, MK_LBUTTON, WM_LBUTTONDOWN);
+                        selIdxAfter5 = g_playIndex;
                         selOk = selOk && g_playIndex == 1;
+                        {
+                            RECT ir{};
+                            SendMessageW(g_playlistList,
+                                         LB_GETITEMRECT, 5,
+                                         (LPARAM)&ir);
+                            LRESULT hit = SendMessageW(
+                                g_playlistList, LB_ITEMFROMPOINT, 0,
+                                MAKELPARAM(60, (ir.top + ir.bottom) / 2));
+                            selHit5 = (int)LOWORD(hit) +
+                                      (HIWORD(hit) ? 1000 : 0);
+                            selSel5 = (int)SendMessageW(
+                                g_playlistList, LB_GETSEL, 5, 0);
+                            RECT lrc{};
+                            GetClientRect(g_playlistList, &lrc);
+                            selListH = (int)(lrc.bottom - lrc.top);
+                            selRow5Top = (int)ir.top;
+                            selTopIdx = (int)SendMessageW(
+                                g_playlistList, LB_GETTOPINDEX, 0, 0);
+                        }
                         clickRow(5, MK_LBUTTON, WM_LBUTTONDBLCLK);
+                        selIdxAfterDbl = g_playIndex;
                         selOk = selOk && g_playIndex == 3;  // b.mp4
                         if (selOk) selStage = 3;
                         clickRow(2, MK_LBUTTON | MK_SHIFT,
@@ -19132,12 +19416,15 @@ static int RunSelfTest(const std::wstring& file) {
                     g_set = savedSet2;
                     RefreshPlaylistUi();
                 }
-                char td[160];
+                char td[224];
                 snprintf(td, sizeof td,
                          "tree=%d dock=%d bold=%d sel=%d stage=%d "
-                         "files=%zu",
+                         "files=%zu idx5=%d idxDbl=%d hit5=%d sel5=%d "
+                         "listH=%d row5Top=%d topIdx=%d",
                          treeOk ? 1 : 0, dockOk ? 1 : 0, boldOk ? 1 : 0,
-                         selOk ? 1 : 0, selStageOut, files.size());
+                         selOk ? 1 : 0, selStageOut, files.size(),
+                         selIdxAfter5, selIdxAfterDbl, selHit5,
+                         selSel5, selListH, selRow5Top, selTopIdx);
                 all &= check("playlist tree/folder-icon/no-collapse/"
                              "click-play/add-split/dock (v2.0.44)",
                              treeOk && dockOk && boldOk && selOk, td);
@@ -19278,10 +19565,18 @@ static int RunSelfTest(const std::wstring& file) {
         double resumeMid = SavedResumePos(L"D:\\tmp\\a.mkv");
         StoreResumePos(L"D:\\tmp\\a.mkv", 595, 600);
         all &= check("repeat/recent/resume/audio logic",
+                     NextRepeatMode(0) == 2 && NextRepeatMode(2) == 1 &&
+                     NextRepeatMode(1) == 0 &&
+                     Settings().repeatMode == 2 &&
                      NextIndexOnEof(0, 3, 0) == 1 &&
                      NextIndexOnEof(2, 3, 0) == -1 &&
                      NextIndexOnEof(2, 3, 1) == 2 &&
                      NextIndexOnEof(2, 3, 2) == 0 &&
+                     NextIndexOnEof(0, 1, 0) == -1 &&
+                     NextIndexOnEof(0, 1, 2) == 0 &&
+                     NextIndexShuffle(2, 3, 1, 0) == 2 &&
+                     NextIndexShuffle(0, 1, 2, 5) == 0 &&
+                     NextIndexShuffle(0, 1, 0, 5) == -1 &&
                      g_set.recent.size() == 2 &&
                      g_set.recent[0] == L"D:\\tmp\\a.mkv" &&
                      std::fabs(resumeMid - 100) < 0.01 &&
@@ -21833,7 +22128,8 @@ static int RunSelfTest(const std::wstring& file) {
                                ICON_BACK, ICON_FWD, ICON_SPEED,
                                ICON_AUDIO, ICON_CC, ICON_TRANSLATE,
                                ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED,
-                               ICON_UPDATE, ICON_FULL, ICON_SETTINGS};
+                               ICON_UPDATE, ICON_FULL, ICON_SETTINGS,
+                               ICON_REPEAT, ICON_REPEAT_ONE};
             int savedSet = g_iconSetIndex;
             for (int setIdx = 0; setIdx < kIconSetCount; setIdx++) {
               g_iconSetIndex = setIdx;
@@ -21922,9 +22218,9 @@ static int RunSelfTest(const std::wstring& file) {
                        kIconSetCount == 4;
             iconOk = iconOk && switchOk;
             if (!switchOk) iconDetail += "BAD switch ";
-            // Icon sheet capture: 4 sets x 15 glyphs, dark+light.
+            // Icon sheet capture: 4 sets x 17 glyphs, dark+light.
             {
-                const int cell = 64, cols = 15;
+                const int cell = 64, cols = 17;
                 const int W = cols * cell;
                 const int H = kIconSetCount * 2 * cell;
                 BITMAPINFO bi{};
@@ -21950,7 +22246,7 @@ static int RunSelfTest(const std::wstring& file) {
                         DeleteObject(bg);
                         COLORREF fg = theme ? RGB(27, 32, 40)
                                             : RGB(238, 241, 245);
-                        for (int i = 0; i < 15; i++) {
+                        for (int i = 0; i < 17; i++) {
                             RECT rc{i * cell, y0, (i + 1) * cell,
                                     y0 + cell};
                             DrawBarIcon(dc, rc, icons[i], fg, 192);
