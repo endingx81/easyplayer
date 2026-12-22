@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.40";
+static const wchar_t* kAppVersion = L"2.0.41";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -1554,6 +1554,12 @@ struct Settings {
     bool resumePos = true;     // remember position per file
     int repeatMode = 0;        // 0 none (playlist once), 1 one file, 2 all
     bool shuffle = false;      // 끝나면 무작위 다음 파일
+    // 폴더 드롭/등록 (v2.0.41, user): how a dropped or menu-picked
+    // folder enters the playlist.
+    int folderDropAction = 1;  // 0 append only, 1 append+play first,
+                               // 2 replace playlist+play
+    bool folderDropRecursive = true;  // include subfolders
+    int folderDropMedia = 0;   // 0 music+video, 1 music only, 2 video only
     // 영상
     int aspectMode = 0;        // 0 original, 1 16:9, 2 4:3, 3 fill (stretch)
     int rotation = 0;          // 0/90/180/270
@@ -1671,6 +1677,9 @@ static void LoadSettings() {
     g_set.defaultRate = std::clamp(getD("defaultRate", 1.0), 0.25, 4.0);
     g_set.resumePos = getB("resumePos", true);
     g_set.repeatMode = std::clamp(getI("repeatMode", 0), 0, 2);
+    g_set.folderDropAction = std::clamp(getI("folderDropAction", 1), 0, 2);
+    g_set.folderDropRecursive = getB("folderDropRecursive", true);
+    g_set.folderDropMedia = std::clamp(getI("folderDropMedia", 0), 0, 2);
     g_set.aspectMode = std::clamp(getI("aspectMode", 0), 0, 3);
     g_set.rotation = getI("rotation", 0);
     if (g_set.rotation != 0 && g_set.rotation != 90 &&
@@ -1792,6 +1801,9 @@ static void SaveSettings() {
     num("defaultRate", g_set.defaultRate);
     boolean("resumePos", g_set.resumePos);
     integer("repeatMode", g_set.repeatMode);
+    integer("folderDropAction", g_set.folderDropAction);
+    boolean("folderDropRecursive", g_set.folderDropRecursive);
+    integer("folderDropMedia", g_set.folderDropMedia);
     integer("aspectMode", g_set.aspectMode);
     integer("rotation", g_set.rotation);
     integer("brightness", g_set.brightness);
@@ -1948,9 +1960,22 @@ static bool IsUrlPath(const std::wstring& path) {
            path.rfind(L"rtsp://", 0) == 0 ||
            path.rfind(L"rtmp://", 0) == 0;
 }
+// Folder media kind filter (v2.0.41): 0 music+video, 1 music only,
+// 2 video only. Music = the 음악 파일 연결 extension list.
+static bool MediaKindMatches(const std::wstring& path, int kind) {
+    if (kind == 1) return IsAudioFile(path);
+    if (kind == 2) return IsMediaFile(path) && !IsAudioFile(path);
+    return IsMediaFile(path);
+}
+static bool IsDirectoryPath(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES &&
+           (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
 // Media files directly inside a folder (not recursive), natural name
 // order (ep2 before ep10) for 폴더 열기 -> playlist.
-static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) {
+static std::vector<std::wstring> CollectFolderMedia(
+    const std::wstring& folder, int kind = 0) {
     std::vector<std::wstring> out;
     std::wstring pattern = folder + L"\\*";
     WIN32_FIND_DATAW fd;
@@ -1959,7 +1984,8 @@ static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::wstring name = fd.cFileName;
-        if (IsMediaFile(name)) out.push_back(folder + L"\\" + name);
+        if (MediaKindMatches(name, kind))
+            out.push_back(folder + L"\\" + name);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(out.begin(), out.end(),
@@ -1972,7 +1998,7 @@ static std::vector<std::wstring> CollectFolderMedia(const std::wstring& folder) 
 // Folder media including subfolders (폴더 열기 하위 포함), capped so a
 // whole drive does not hang the UI; natural order by full path.
 static std::vector<std::wstring> CollectFolderMediaRecursive(
-    const std::wstring& folder, size_t cap = 1000) {
+    const std::wstring& folder, size_t cap = 1000, int kind = 0) {
     std::vector<std::wstring> out;
     std::error_code ec;
     for (auto it = std::filesystem::recursive_directory_iterator(
@@ -1981,7 +2007,8 @@ static std::vector<std::wstring> CollectFolderMediaRecursive(
          !ec && it != std::filesystem::recursive_directory_iterator();
          it.increment(ec)) {
         if (out.size() >= cap) break;
-        if (it->is_regular_file(ec) && IsMediaFile(it->path().wstring()))
+        if (it->is_regular_file(ec) &&
+            MediaKindMatches(it->path().wstring(), kind))
             out.push_back(it->path().wstring());
     }
     std::sort(out.begin(), out.end(),
@@ -5335,7 +5362,7 @@ static long long g_captionRestartDueMs = 0;
 // for routing. The caption toggle does not affect sound at all.
 static bool MpvMuted() { return false; }
 static bool EnsureChromeForCaptions();  // defined in the caption section
-static void RefreshPlaylistUi();  // fwd
+static void RefreshPlaylistUi(int selIndex = -2);  // fwd (-2 = playing row)
 static void AdjustWindowForMedia(bool music);  // fwd (v2.0.39)
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
@@ -5869,8 +5896,105 @@ static bool SavePlaylistTo(const std::wstring& path) {
     CloseHandle(h);
     return ok;
 }
+static void LoadFiles(const std::vector<std::wstring>& files);  // fwd
+// Expand dropped/picked paths (v2.0.41): folders become their media
+// files per the folder settings (subfolders + music/video choice),
+// plain files pass through when playable (media / .m3u8 / URL);
+// subtitle files and other non-media are dropped here so they never
+// land in the playlist as unplayable rows.
+static std::vector<std::wstring> ExpandDroppedPaths(
+    const std::vector<std::wstring>& paths, bool* hasFolder = nullptr) {
+    std::vector<std::wstring> out;
+    if (hasFolder) *hasFolder = false;
+    for (auto& path : paths) {
+        if (IsDirectoryPath(path)) {
+            if (hasFolder) *hasFolder = true;
+            auto files = g_set.folderDropRecursive
+                ? CollectFolderMediaRecursive(path, 2000,
+                                              g_set.folderDropMedia)
+                : CollectFolderMedia(path, g_set.folderDropMedia);
+            out.insert(out.end(), files.begin(), files.end());
+        } else if (IsUrlPath(path) || IsMediaFile(path) ||
+                   IsPlaylistFile(path)) {
+            out.push_back(path);
+        }
+        if (out.size() >= 2000) break;
+    }
+    return out;
+}
+// Put collected folder files into the playlist per the folder-drop
+// action setting (0 append only / 1 append+play first added /
+// 2 replace+play). Shared by folder drop and the menu picker.
+static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
+                               const std::wstring& what) {
+    if (files.empty()) {
+        SetStatusNote(what + L": 재생할 미디어 파일이 없습니다");
+        return;
+    }
+    int action = std::clamp(g_set.folderDropAction, 0, 2);
+    if (action == 2) {
+        g_playlist = files;
+        LoadFileAt(0);
+    } else {
+        size_t firstAdded = g_playlist.size();
+        g_playlist.insert(g_playlist.end(), files.begin(), files.end());
+        if (action == 1) {
+            LoadFileAt((int)firstAdded);
+        } else {
+            RefreshPlaylistUi(firstAdded == 0 ? 0 : -2);
+        }
+    }
+    SetStatusNote(what + L": " + std::to_wstring(files.size()) +
+                  L"개 " +
+                  (action == 0 ? L"재생목록에 추가"
+                               : L"재생목록에 등록하고 재생"));
+}
+// Drop entry (main + playlist windows): plain files replace the
+// playlist and play at once (existing behavior); when a folder is
+// among the dropped paths the folder settings decide.
+static void HandleDroppedPaths(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return;
+    if (paths.size() == 1 && IsPlaylistFile(paths[0])) {
+        // handled by LoadFiles below
+    } else {
+        bool hasFolder = false;
+        auto files = ExpandDroppedPaths(paths, &hasFolder);
+        if (files.empty()) {
+            SetStatusNote(L"재생할 미디어 파일이 없습니다");
+            return;
+        }
+        if (hasFolder) {
+            AddFilesToPlaylist(files, L"폴더 드롭");
+            return;
+        }
+        // fall through with the filtered file list
+        if (files.size() == 1 && IsPlaylistFile(files[0])) {
+            // single playlist file: LoadFiles parses it
+        } else {
+            g_playlist = files;
+            LoadFileAt(0);
+            return;
+        }
+    }
+    // single .m3u8/.m3u
+    LoadFiles(paths);
+}
 static void LoadFiles(const std::vector<std::wstring>& files) {
     if (files.empty()) return;
+    // A folder handed in directly (command line / single instance)
+    // expands like a folder drop with replace+play.
+    bool anyFolder = false;
+    for (auto& f : files) if (IsDirectoryPath(f)) anyFolder = true;
+    if (anyFolder) {
+        auto expanded = ExpandDroppedPaths(files);
+        if (expanded.empty()) {
+            SetStatusNote(L"폴더에 재생할 미디어 파일이 없습니다");
+            return;
+        }
+        g_playlist = expanded;
+        LoadFileAt(0);
+        return;
+    }
     // A single .m3u8/.m3u opens as a playlist, not as media.
     if (files.size() == 1 && IsPlaylistFile(files[0])) {
         auto list = ParsePlaylistFile(files[0]);
@@ -6640,6 +6764,7 @@ enum {
     ID_MENU_SORT_ASC, ID_MENU_SORT_DESC, ID_MENU_SHUFFLE,
     ID_MENU_ALWAYS_TOP, ID_MENU_WINSIZE_100, ID_MENU_WINSIZE_50,
     ID_MENU_WINSIZE_FIT, ID_PL_PLAY, ID_PL_REMOVE, ID_PL_EXPLORER,
+    ID_MENU_FOLDER_TO_PLAYLIST,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
     ID_ROTATE_BASE = 3520, ID_SUBDELAY_BASE = 3540,
@@ -12588,6 +12713,24 @@ static void OpenFolderDialog(bool recursive = false) {
     }
     LoadFiles(files);
 }
+// 폴더를 재생목록에 등록 (v2.0.41, user): pick a folder and add it
+// per the folder settings (action / subfolders / music-video),
+// same as dropping the folder onto the player.
+static void OpenFolderToPlaylistDialog() {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = g_main;
+    bi.lpszTitle =
+        L"폴더를 재생목록에 등록 — 동작 방식은 설정 > 재생에서 고릅니다";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {};
+    bool ok = SHGetPathFromIDListW(pidl, path) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!ok || !path[0]) return;
+    auto files = ExpandDroppedPaths({path});
+    AddFilesToPlaylist(files, L"폴더 등록");
+}
 
 static void SavePlaylistDialog() {
     if (g_playlist.empty()) {
@@ -13026,6 +13169,8 @@ static HMENU BuildOpenMenu() {
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER, L"폴더 열기");
     AppendMenuW(m, MF_STRING, ID_MENU_OPEN_FOLDER_REC,
                 L"폴더 열기 (하위 폴더 포함)");
+    AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
+                L"폴더를 재생목록에 등록…");
     AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_LOAD,
                 L"재생목록 불러오기 (.m3u8)…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildRecentMenu(), L"최근 파일");
@@ -13413,6 +13558,8 @@ static HMENU BuildPlaylistMenu() {
                 ID_MENU_PLAYLIST_SAVE, L"재생목록 저장 (.m3u8)…");
     AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_LOAD,
                 L"재생목록 불러오기 (.m3u8)…");
+    AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
+                L"폴더를 재생목록에 등록…");
     return m;
 }
 static HMENU BuildContextMenu() {
@@ -13596,6 +13743,7 @@ static void HandleMenuCommand(int id) {
     case ID_MENU_OPEN: OpenDialog(); break;
     case ID_MENU_OPEN_FOLDER: OpenFolderDialog(); break;
     case ID_MENU_OPEN_FOLDER_REC: OpenFolderDialog(true); break;
+    case ID_MENU_FOLDER_TO_PLAYLIST: OpenFolderToPlaylistDialog(); break;
     case ID_MENU_PLAYLIST_SAVE: SavePlaylistDialog(); break;
     case ID_MENU_PLAYLIST_LOAD: LoadPlaylistDialog(); break;
     case ID_MENU_SORT_ASC:
@@ -13751,8 +13899,8 @@ static int PlaylistW() { return DpiScale(PLAYLIST_W, g_dpi); }
 // file length right-aligned at the row's right edge. The name gets
 // the remaining width and ellipsizes before the time column, so a
 // long name can never run under the time.
-static const int kPlaylistFontPx = 12;   // at 96 DPI (was g_font 14)
-static const int kPlaylistRowH = 26;     // at 96 DPI (was 32)
+static const int kPlaylistFontPx = 11;   // at 96 DPI (12 in v2.0.39)
+static const int kPlaylistRowH = 23;     // at 96 DPI (26 in v2.0.39)
 static std::wstring PlaylistDurationText(double sec) {
     if (sec <= 0 || !std::isfinite(sec)) return L"--:--";
     return Utf8ToWide(FmtTime(sec));
@@ -13923,7 +14071,11 @@ static RECT DrawPlaylistItem(HDC dc, const RECT& rcItem,
     }
     return nameRc;
 }
-static void RefreshPlaylistUi() {
+// selIndex -2 = select the playing row; -1 = no selection; >=0 =
+// select that row (caret too). Multi-selection (Shift/Ctrl, v2.0.41)
+// is cleared back to the single row here; callers that must keep a
+// selection position pass it explicitly.
+static void RefreshPlaylistUi(int selIndex) {
     if (!g_playlistList) return;
     g_playlistRefreshing = true;
     SendMessageW(g_playlistList, LB_RESETCONTENT, 0, 0);
@@ -13931,10 +14083,173 @@ static void RefreshPlaylistUi() {
         std::wstring label = BaseName(g_playlist[i]);
         SendMessageW(g_playlistList, LB_ADDSTRING, 0, (LPARAM)label.c_str());
     }
-    if (g_playIndex >= 0)
-        SendMessageW(g_playlistList, LB_SETCURSEL, g_playIndex, 0);
+    int sel = selIndex == -2 ? g_playIndex : selIndex;
+    if (sel >= 0 && sel < (int)g_playlist.size()) {
+        SendMessageW(g_playlistList, LB_SETSEL, FALSE, (LPARAM)-1);
+        SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
+        SendMessageW(g_playlistList, LB_SETCARETINDEX, sel, FALSE);
+    }
     g_playlistRefreshing = false;
     QueuePlaylistDurations();  // no-op while the list is hidden
+}
+// Pure removal math (selftested): deleting rows, possibly including
+// the playing one. playNext >= 0 means "start playing this new
+// index" (the first survivor after the deleted playing row);
+// playNext == -2 means the playing row was deleted with no survivor
+// after it (stop); playNext == -1 means playback continues and
+// playIndex is just renumbered.
+struct PlaylistRemoval {
+    std::vector<std::wstring> list;
+    int playIndex = -1;
+    int playNext = -1;
+    int selIndex = -1;
+};
+static PlaylistRemoval ComputePlaylistRemoval(
+    const std::vector<std::wstring>& list, int playIndex,
+    std::vector<int> indices) {
+    PlaylistRemoval r;
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()),
+                  indices.end());
+    std::vector<bool> gone(list.size(), false);
+    int firstGone = -1;
+    for (int i : indices)
+        if (i >= 0 && i < (int)list.size()) {
+            gone[i] = true;
+            if (firstGone < 0) firstGone = i;
+        }
+    std::vector<int> newIndex(list.size(), -1);
+    for (size_t i = 0; i < list.size(); i++)
+        if (!gone[i]) {
+            newIndex[i] = (int)r.list.size();
+            r.list.push_back(list[i]);
+        }
+    bool playingGone = playIndex >= 0 && playIndex < (int)list.size() &&
+                       gone[playIndex];
+    if (playingGone) {
+        r.playNext = -2;
+        for (int i = playIndex + 1; i < (int)list.size(); i++)
+            if (!gone[i]) { r.playNext = newIndex[i]; break; }
+        r.playIndex = r.playNext >= 0 ? r.playNext : -1;
+    } else {
+        r.playIndex = playIndex >= 0 && playIndex < (int)list.size()
+                          ? newIndex[playIndex] : -1;
+    }
+    if (!r.list.empty() && firstGone >= 0)
+        r.selIndex = std::min(firstGone, (int)r.list.size() - 1);
+    return r;
+}
+static std::vector<int> SelectedPlaylistIndices() {
+    std::vector<int> out;
+    if (!g_playlistList) return out;
+    int count = (int)SendMessageW(g_playlistList, LB_GETSELCOUNT, 0, 0);
+    if (count > 0) {
+        std::vector<int> buf(count);
+        int got = (int)SendMessageW(g_playlistList, LB_GETSELITEMS,
+                                    count, (LPARAM)buf.data());
+        for (int i = 0; i < got; i++) out.push_back(buf[i]);
+    }
+    if (out.empty()) {
+        int caret = (int)SendMessageW(g_playlistList, LB_GETCURSEL, 0, 0);
+        if (caret >= 0) out.push_back(caret);
+    }
+    return out;
+}
+// Delete key / context menu (v2.0.41, user): remove every selected
+// row. Deleting the playing row starts the next survivor; with no
+// survivor after it, playback stops. Selection lands where the
+// first deleted row was.
+static void RemovePlaylistIndices(const std::vector<int>& indices) {
+    if (indices.empty() || g_playlist.empty()) return;
+    PlaylistRemoval r =
+        ComputePlaylistRemoval(g_playlist, g_playIndex, indices);
+    size_t removed = g_playlist.size() - r.list.size();
+    if (removed == 0) return;
+    g_playlist = r.list;
+    if (r.playNext >= 0) {
+        LoadFileAt(r.playNext);  // refreshes the list UI itself
+        RefreshPlaylistUi(r.selIndex);
+    } else if (r.playNext == -2) {
+        g_playIndex = -1;
+        g_pendingStart = false;
+        g_eofHandled = true;
+        g_mpv.SetProp("pause", "yes");
+        g_mpv.Cmd({"stop"});
+        BroadcastCmd("{\"cmd\":\"pause\"}");
+        {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            g_st.hasFile = false;
+            g_st.file.clear();
+        }
+        AdjustWindowForMedia(false);
+        if (g_main) SetWindowTextW(g_main, kAppName);
+        RefreshPlaylistUi(r.selIndex);
+        RefreshUi();
+    } else {
+        g_playIndex = r.playIndex;
+        RefreshPlaylistUi(r.selIndex);
+    }
+    SetStatusNote(L"재생목록에서 " + std::to_wstring(removed) +
+                  L"개 제거");
+}
+static bool g_playlistSuppressPlay = false;
+// Playlist list subclass: Delete removes the selection, Enter /
+// double-click plays the caret row, Ctrl/Shift clicks only change
+// the selection (no playback jump while range-selecting), and
+// drops landing on the list (which covers the whole playlist
+// window) forward to the playlist window handler.
+static std::map<HWND, WNDPROC> g_subclassed;  // defined here (v2.0.41)
+static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
+                                         WPARAM wp, LPARAM lp) {
+    WNDPROC orig = nullptr;
+    auto it = g_subclassed.find(hwnd);
+    if (it != g_subclassed.end()) orig = it->second;
+    auto forward = [&]() {
+        return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                    : DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    switch (msg) {
+    case WM_DROPFILES:
+        return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    case WM_KEYDOWN:
+        if (wp == VK_DELETE) {
+            RemovePlaylistIndices(SelectedPlaylistIndices());
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            int caret =
+                (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+            if (caret >= 0) LoadFileAt(caret);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        bool multi = (wp & (MK_CONTROL | MK_SHIFT)) != 0;
+        g_playlistSuppressPlay = multi;
+        LRESULT r = forward();
+        g_playlistSuppressPlay = false;
+        SetFocus(hwnd);
+        if (msg == WM_LBUTTONDBLCLK && !multi) {
+            int caret =
+                (int)SendMessageW(hwnd, LB_GETCURSEL, 0, 0);
+            if (caret >= 0 && caret != g_playIndex) LoadFileAt(caret);
+        }
+        return r;
+    }
+    }
+    return forward();
+}
+static std::vector<std::wstring> ReadDropFiles(HDROP drop) {
+    std::vector<std::wstring> files;
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < n; i++) {
+        wchar_t path[MAX_PATH];
+        if (DragQueryFileW(drop, i, path, MAX_PATH))
+            files.push_back(path);
+    }
+    DragFinish(drop);
+    return files;
 }
 static void DockPlaylistToMain() {
     if (!g_playlistWnd || !g_main || g_fullscreen) return;
@@ -13966,12 +14281,18 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_playlistWnd = hwnd;
         HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
         g_playlistList = CreateWindowExW(0, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY |
-                LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY |
+                LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT |
+                LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
             0, 0, 100, 100, hwnd, (HMENU)1, inst, nullptr);
         ApplyThemeChrome(hwnd);
         if (g_fontList) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_fontList, TRUE);
         DragAcceptFiles(hwnd, TRUE);
+        // The list covers the whole window, so drops land on it,
+        // not on the parent (v2.0.41: playlist drop never fired).
+        DragAcceptFiles(g_playlistList, TRUE);
+        g_subclassed[g_playlistList] = (WNDPROC)SetWindowLongPtrW(
+            g_playlistList, GWLP_WNDPROC, (LONG_PTR)PlaylistListProc);
         RefreshPlaylistUi();
         return 0;
     }
@@ -14062,22 +14383,17 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (g_dockSide) DockPlaylistToMain();
         return 0;
     case WM_COMMAND:
-        if (LOWORD(wp) == 1 && HIWORD(wp) == LBN_SELCHANGE && !g_playlistRefreshing) {
+        if (LOWORD(wp) == 1 && HIWORD(wp) == LBN_SELCHANGE &&
+            !g_playlistRefreshing && !g_playlistSuppressPlay &&
+            !(GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_SHIFT) & 0x8000)) {
             int sel = (int)SendMessageW(g_playlistList, LB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel != g_playIndex) LoadFileAt(sel);
-            else if (sel >= 0 && sel == g_playIndex) { /* already playing */ }
         }
         return 0;
     case WM_DROPFILES: {
-        HDROP drop = (HDROP)wp;
-        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-        std::vector<std::wstring> files;
-        for (UINT i = 0; i < n; i++) {
-            wchar_t path[MAX_PATH];
-            if (DragQueryFileW(drop, i, path, MAX_PATH)) files.push_back(path);
-        }
-        DragFinish(drop);
-        if (!files.empty()) LoadFiles(files);
+        auto files = ReadDropFiles((HDROP)wp);
+        if (!files.empty()) HandleDroppedPaths(files);
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -14086,14 +14402,23 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                    MAKELPARAM(pt.x, pt.y));
         int sel = (int)LOWORD(hit);
         bool outside = HIWORD(hit) != 0;
-        if (!outside && sel >= 0 && sel < (int)g_playlist.size())
-            SendMessageW(g_playlistList, LB_SETCURSEL, sel, 0);
-        else
+        if (!outside && sel >= 0 && sel < (int)g_playlist.size()) {
+            // Right-clicking inside a multi-selection keeps it;
+            // outside it, the clicked row becomes the selection.
+            if (!SendMessageW(g_playlistList, LB_GETSEL, sel, 0)) {
+                SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                             (LPARAM)-1);
+                SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
+                SendMessageW(g_playlistList, LB_SETCARETINDEX, sel,
+                             FALSE);
+            }
+        } else
             sel = -1;
         HMENU m = CreatePopupMenu();
         UINT f = MF_STRING | (sel < 0 ? MF_GRAYED : 0);
         AppendMenuW(m, f, ID_PL_PLAY, L"재생");
-        AppendMenuW(m, f, ID_PL_REMOVE, L"목록에서 제거");
+        AppendMenuW(m, f, ID_PL_REMOVE,
+                    L"선택 항목 목록에서 제거\tDel");
         AppendMenuW(m, f, ID_PL_EXPLORER, L"파일 위치 탐색기로 열기");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_MENU_SORT_ASC, L"이름순 정렬");
@@ -14101,6 +14426,8 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AppendMenuW(m, MF_STRING | (g_set.shuffle ? MF_CHECKED : 0),
                     ID_MENU_SHUFFLE, L"섞기 (끝나면 무작위 다음)");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
+                    L"폴더를 재생목록에 등록…");
         AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_SAVE,
                     L"재생목록 저장 (.m3u8)…");
         POINT sp = pt;
@@ -14111,15 +14438,7 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (cmd == ID_PL_PLAY && sel >= 0) {
             LoadFileAt(sel);
         } else if (cmd == ID_PL_REMOVE && sel >= 0) {
-            if (sel == g_playIndex) {
-                SetStatusNote(L"재생 중인 항목은 목록에서 제거할 수 없습니다");
-            } else {
-                std::wstring removed = g_playlist[sel];
-                g_playlist.erase(g_playlist.begin() + sel);
-                if (sel < g_playIndex) g_playIndex--;
-                RefreshPlaylistUi();
-                SetStatusNote(L"목록에서 제거: " + BaseName(removed));
-            }
+            RemovePlaylistIndices(SelectedPlaylistIndices());
         } else if (cmd == ID_PL_EXPLORER && sel >= 0) {
             std::wstring arg = L"/select,\"" + g_playlist[sel] + L"\"";
             ShellExecuteW(hwnd, L"open", L"explorer.exe", arg.c_str(),
@@ -14205,7 +14524,8 @@ enum {
     SID_HOTKEY_LIST, SID_HOTKEY_CHANGE, SID_HOTKEY_RESET,
     SID_ICONSET, SID_AUDIO_DEVICE,
     SID_APPLY, SID_SUB_BACK_ON, SID_SUB_BACK_COLOR, SID_SUB_BACK_OPACITY,
-    SID_ASSOC_SETTINGS
+    SID_ASSOC_SETTINGS, SID_FOLDER_ACTION, SID_FOLDER_RECURSIVE,
+    SID_FOLDER_MEDIA
 };
 static const int kSettingsHotkeyTab = 9;
 static const int kSettingsInfoTab = 10;
@@ -14214,6 +14534,7 @@ static const wchar_t* kSettingsTabs[] = {
     L"동영상 파일 연결", L"음악 파일 연결", L"스킨·화면", L"단축키",
     L"정보"};
 static const int kSettingsTabCount = 11;
+static const int kSettingsFontPx = 13;  // settings window (v2.0.41)
 static HWND g_settingsWnd = nullptr;
 static HWND g_setTabList = nullptr;
 static std::vector<std::pair<HWND, int>> g_setTabControls;
@@ -14224,6 +14545,8 @@ struct SetCtls {
     HWND startMode = nullptr, recentOn = nullptr, recentInfo = nullptr;
     HWND updateAuto = nullptr, singleInstance = nullptr;
     HWND skip = nullptr, rate = nullptr, resume = nullptr, repeat = nullptr;
+    HWND folderAction = nullptr, folderRecursive = nullptr;
+    HWND folderMedia = nullptr;
     HWND aspect = nullptr, rotation = nullptr;
     HWND bright = nullptr, contrast = nullptr, saturation = nullptr;
     HWND brightVal = nullptr, contrastVal = nullptr, saturationVal = nullptr;
@@ -14430,6 +14753,10 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     }
     d.resumePos = CtlCheckedOr(g_ctl.resume, d.resumePos);
     d.repeatMode = CtlSel(g_ctl.repeat, d.repeatMode);
+    d.folderDropAction = CtlSel(g_ctl.folderAction, d.folderDropAction);
+    d.folderDropRecursive =
+        CtlSel(g_ctl.folderRecursive, d.folderDropRecursive ? 0 : 1) == 0;
+    d.folderDropMedia = CtlSel(g_ctl.folderMedia, d.folderDropMedia);
     d.aspectMode = CtlSel(g_ctl.aspect, d.aspectMode);
     if (g_ctl.rotation) d.rotation = CtlSel(g_ctl.rotation, 0) * 90;
     d.brightness = CtlSlider(g_ctl.bright, d.brightness);
@@ -14722,7 +15049,7 @@ struct SettingsBuilder {
         static int scaledFontDpi = 0;
         if (!scaledFont || scaledFontDpi != dpi) {
             if (scaledFont) DeleteObject(scaledFont);
-            scaledFont = MakeDpiFont(dpi);
+            scaledFont = MakeUiFont(dpi, kSettingsFontPx, FW_NORMAL);
             scaledFontDpi = dpi;
         }
         font = scaledFont;
@@ -14730,7 +15057,7 @@ struct SettingsBuilder {
         static int semiDpi = 0;
         if (!semi || semiDpi != dpi) {
             if (semi) DeleteObject(semi);
-            semi = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+            semi = MakeUiFont(dpi, kSettingsFontPx, FW_SEMIBOLD);
             semiDpi = dpi;
         }
         semiFont = semi;
@@ -14872,8 +15199,26 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                  L"전체 목록 반복"},
                 g_set.repeatMode, SID_REPEAT);
             y += 44;
+            // 폴더 드롭/등록 (v2.0.41, user): folder drop and the
+            // 폴더를 재생목록에 등록 menu follow these three.
+            g_ctl.folderAction = combo(1, L"폴더 드롭 동작:", y,
+                {L"재생목록에 추가만", L"추가하고 첫 파일 재생",
+                 L"기존 목록 교체하고 재생"},
+                g_set.folderDropAction, SID_FOLDER_ACTION);
+            y += 40;
+            g_ctl.folderRecursive = combo(1, L"폴더 안 하위 폴더:", y,
+                {L"포함", L"제외"},
+                g_set.folderDropRecursive ? 0 : 1,
+                SID_FOLDER_RECURSIVE);
+            y += 40;
+            g_ctl.folderMedia = combo(1, L"폴더에서 가져올 파일:", y,
+                {L"음악과 영상 둘 다", L"음악만", L"영상만"},
+                g_set.folderDropMedia, SID_FOLDER_MEDIA);
+            y += 44;
             note(1, L"이어보기 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
-                    L"파일은 처음부터 재생됩니다.", y);
+                    L"파일은 처음부터 재생됩니다. 폴더 드롭 동작은 "
+                    L"우클릭 메뉴의 폴더를 재생목록에 등록에도 "
+                    L"적용됩니다.", y, 52);
         }
         break;
     case 2:
@@ -15368,7 +15713,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         static int scaledFontDpi = 0;
         if (!scaledFont || scaledFontDpi != dpi) {
             if (scaledFont) DeleteObject(scaledFont);
-            scaledFont = MakeDpiFont(dpi);
+            scaledFont = MakeUiFont(dpi, kSettingsFontPx, FW_NORMAL);
             scaledFontDpi = dpi;
         }
         HFONT font = scaledFont;
@@ -15388,7 +15733,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         static int semiFontDpi = 0;
         if (!semiFont || semiFontDpi != dpi) {
             if (semiFont) DeleteObject(semiFont);
-            semiFont = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+            semiFont = MakeUiFont(dpi, kSettingsFontPx, FW_SEMIBOLD);
             semiFontDpi = dpi;
         }
         auto group = [&](int tab) {
@@ -15515,7 +15860,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_MEASUREITEM: {
         auto* mis = (MEASUREITEMSTRUCT*)lp;
         if (mis->CtlID == SID_TABS) {
-            mis->itemHeight = (UINT)DpiScale(36, DpiForAnchor(hwnd));
+            mis->itemHeight = (UINT)DpiScale(32, DpiForAnchor(hwnd));
             return TRUE;
         }
         return FALSE;
@@ -15530,8 +15875,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         wchar_t buf[128] = {};
         SendMessageW(g_setTabList, LB_GETTEXT, dis->itemID, (LPARAM)buf);
         int dpi = DpiForAnchor(hwnd);
-        HFONT font = MakeUiFont(dpi, 14, FW_NORMAL);
-        HFONT semi = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+        HFONT font = MakeUiFont(dpi, kSettingsFontPx, FW_NORMAL);
+        HFONT semi = MakeUiFont(dpi, kSettingsFontPx, FW_SEMIBOLD);
         DrawSettingsTabItem(dis->hDC, dis->rcItem, buf,
                             (dis->itemState & ODS_SELECTED) != 0, dpi,
                             font, semi);
@@ -16043,7 +16388,7 @@ static void RefreshUi() {
 // of g_video, so that child (and g_video itself) are subclassed.
 // Clicks never pause; drag moves the window; double-click toggles
 // fullscreen; right-click opens the program menu; wheel is volume.
-static std::map<HWND, WNDPROC> g_subclassed;
+// (g_subclassed is declared with the playlist section, v2.0.41.)
 // Mouse gestures (v2.0.22): right-button drag on the video area.
 // A plain right-click still opens the menu; only a drag past the
 // threshold becomes a gesture, so nothing existing changes.
@@ -16153,6 +16498,10 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEWHEEL:
         return SendMessageW(g_main, WM_MOUSEWHEEL, wp, lp);
+    case WM_DROPFILES:
+        // Drops land on the video child, not the main window;
+        // forward (the main handler owns DragFinish).
+        return SendMessageW(g_main, WM_DROPFILES, wp, lp);
     case WM_LBUTTONDOWN:
         VideoPressBegin(hwnd, lp, true);
         return 0;
@@ -16196,12 +16545,14 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 static void SubclassVideoChildren() {
     if (!g_video) return;
+    DragAcceptFiles(g_video, TRUE);
     if (!g_subclassed.count(g_video)) {
         g_subclassed[g_video] =
             (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
     }
     EnumChildWindows(g_video, [](HWND c, LPARAM) -> BOOL {
         if (c == g_restoreOverlay) return TRUE;  // v2.0.33 overlay
+        DragAcceptFiles(c, TRUE);
         if (!g_subclassed.count(c)) {
             g_subclassed[c] =
                 (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)VideoProc);
@@ -16264,6 +16615,8 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
         InvalidateRect(hwnd, nullptr, FALSE);
     };
     switch (msg) {
+    case WM_DROPFILES:
+        return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -16377,6 +16730,8 @@ static LRESULT CALLBACK BarButtonProc(HWND hwnd, UINT msg, WPARAM wp,
     WNDPROC orig = nullptr;
     auto it = g_subclassed.find(hwnd);
     if (it != g_subclassed.end()) orig = it->second;
+    if (msg == WM_DROPFILES)
+        return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
     if (msg == WM_MOUSEMOVE && g_hoverBtn != hwnd) {
         if (g_hoverBtn) InvalidateRect(g_hoverBtn, nullptr, FALSE);
         g_hoverBtn = hwnd;
@@ -16391,6 +16746,20 @@ static LRESULT CALLBACK BarButtonProc(HWND hwnd, UINT msg, WPARAM wp,
                 : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Drop forwarder for main-window children without their own
+// subclass (bar background, time/status/music labels): child
+// windows cover the main window, so without this a drop on them
+// never reaches WM_DROPFILES (v2.0.41).
+static LRESULT CALLBACK DropForwardProc(HWND hwnd, UINT msg,
+                                        WPARAM wp, LPARAM lp) {
+    WNDPROC orig = nullptr;
+    auto it = g_subclassed.find(hwnd);
+    if (it != g_subclassed.end()) orig = it->second;
+    if (msg == WM_DROPFILES)
+        return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                : DefWindowProcW(hwnd, msg, wp, lp);
+}
 static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -16482,6 +16851,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             (HMENU)(intptr_t)ID_MUSIC, inst, nullptr);
         SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
         DragAcceptFiles(hwnd, TRUE);
+        // Every child accepts drops and forwards them to the main
+        // handler; buttons/sliders/video already have subclasses
+        // that forward, the rest get DropForwardProc (v2.0.41).
+        EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL {
+            DragAcceptFiles(c, TRUE);
+            if (!g_subclassed.count(c))
+                g_subclassed[c] = (WNDPROC)SetWindowLongPtrW(
+                    c, GWLP_WNDPROC, (LONG_PTR)DropForwardProc);
+            return TRUE;
+        }, 0);
         SetTimer(hwnd, 1, 500, nullptr);
         Layout();
         return 0;
@@ -16974,15 +17353,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DROPFILES: {
-        HDROP drop = (HDROP)wp;
-        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-        std::vector<std::wstring> files;
-        for (UINT i = 0; i < n; i++) {
-            wchar_t path[MAX_PATH];
-            if (DragQueryFileW(drop, i, path, MAX_PATH)) files.push_back(path);
-        }
-        DragFinish(drop);
-        if (!files.empty()) LoadFiles(files);
+        auto files = ReadDropFiles((HDROP)wp);
+        if (!files.empty()) HandleDroppedPaths(files);
         return 0;
     }
     case WM_SYSCOMMAND:
@@ -17120,7 +17492,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.40", std::wstring(kAppVersion) == L"2.0.40",
+    all &= check("version is 2.0.41", std::wstring(kAppVersion) == L"2.0.41",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -17130,6 +17502,8 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.singleInstance = false; g_set.defaultRate = 1.5;
         g_set.trayMinimize = true; g_set.shuffle = true;
         g_set.resumePos = false; g_set.repeatMode = 2;
+        g_set.folderDropAction = 0; g_set.folderDropRecursive = false;
+        g_set.folderDropMedia = 1;
         g_set.aspectMode = 1; g_set.rotation = 90;
         g_set.brightness = 20; g_set.contrast = -10; g_set.saturation = 15;
         g_set.gamma = 7; g_set.flipH = true; g_set.deinterlace = true;
@@ -17164,6 +17538,12 @@ static int RunSelfTest(const std::wstring& file) {
                      g_set.trayMinimize && g_set.shuffle &&
                      std::fabs(g_set.defaultRate - 1.5) < 0.01 &&
                      !g_set.resumePos && g_set.repeatMode == 2 &&
+                     g_set.folderDropAction == 0 &&
+                     !g_set.folderDropRecursive &&
+                     g_set.folderDropMedia == 1 &&
+                     Settings().folderDropAction == 1 &&
+                     Settings().folderDropRecursive &&
+                     Settings().folderDropMedia == 0 &&
                      g_set.aspectMode == 1 && g_set.rotation == 90 &&
                      g_set.brightness == 20 && g_set.contrast == -10 &&
                      g_set.saturation == 15 && g_set.gamma == 7 &&
@@ -17523,7 +17903,8 @@ static int RunSelfTest(const std::wstring& file) {
                         (unsigned char*)bits + ((size_t)y * W + x) * 4;
                     return RGB(b[2], b[1], b[0]);
                 };
-                bool plOk = kPlaylistFontPx < 14 && kPlaylistRowH < 32 &&
+                bool plOk = kPlaylistFontPx == 11 && kPlaylistRowH == 23 &&
+                            kSettingsFontPx == 13 &&
                             PlaylistDurationText(3725) == L"1:02:05" &&
                             PlaylistDurationText(754) == L"12:34" &&
                             PlaylistDurationText(7) == L"0:07" &&
@@ -17575,13 +17956,74 @@ static int RunSelfTest(const std::wstring& file) {
                          maxX[2], maxX[3], maxX[4], nameRcs[1].right,
                          probed, cap ? 1 : 0);
                 all &= check("playlist smaller font + right-edge length "
-                             "(v2.0.39)",
+                             "(v2.0.41)",
                              plOk && cap, pd);
                 SelectObject(dc, oldBmp);
                 DeleteObject(bmp);
                 DeleteDC(dc);
                 DeleteObject(listFont);
                 DeleteObject(listSemi);
+            }
+            // v2.0.41: folder collect options + playlist removal
+            // math (Del / Shift selection) + drop expansion filter.
+            {
+                std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
+                SHCreateDirectoryExW(nullptr, (base + L"\\sub").c_str(),
+                                     nullptr);
+                auto touch = [](const std::wstring& p) {
+                    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0,
+                                           nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+                };
+                touch(base + L"\\a.mp3");
+                touch(base + L"\\b.mp4");
+                touch(base + L"\\e.srt");
+                touch(base + L"\\sub\\c.flac");
+                touch(base + L"\\sub\\d.mkv");
+                auto names = [](const std::vector<std::wstring>& v) {
+                    std::wstring out;
+                    for (auto& p : v) out += BaseName(p) + L";";
+                    return out;
+                };
+                bool foldOk =
+                    names(CollectFolderMedia(base, 0)) == L"a.mp3;b.mp4;" &&
+                    names(CollectFolderMedia(base, 1)) == L"a.mp3;" &&
+                    names(CollectFolderMedia(base, 2)) == L"b.mp4;" &&
+                    names(CollectFolderMediaRecursive(base, 2000, 0)) ==
+                        L"a.mp3;b.mp4;c.flac;d.mkv;" &&
+                    names(CollectFolderMediaRecursive(base, 2000, 1)) ==
+                        L"a.mp3;c.flac;" &&
+                    names(CollectFolderMediaRecursive(base, 2000, 2)) ==
+                        L"b.mp4;d.mkv;";
+                Settings savedSet = g_set;
+                g_set.folderDropRecursive = true;
+                g_set.folderDropMedia = 1;
+                bool hasFolder = false;
+                auto expanded = ExpandDroppedPaths(
+                    {base, base + L"\\b.mp4", base + L"\\e.srt"},
+                    &hasFolder);
+                foldOk = foldOk && hasFolder &&
+                         names(expanded) == L"a.mp3;c.flac;b.mp4;";
+                g_set = savedSet;
+                // removal: middle rows, playing row, playing last
+                std::vector<std::wstring> list = {L"1", L"2", L"3",
+                                                  L"4", L"5"};
+                auto r1 = ComputePlaylistRemoval(list, 3, {0, 1});
+                auto r2 = ComputePlaylistRemoval(list, 1, {1, 2});
+                auto r3 = ComputePlaylistRemoval(list, 4, {3, 4});
+                auto r4 = ComputePlaylistRemoval(list, 0, {2});
+                foldOk = foldOk &&
+                    r1.list.size() == 3 && r1.playIndex == 1 &&
+                    r1.playNext == -1 && r1.selIndex == 0 &&
+                    r2.list.size() == 3 && r2.playNext == 1 &&
+                    r2.playIndex == 1 &&
+                    r3.list.size() == 3 && r3.playNext == -2 &&
+                    r3.playIndex == -1 && r3.selIndex == 2 &&
+                    r4.list.size() == 4 && r4.playIndex == 0 &&
+                    r4.playNext == -1 && r4.selIndex == 2;
+                all &= check("folder collect/drop expand + playlist "
+                             "removal math (v2.0.41)", foldOk);
             }
             // v2.0.39: icon-only buttons (on/off = accent, no state
             // text), skin-colored empty area, music window decision.
@@ -18750,7 +19192,9 @@ static int RunSelfTest(const std::wstring& file) {
                 checked(ID_THEME_BASE + ThemeIndexFromName("green")) &&
                 findId(ID_THEME_BASE) && findId(ID_THEME_BASE + 5) &&
                 open && open->text.find(L"Ctrl+O") != std::wstring::npos &&
-                findId(ID_MENU_OPEN_FOLDER) && findId(ID_MENU_STOP) &&
+                findId(ID_MENU_OPEN_FOLDER) &&
+                findId(ID_MENU_FOLDER_TO_PLAYLIST) &&
+                findId(ID_MENU_STOP) &&
                 findId(ID_MENU_INFO) && findId(ID_MENU_EXIT) &&
                 findId(ID_MENU_PLAYLIST) && findText(L"목록 창 열기/닫기") &&
                 mute && mute->text.find(L"\tM") != std::wstring::npos &&
