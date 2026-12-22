@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.47";
+static const wchar_t* kAppVersion = L"2.0.48";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -824,7 +824,8 @@ enum BarIcon {
     ICON_NONE = 0, ICON_OPEN, ICON_PLAY, ICON_PAUSE, ICON_BACK,
     ICON_FWD, ICON_SPEED, ICON_AUDIO, ICON_CC, ICON_TRANSLATE,
     ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED, ICON_UPDATE, ICON_FULL,
-    ICON_SETTINGS, ICON_REPEAT, ICON_REPEAT_ONE
+    ICON_SETTINGS, ICON_REPEAT, ICON_REPEAT_ONE,
+    ICON_SAVE, ICON_TRASH
 };
 struct SvgIconElement {
     int type;           // 0 = path, 1 = rect, 2 = circle
@@ -922,6 +923,18 @@ static const SvgIconElement kLucide_repeat_1[] = {
     {0, "M21 13v1a4 4 0 0 1-4 4H3", 0, 0, 0, 0, 0, 0},
     {0, "M11 10h1v4", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kLucide_save[] = {
+    {0, "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", 0, 0, 0, 0, 0, 0},
+    {0, "M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7", 0, 0, 0, 0, 0, 0},
+    {0, "M7 3v4a1 1 0 0 0 1 1h7", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kLucide_trash[] = {
+    {0, "M10 11v6", 0, 0, 0, 0, 0, 0},
+    {0, "M14 11v6", 0, 0, 0, 0, 0, 0},
+    {0, "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", 0, 0, 0, 0, 0, 0},
+    {0, "M3 6h18", 0, 0, 0, 0, 0, 0},
+    {0, "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsLucide[] = {
     {"folder-open", kLucide_folder_open, (int)(sizeof(kLucide_folder_open) / sizeof(kLucide_folder_open[0]))},
     {"play", kLucide_play, (int)(sizeof(kLucide_play) / sizeof(kLucide_play[0]))},
@@ -940,6 +953,8 @@ static const SvgIconGlyph kIconsLucide[] = {
     {"settings", kLucide_settings, (int)(sizeof(kLucide_settings) / sizeof(kLucide_settings[0]))},
     {"repeat", kLucide_repeat, (int)(sizeof(kLucide_repeat) / sizeof(kLucide_repeat[0]))},
     {"repeat-1", kLucide_repeat_1, (int)(sizeof(kLucide_repeat_1) / sizeof(kLucide_repeat_1[0]))},
+    {"save", kLucide_save, (int)(sizeof(kLucide_save) / sizeof(kLucide_save[0]))},
+    {"trash", kLucide_trash, (int)(sizeof(kLucide_trash) / sizeof(kLucide_trash[0]))},
 };
 static const SvgIconElement kTabler_folder_open[] = {
     {0, "M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2", 0, 0, 0, 0, 0, 0},
@@ -1029,6 +1044,18 @@ static const SvgIconElement kTabler_repeat_once[] = {
     {0, "M20 12v3a3 3 0 0 1 -3 3h-13m3 3l-3 -3l3 -3", 0, 0, 0, 0, 0, 0},
     {0, "M11 11l1 -1v4", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kTabler_device_floppy[] = {
+    {0, "M6 4h10l4 4v10a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2", 0, 0, 0, 0, 0, 0},
+    {0, "M10 14a2 2 0 1 0 4 0a2 2 0 1 0 -4 0", 0, 0, 0, 0, 0, 0},
+    {0, "M14 4l0 4l-6 0l0 -4", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kTabler_trash[] = {
+    {0, "M4 7l16 0", 0, 0, 0, 0, 0, 0},
+    {0, "M10 11l0 6", 0, 0, 0, 0, 0, 0},
+    {0, "M14 11l0 6", 0, 0, 0, 0, 0, 0},
+    {0, "M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12", 0, 0, 0, 0, 0, 0},
+    {0, "M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsTabler[] = {
     {"folder-open", kTabler_folder_open, (int)(sizeof(kTabler_folder_open) / sizeof(kTabler_folder_open[0]))},
     {"player-play", kTabler_player_play, (int)(sizeof(kTabler_player_play) / sizeof(kTabler_player_play[0]))},
@@ -1047,6 +1074,8 @@ static const SvgIconGlyph kIconsTabler[] = {
     {"settings", kTabler_settings, (int)(sizeof(kTabler_settings) / sizeof(kTabler_settings[0]))},
     {"repeat", kTabler_repeat, (int)(sizeof(kTabler_repeat) / sizeof(kTabler_repeat[0]))},
     {"repeat-once", kTabler_repeat_once, (int)(sizeof(kTabler_repeat_once) / sizeof(kTabler_repeat_once[0]))},
+    {"device-floppy", kTabler_device_floppy, (int)(sizeof(kTabler_device_floppy) / sizeof(kTabler_device_floppy[0]))},
+    {"trash", kTabler_trash, (int)(sizeof(kTabler_trash) / sizeof(kTabler_trash[0]))},
 };
 static const SvgIconElement kFluent_folder_open[] = {
     {0, "M3.50014 6.25C3.50014 5.2835 4.28364 4.5 5.25014 4.5H8.12882C8.32773 4.5 8.5185 4.57902 8.65915 4.71967L10.7198 6.78033C10.8605 6.92098 11.0512 7 11.2501 7H16.7501C17.7166 7 18.5001 7.7835 18.5001 8.75C18.5001 8.83602 18.5146 8.91866 18.5413 8.99561L8.71867 8.99561C7.37893 8.99561 6.14095 9.71035 5.47108 10.8706L3.50014 14.2844V6.25ZM2.00036 17.7883C2.02089 19.5656 3.468 21 5.25014 21H11.0001C11.0292 21 11.058 20.9983 11.0862 20.9951H16.2812C17.6209 20.9951 18.8589 20.2804 19.5288 19.1201L22.5596 13.8706C23.7748 11.7657 22.3337 9.14964 19.9567 9.00214C19.9848 8.92334 20.0001 8.83846 20.0001 8.75C20.0001 6.95507 18.5451 5.5 16.7501 5.5H11.5608L9.71981 3.65901C9.29786 3.23705 8.72556 3 8.12882 3H5.25014C3.45522 3 2.00014 4.45507 2.00014 6.25V17.71C1.9999 17.7362 1.99997 17.7623 2.00036 17.7883ZM8.71867 10.4956L19.745 10.4956C21.0921 10.4956 21.9341 11.9539 21.2605 13.1206L18.2297 18.3701C17.8278 19.0663 17.085 19.4951 16.2812 19.4951H5.25485C3.9077 19.4951 3.06573 18.0368 3.7393 16.8701L6.77011 11.6206C7.17204 10.9245 7.91482 10.4956 8.71867 10.4956Z", 0, 0, 0, 0, 0, 0},
@@ -1099,6 +1128,12 @@ static const SvgIconElement kFluent_arrow_repeat_all[] = {
 static const SvgIconElement kFluent_arrow_repeat_1[] = {
     {0, "m14.61 2.47l-.077-.067a.75.75 0 0 0-.983.067l-.068.078a.755.755 0 0 0 .068.987l1.971 1.977H8.5l-.233.004C4.785 5.639 2 8.51 2 12.036c0 1.69.64 3.23 1.692 4.39l.072.069a.751.751 0 0 0 1.08-1.033l-.2-.231A5 5 0 0 1 3.5 12.035c0-2.771 2.239-5.018 5-5.018h6.881l-1.832 1.84l-.067.078a.755.755 0 0 0 .068.987a.75.75 0 0 0 1.06 0l3.182-3.193l.067-.078a.755.755 0 0 0-.067-.987zm5.62 5.101a.751.751 0 0 0-1.05 1.066a5 5 0 0 1 1.31 3.09c.539.28 1.032.632 1.47 1.044q.04-.363.04-.736a6.5 6.5 0 0 0-1.697-4.395zM8.558 17.054h2.457a6.6 6.6 0 0 0 .07 1.505h-2.52l1.9 1.906l.066.077a.755.755 0 0 1-.067.987a.75.75 0 0 1-.976.073l-.084-.073l-3.182-3.193l-.067-.077a.755.755 0 0 1-.006-.902l.073-.085l3.182-3.194l.077-.067a.75.75 0 0 1 .899-.006l.084.073l.068.077a.755.755 0 0 1 .005.902l-.073.085zM23 17.5a5.5 5.5 0 1 1-11 0a5.5 5.5 0 0 1 11 0m-4.885-3.487a.5.5 0 0 0-.562.263a4.8 4.8 0 0 1-.613.828c-.334.373-.744.739-1.164.949a.5.5 0 1 0 .448.894c.489-.244.926-.616 1.276-.977v4.53a.5.5 0 0 0 1 0v-6a.5.5 0 0 0-.385-.487", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kFluent_save[] = {
+    {0, "M3 5.75C3 4.23122 4.23122 3 5.75 3H15.7145C16.5764 3 17.4031 3.34241 18.0126 3.9519L20.0481 5.98744C20.6576 6.59693 21 7.42358 21 8.28553V18.25C21 19.7688 19.7688 21 18.25 21H5.75C4.23122 21 3 19.7688 3 18.25V5.75ZM5.75 4.5C5.05964 4.5 4.5 5.05964 4.5 5.75V18.25C4.5 18.9404 5.05964 19.5 5.75 19.5H6V14.25C6 13.0074 7.00736 12 8.25 12H15.75C16.9926 12 18 13.0074 18 14.25V19.5H18.25C18.9404 19.5 19.5 18.9404 19.5 18.25V8.28553C19.5 7.8214 19.3156 7.37629 18.9874 7.0481L16.9519 5.01256C16.6918 4.75246 16.3582 4.58269 16 4.52344V7.25C16 8.49264 14.9926 9.5 13.75 9.5H9.25C8.00736 9.5 7 8.49264 7 7.25V4.5H5.75ZM16.5 19.5V14.25C16.5 13.8358 16.1642 13.5 15.75 13.5H8.25C7.83579 13.5 7.5 13.8358 7.5 14.25V19.5H16.5ZM8.5 4.5V7.25C8.5 7.66421 8.83579 8 9.25 8H13.75C14.1642 8 14.5 7.66421 14.5 7.25V4.5H8.5Z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kFluent_delete[] = {
+    {0, "M10 5H14C14 3.89543 13.1046 3 12 3C10.8954 3 10 3.89543 10 5ZM8.5 5C8.5 3.067 10.067 1.5 12 1.5C13.933 1.5 15.5 3.067 15.5 5H21.25C21.6642 5 22 5.33579 22 5.75C22 6.16421 21.6642 6.5 21.25 6.5H19.9309L18.7589 18.6112C18.5729 20.5334 16.9575 22 15.0263 22H8.97369C7.04254 22 5.42715 20.5334 5.24113 18.6112L4.06908 6.5H2.75C2.33579 6.5 2 6.16421 2 5.75C2 5.33579 2.33579 5 2.75 5H8.5ZM10.5 9.75C10.5 9.33579 10.1642 9 9.75 9C9.33579 9 9 9.33579 9 9.75V17.25C9 17.6642 9.33579 18 9.75 18C10.1642 18 10.5 17.6642 10.5 17.25V9.75ZM14.25 9C14.6642 9 15 9.33579 15 9.75V17.25C15 17.6642 14.6642 18 14.25 18C13.8358 18 13.5 17.6642 13.5 17.25V9.75C13.5 9.33579 13.8358 9 14.25 9ZM6.73416 18.4667C6.84577 19.62 7.815 20.5 8.97369 20.5H15.0263C16.185 20.5 17.1542 19.62 17.2658 18.4667L18.4239 6.5H5.57608L6.73416 18.4667Z", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsFluent[] = {
     {"folder_open", kFluent_folder_open, (int)(sizeof(kFluent_folder_open) / sizeof(kFluent_folder_open[0]))},
     {"play", kFluent_play, (int)(sizeof(kFluent_play) / sizeof(kFluent_play[0]))},
@@ -1117,6 +1152,8 @@ static const SvgIconGlyph kIconsFluent[] = {
     {"settings", kFluent_settings, (int)(sizeof(kFluent_settings) / sizeof(kFluent_settings[0]))},
     {"arrow_repeat_all", kFluent_arrow_repeat_all, (int)(sizeof(kFluent_arrow_repeat_all) / sizeof(kFluent_arrow_repeat_all[0]))},
     {"arrow_repeat_1", kFluent_arrow_repeat_1, (int)(sizeof(kFluent_arrow_repeat_1) / sizeof(kFluent_arrow_repeat_1[0]))},
+    {"save", kFluent_save, (int)(sizeof(kFluent_save) / sizeof(kFluent_save[0]))},
+    {"delete", kFluent_delete, (int)(sizeof(kFluent_delete) / sizeof(kFluent_delete[0]))},
 };
 static const SvgIconElement kPhosphor_folder_open[] = {
     {0, "M245,110.64A16,16,0,0,0,232,104H216V88a16,16,0,0,0-16-16H130.67L102.94,51.2a16.14,16.14,0,0,0-9.6-3.2H40A16,16,0,0,0,24,64V208h0a8,8,0,0,0,8,8H211.1a8,8,0,0,0,7.59-5.47l28.49-85.47A16.05,16.05,0,0,0,245,110.64ZM93.34,64,123.2,86.4A8,8,0,0,0,128,88h72v16H69.77a16,16,0,0,0-15.18,10.94L40,158.7V64Zm112,136H43.1l26.67-80H232Z", 0, 0, 0, 0, 0, 0},
@@ -1169,6 +1206,12 @@ static const SvgIconElement kPhosphor_repeat[] = {
 static const SvgIconElement kPhosphor_repeat_once[] = {
     {0, "M24,128A72.08,72.08,0,0,1,96,56H204.69L194.34,45.66a8,8,0,0,1,11.32-11.32l24,24a8,8,0,0,1,0,11.32l-24,24a8,8,0,0,1-11.32-11.32L204.69,72H96a56.06,56.06,0,0,0-56,56,8,8,0,0,1-16,0Zm200-8a8,8,0,0,0-8,8,56.06,56.06,0,0,1-56,56H51.31l10.35-10.34a8,8,0,0,0-11.32-11.32l-24,24a8,8,0,0,0,0,11.32l24,24a8,8,0,0,0,11.32-11.32L51.31,200H160a72.08,72.08,0,0,0,72-72A8,8,0,0,0,224,120m-88,40a8,8,0,0,0,8-8V104a8,8,0,0,0-11.58-7.16l-16,8a8,8,0,1,0,7.16,14.31l4.42-2.21V152A8,8,0,0,0,136,160Z", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kPhosphor_floppy_disk[] = {
+    {0, "M219.31,72,184,36.69A15.86,15.86,0,0,0,172.69,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V83.31A15.86,15.86,0,0,0,219.31,72ZM168,208H88V152h80Zm40,0H184V152a16,16,0,0,0-16-16H88a16,16,0,0,0-16,16v56H48V48H172.69L208,83.31ZM160,72a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h56A8,8,0,0,1,160,72Z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kPhosphor_trash[] = {
+    {0, "M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsPhosphor[] = {
     {"folder-open", kPhosphor_folder_open, (int)(sizeof(kPhosphor_folder_open) / sizeof(kPhosphor_folder_open[0]))},
     {"play", kPhosphor_play, (int)(sizeof(kPhosphor_play) / sizeof(kPhosphor_play[0]))},
@@ -1187,6 +1230,8 @@ static const SvgIconGlyph kIconsPhosphor[] = {
     {"gear", kPhosphor_gear, (int)(sizeof(kPhosphor_gear) / sizeof(kPhosphor_gear[0]))},
     {"repeat", kPhosphor_repeat, (int)(sizeof(kPhosphor_repeat) / sizeof(kPhosphor_repeat[0]))},
     {"repeat-once", kPhosphor_repeat_once, (int)(sizeof(kPhosphor_repeat_once) / sizeof(kPhosphor_repeat_once[0]))},
+    {"floppy-disk", kPhosphor_floppy_disk, (int)(sizeof(kPhosphor_floppy_disk) / sizeof(kPhosphor_floppy_disk[0]))},
+    {"trash", kPhosphor_trash, (int)(sizeof(kPhosphor_trash) / sizeof(kPhosphor_trash[0]))},
 };
 
 // Icon set registry: color theme (kThemes) and icon set are
@@ -1633,8 +1678,11 @@ struct Settings {
                                // v2.0.46 user: 메인 바 반복 버튼)
     bool repeatDefaultV46 = true;  // 전체반복 기본값 1회 마이그레이션 완료
     bool shuffle = false;      // 끝나면 무작위 다음 파일
-    // 폴더 드롭/등록 (v2.0.41, user): how a dropped or menu-picked
-    // folder enters the playlist.
+    // 폴더 등록 (v2.0.41, user): how a folder picked from the
+    // 폴더를 재생목록에 등록 menu enters the playlist. Since
+    // v2.0.48 this no longer governs drops: a main-window drop
+    // (file or folder) always replaces the playlist and plays,
+    // a playlist-window drop always appends only.
     int folderDropAction = 1;  // 0 append only, 1 append+play first,
                                // 2 replace playlist+play
     bool folderDropRecursive = true;  // include subfolders
@@ -5638,6 +5686,7 @@ static long long g_captionRestartDueMs = 0;
 static bool MpvMuted() { return false; }
 static bool EnsureChromeForCaptions();  // defined in the caption section
 static void RefreshPlaylistUi(int selIndex = -2);  // fwd (-2 = playing row)
+static void ClearPlaylist();  // fwd (v2.0.48 목록 지우기)
 static void AdjustWindowForMedia(bool music);  // fwd (v2.0.39)
 static void RefreshUi();          // fwd
 static void SeekTo(double pos);   // fwd
@@ -6332,14 +6381,17 @@ static size_t AppendPlaylistTree(const std::vector<std::wstring>& files,
     g_plNodes.insert(g_plNodes.end(), nodes.begin(), nodes.end());
     return firstAdded;
 }
-// Put collected folder files into the playlist per the folder-drop
-// action setting (0 append only / 1 append+play first added /
-// 2 replace+play). Shared by folder drop and the menu picker.
+// Put collected folder files into the playlist per the menu
+// folder-register action setting (0 append only / 1 append+play
+// first added / 2 replace+play). Used by the 폴더를 재생목록에
+// 등록 menu picker only -- drops never come through here since
+// v2.0.48 (main-window drop always replaces+plays, playlist-
+// window drop always appends; see HandleDroppedPaths).
 // appendOnly (v2.0.44, user: "실행창과 목록창에 파일 추가할때
 // 다르게 동작하게 해줘"): entries that start from the playlist
 // window only add to the list -- whatever is playing keeps
 // playing ("목록에 파일 추가하면 실행중인건 그냥 두고 목록이
-// 추가되어야지"); the setting governs the main window only.
+// 추가되어야지").
 static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
                                const std::vector<PlNode>& nodes,
                                const std::wstring& what,
@@ -6367,12 +6419,16 @@ static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
                   (action == 0 ? L"재생목록에 추가"
                                : L"재생목록에 등록하고 재생"));
 }
-// Drop entry, split by window (v2.0.44, user): on the main
-// (실행) window plain files replace the playlist and play at once
-// and a folder follows the folder settings, as before; on the
-// playlist (목록) window everything only joins the list -- the
-// playing file keeps playing and nothing starts by itself, even
-// when nothing is playing yet (double-click/Enter starts it).
+// Drop entry, split by window (v2.0.44 + v2.0.48, user): on the
+// main (실행) window EVERYTHING dropped -- files, folders, or a
+// mix -- replaces the playlist and plays the first file at once
+// ("플레이어 창에 다 올리면 왜 기존 목록을 유지하고 위에
+// 추가되지?"); the folder-register action setting does not apply
+// to drops. On the playlist (목록) window everything only joins
+// the list -- the playing file keeps playing and nothing starts
+// by itself, even when nothing is playing yet (double-click/
+// Enter starts it). Subfolder/media-kind collection settings
+// apply to folder expansion on both windows.
 static void HandleDroppedPaths(const std::vector<std::wstring>& paths,
                                bool playlistOnly = false) {
     if (paths.empty()) return;
@@ -6422,7 +6478,15 @@ static void HandleDroppedPaths(const std::vector<std::wstring>& paths,
             return;
         }
         if (hasFolder) {
-            AddFilesToPlaylist(files, nodes, L"폴더 드롭");
+            // Main-window folder drop: replace + play first,
+            // exactly like a file drop (v2.0.48). The old code
+            // followed folderDropAction (default append+play),
+            // so the folder landed on top of the old list.
+            ReplacePlaylistTree(files, nodes);
+            LoadFileAt(0);
+            SetStatusNote(L"폴더 드롭: " +
+                          std::to_wstring(files.size()) +
+                          L"개 기존 목록 교체하고 재생");
             return;
         }
         // fall through with the filtered file list
@@ -6757,6 +6821,11 @@ static std::wstring HotkeyHelpText() {
         L"Ctrl+U\tURL 열기\n"
         L"Esc\t미니 모드 끄기 (전체화면이 아닐 때)\n"
         L"우클릭\t메뉴 (열기/재생/영상/소리/자막/재생목록/스킨)\n"
+        L"목록 클릭\t선택만 (재생 안 함)\n"
+        L"목록 Enter / 더블클릭\t선택한 파일 재생\n"
+        L"목록 드래그\t선택한 항목 순서 이동 (Esc 취소)\n"
+        L"목록 Ctrl+A / Del\t전체 선택 / 선택 항목 제거\n"
+        L"목록 우클릭\t파일 메뉴 (제거/파일 정보/목록 저장·지우기)\n"
         L"F1\t설정창 단축키 탭 (키보드/마우스 구분, 수정 가능)\n\n"
         L"화면 클릭으로는 일시정지되지 않습니다. 재생/일시정지는 "
         L"스페이스바와 재생 버튼만 됩니다.";
@@ -7324,6 +7393,7 @@ enum {
     ID_MENU_SORT_ASC, ID_MENU_SORT_DESC, ID_MENU_SHUFFLE,
     ID_MENU_ALWAYS_TOP, ID_MENU_WINSIZE_100, ID_MENU_WINSIZE_50,
     ID_MENU_WINSIZE_FIT, ID_PL_PLAY, ID_PL_REMOVE, ID_PL_EXPLORER,
+    ID_PL_FILE_INFO, ID_PL_SAVE, ID_PL_CLEAR, ID_MENU_PLAYLIST_CLEAR,
     ID_MENU_FOLDER_TO_PLAYLIST,
     ID_SPEED_BASE = 3000, ID_AUDIO_BASE = 3100, ID_SUB_BASE = 3200,
     ID_RECENT_BASE = 3400, ID_REPEAT_BASE = 3500, ID_ASPECT_BASE = 3510,
@@ -13281,14 +13351,16 @@ static void OpenFolderDialog(bool recursive = false) {
     LoadFileAt(0);
 }
 // 폴더를 재생목록에 등록 (v2.0.41, user): pick a folder and add it
-// per the folder settings (action / subfolders / music-video),
-// same as dropping the folder onto the player.
+// per the folder settings (action / subfolders / music-video).
+// The action setting governs THIS menu entry only since v2.0.48;
+// dropping a folder on the main window always replaces+plays and
+// on the playlist window always appends.
 static void OpenFolderToPlaylistDialog(bool appendOnly = false) {
     BROWSEINFOW bi{};
     bi.hwndOwner = appendOnly && g_playlistWnd ? g_playlistWnd : g_main;
     bi.lpszTitle = appendOnly
         ? L"폴더를 재생목록에 등록 — 목록에만 추가하고 재생 중인 파일은 그대로 둡니다"
-        : L"폴더를 재생목록에 등록 — 동작 방식은 설정 > 재생에서 고릅니다";
+        : L"폴더를 재생목록에 등록 — 동작 방식은 설정 > 재생의 메뉴 폴더 등록 동작을 따릅니다";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return;
@@ -14130,6 +14202,8 @@ static HMENU BuildPlaylistMenu() {
                 L"재생목록 불러오기 (.m3u8)…");
     AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
                 L"폴더를 재생목록에 등록…");
+    AppendMenuW(m, MF_STRING | (g_playlist.empty() ? MF_GRAYED : 0),
+                ID_MENU_PLAYLIST_CLEAR, L"목록 지우기");
     return m;
 }
 static HMENU BuildContextMenu() {
@@ -14318,6 +14392,7 @@ static void HandleMenuCommand(int id, bool fromPlaylist = false) {
         OpenFolderToPlaylistDialog(fromPlaylist);
         break;
     case ID_MENU_PLAYLIST_SAVE: SavePlaylistDialog(); break;
+    case ID_MENU_PLAYLIST_CLEAR: ClearPlaylist(); break;
     case ID_MENU_PLAYLIST_LOAD: LoadPlaylistDialog(); break;
     case ID_MENU_SORT_ASC:
         if (SortPlaylist(false)) SetStatusNote(L"재생목록 이름순 정렬");
@@ -14462,6 +14537,9 @@ static void ShowContextMenu(int x, int y) {
 
 // ---------- playlist window (separate, docked, magnetic) ----------
 static HWND g_playlistList = nullptr;
+static HWND g_plSaveBtn = nullptr;   // 목록 저장 (v2.0.48)
+static HWND g_plClearBtn = nullptr;  // 목록 지우기 (v2.0.48)
+static void AddTooltipFor(HWND owner, HWND ctl, const wchar_t* text);
 static bool g_playlistRefreshing = false;
 // Playing-row animation (v2.0.46): frame advances on a playlist
 // timer only while the window is visible and playback runs.
@@ -14775,6 +14853,29 @@ static void InvalidatePlaylistFileRows(int fileIndex) {
         }
     }
 }
+static std::wstring g_playlistStatePathOverride;  // selftest only
+static bool g_restoringPlaylist = false;
+static std::wstring PlaylistStatePath() {
+    return g_playlistStatePathOverride.empty()
+               ? AppDataDir() + L"\\playlist-state.txt"
+               : g_playlistStatePathOverride;
+}
+static void SavePlaylistState() {
+    if (g_restoringPlaylist) return;
+    if (!PlaylistNodesConsistent()) RebuildPlaylistNodesFlat();
+    std::string s = "EPPL1\n" + std::to_string(g_playIndex) + "\n";
+    for (auto& n : g_plNodes) {
+        s += n.isFolder ? "D " : "F ";
+        s += std::to_string(n.depth) + " " + WideToUtf8(n.path) + "\n";
+    }
+    HANDLE h = CreateFileW(PlaylistStatePath().c_str(), GENERIC_WRITE,
+                           0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
+    CloseHandle(h);
+}
 static void RefreshPlaylistUiSel(int selIndex, int selNode) {
     if (!PlaylistNodesConsistent()) RebuildPlaylistNodesFlat();
     g_plVisible = VisiblePlaylistNodes(g_plNodes);
@@ -14852,10 +14953,72 @@ static void RefreshPlaylistUiSel(int selIndex, int selNode) {
     }
     g_plLastPlayFile = g_playIndex;
     g_playlistRefreshing = false;
+    SavePlaylistState();  // order survives restart (v2.0.48)
     QueuePlaylistDurations();  // no-op while the list is hidden
 }
 static void RefreshPlaylistUi(int selIndex) {
     RefreshPlaylistUiSel(selIndex, -1);
+}
+// Restore the saved playlist (order + folder tree + playing
+// index) without starting playback; the playing marker only
+// shows once a file is actually loaded. Returns false when
+// there is no usable saved list.
+static bool RestorePlaylistState() {
+    HANDLE h = CreateFileW(PlaylistStatePath().c_str(), GENERIC_READ,
+                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string data;
+    char buf[8192];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0)
+        data.append(buf, got);
+    CloseHandle(h);
+    std::vector<std::wstring> lines;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = data.find('\n', pos);
+        std::string line = data.substr(
+            pos, eol == std::string::npos ? std::string::npos
+                                          : eol - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(Utf8ToWide(line));
+        if (eol == std::string::npos) break;
+        pos = eol + 1;
+    }
+    if (lines.size() < 2 || lines[0] != L"EPPL1") return false;
+    int playIndex = _wtoi(lines[1].c_str());
+    std::vector<PlNode> nodes;
+    std::vector<std::wstring> files;
+    for (size_t i = 2; i < lines.size(); i++) {
+        const std::wstring& line = lines[i];
+        if (line.size() < 4 || line[1] != L' ') continue;
+        size_t sp = line.find(L' ', 2);
+        if (sp == std::wstring::npos) continue;
+        PlNode n;
+        n.isFolder = line[0] == L'D';
+        n.depth = std::clamp(_wtoi(line.substr(2, sp - 2).c_str()),
+                             0, 32);
+        n.path = line.substr(sp + 1);
+        if (n.path.empty()) continue;
+        if (!n.isFolder) {
+            n.fileIndex = (int)files.size();
+            files.push_back(n.path);
+        }
+        nodes.push_back(n);
+        if (files.size() >= 2000) break;
+    }
+    if (files.empty()) return false;
+    g_restoringPlaylist = true;
+    g_playlist = files;
+    g_plNodes = nodes;
+    g_playIndex = (playIndex >= 0 && playIndex < (int)files.size())
+                      ? playIndex
+                      : -1;
+    g_plRowSig.clear();
+    RefreshPlaylistUi();
+    g_restoringPlaylist = false;
+    return true;
 }
 // Repaint only the playing row (animation frames, pause flips):
 // invalidating the whole list every 140ms would flicker and burn
@@ -15024,16 +15187,385 @@ static void RemovePlaylistIndices(const std::vector<int>& indices) {
     SetStatusNote(L"재생목록에서 " + std::to_wstring(removed) +
                   L"개 제거");
 }
-// Playlist list subclass: Delete removes the selection, Enter /
-// double-click plays the caret row, and drops landing on the list
-// (which covers the whole playlist window) forward to the playlist
-// window handler. Clicking an unselected row only selects it, so
-// selecting for Del never jumps playback; clicking a row that is
-// already selected plays it (v2.0.44, user: "선택된 항목 클릭하면
-// 실행해, 선택안한 파일 실행할때만 더블클릭"). Shift/Ctrl clicks
+// Drag-reorder math (v2.0.48, user: "목록에서 선택한 파일을
+// 클릭해서 드래그하면 위치 이동. 선택된 여러 파일이면 함께
+// 이동"). Selected rows move as blocks: a folder row carries its
+// whole subtree, a file row moves alone (files inside a selected
+// folder are absorbed into its block). The node sequence itself
+// is rearranged -- never regrouped by folder -- so dropping into
+// another folder cannot snap back. Depth follows the insertion
+// context (the row that will follow the block; at the end a
+// folder block keeps its own depth, a file joins the last row's
+// level), descendants keep their relative depth, and folders
+// left empty are pruned. Playback identity follows the playing
+// file; the flat order is rebuilt from the moved nodes, so the
+// next track follows the new order.
+struct PlaylistMove {
+    std::vector<PlNode> nodes;
+    std::vector<std::wstring> list;
+    int playIndex = -1;
+    std::vector<int> selectedRows;
+    bool changed = false;
+};
+static PlaylistMove ComputePlaylistMove(
+    const std::vector<PlNode>& nodes,
+    const std::vector<std::wstring>& list, int playIndex,
+    std::vector<int> selectedRows, int insertBefore) {
+    PlaylistMove r;
+    r.nodes = nodes;
+    r.list = list;
+    r.playIndex = playIndex;
+    int n = (int)nodes.size();
+    if (n == 0 || selectedRows.empty()) return r;
+    std::sort(selectedRows.begin(), selectedRows.end());
+    selectedRows.erase(
+        std::unique(selectedRows.begin(), selectedRows.end()),
+        selectedRows.end());
+    // Blocks: [begin, end) row ranges, absorbing nested selections.
+    std::vector<std::pair<int, int>> blocks;
+    std::vector<bool> taken(n, false);
+    for (int row : selectedRows) {
+        if (row < 0 || row >= n || taken[row]) continue;
+        int end = row + 1;
+        if (nodes[row].isFolder)
+            while (end < n && nodes[end].depth > nodes[row].depth)
+                end++;
+        blocks.push_back({row, end});
+        for (int i = row; i < end; i++) taken[i] = true;
+    }
+    if (blocks.empty()) return r;
+    insertBefore = std::clamp(insertBefore, 0, n);
+    // Dropping inside (or right at the start of) a dragged block
+    // is a no-op, not a regroup.
+    for (auto& b : blocks)
+        if (insertBefore > b.first && insertBefore < b.second)
+            return r;
+    int takenBefore = 0;
+    for (int i = 0; i < insertBefore; i++)
+        if (taken[i]) takenBefore++;
+    int insertAt = insertBefore - takenBefore;
+    // Insertion-context depth.
+    int contextDepth;
+    if (insertBefore < n)
+        contextDepth = nodes[insertBefore].depth;
+    else
+        contextDepth = nodes.back().depth;
+    struct Item {
+        PlNode node;
+        bool moved = false;
+        bool playing = false;
+    };
+    std::vector<Item> rest;
+    for (int i = 0; i < n; i++)
+        if (!taken[i])
+            rest.push_back({nodes[i], false,
+                            !nodes[i].isFolder &&
+                                nodes[i].fileIndex == playIndex});
+    std::vector<Item> movedItems;
+    for (auto& b : blocks) {
+        int rootDepth = nodes[b.first].depth;
+        int target = (insertBefore >= n && nodes[b.first].isFolder)
+                         ? rootDepth
+                         : contextDepth;
+        int delta = target - rootDepth;
+        for (int i = b.first; i < b.second; i++) {
+            Item it{nodes[i], true,
+                    !nodes[i].isFolder &&
+                        nodes[i].fileIndex == playIndex};
+            it.node.depth = std::max(0, it.node.depth + delta);
+            movedItems.push_back(it);
+        }
+    }
+    std::vector<Item> all;
+    all.insert(all.end(), rest.begin(), rest.begin() + insertAt);
+    all.insert(all.end(), movedItems.begin(), movedItems.end());
+    all.insert(all.end(), rest.begin() + insertAt, rest.end());
+    // Prune folders left with no file under them (same rule as
+    // PrunePlaylistNodes, keeping the moved/playing flags).
+    std::vector<Item> kept;
+    int fileDepth = -1;
+    for (size_t i = all.size(); i-- > 0;) {
+        if (!all[i].node.isFolder) {
+            fileDepth = all[i].node.depth;
+            kept.push_back(all[i]);
+        } else if (fileDepth > all[i].node.depth) {
+            kept.push_back(all[i]);
+        }
+    }
+    std::reverse(kept.begin(), kept.end());
+    r.nodes.clear();
+    r.list.clear();
+    r.playIndex = -1;
+    r.selectedRows.clear();
+    for (size_t i = 0; i < kept.size(); i++) {
+        PlNode node = kept[i].node;
+        if (!node.isFolder) {
+            if (kept[i].playing) r.playIndex = (int)r.list.size();
+            node.fileIndex = (int)r.list.size();
+            r.list.push_back(node.path);
+        }
+        if (kept[i].moved) r.selectedRows.push_back((int)i);
+        r.nodes.push_back(node);
+    }
+    r.changed = r.list != list || r.nodes.size() != nodes.size();
+    if (!r.changed) {
+        for (size_t i = 0; i < r.nodes.size(); i++)
+            if (r.nodes[i].isFolder != nodes[i].isFolder ||
+                r.nodes[i].path != nodes[i].path ||
+                r.nodes[i].depth != nodes[i].depth) {
+                r.changed = true;
+                break;
+            }
+    }
+    return r;
+}
+// Apply a drag move to the live playlist: order + tree + playing
+// index change, playback itself is never touched, selection
+// lands on the moved rows, and the new order is saved.
+static bool ApplyPlaylistMove(const std::vector<int>& selectedRows,
+                              int insertBefore) {
+    if (!PlaylistNodesConsistent()) RebuildPlaylistNodesFlat();
+    PlaylistMove r = ComputePlaylistMove(g_plNodes, g_playlist,
+                                         g_playIndex, selectedRows,
+                                         insertBefore);
+    if (!r.changed) return false;
+    g_plNodes = r.nodes;
+    g_playlist = r.list;
+    g_playIndex = r.playIndex;
+    g_plRowSig.clear();  // force a rebuild (labels may repeat)
+    RefreshPlaylistUi(-1);
+    if (g_playlistList && !r.selectedRows.empty()) {
+        SendMessageW(g_playlistList, LB_SETSEL, FALSE, (LPARAM)-1);
+        for (int row : r.selectedRows)
+            SendMessageW(g_playlistList, LB_SETSEL, TRUE, row);
+        SendMessageW(g_playlistList, LB_SETCARETINDEX,
+                     r.selectedRows[0], FALSE);
+    }
+    SetStatusNote(L"재생목록 순서 이동");
+    return true;
+}
+// 목록 지우기 (v2.0.48, user): empty the list only -- the file
+// that is playing keeps playing to its end (no confirmation;
+// modal minimization rule). The saved state is emptied too.
+static void ClearPlaylist() {
+    if (g_playlist.empty() && g_plNodes.empty()) return;
+    g_playlist.clear();
+    g_plNodes.clear();
+    g_playIndex = -1;
+    g_plRowSig.clear();
+    RefreshPlaylistUi(-1);
+    SetStatusNote(L"목록 지움 (재생 중인 파일은 계속 재생)");
+}
+// File info for one playlist row (v2.0.48 right-click): name,
+// full path, size, length, format/codecs. The playing file
+// reuses the full mpv-backed info; other files are probed with
+// the bundled ffmpeg header listing.
+static std::wstring PlaylistFileInfoText(const std::wstring& path) {
+    std::wstring cur;
+    { std::lock_guard<std::mutex> lk(g_st.mu); cur = g_st.file; }
+    if (!cur.empty() && cur == path && HasFileState())
+        return L"파일명: " + BaseName(path) + L"\n" + FileInfoText();
+    std::wstring s = L"파일명: " + BaseName(path) + L"\n";
+    s += L"전체 경로: " + path + L"\n";
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard,
+                            &fad)) {
+        long long sz =
+            ((long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        s += L"크기: " + FormatBytes(sz) + L"\n";
+    } else {
+        s += L"크기: 알 수 없음 (파일 없음)\n";
+    }
+    double dur = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_plDurMu);
+        auto it = g_plDurCache.find(path);
+        if (it != g_plDurCache.end()) dur = it->second;
+    }
+    std::string listing;
+    if (!IsUrlPath(path) && FileExists(path))
+        RunFfmpeg(L"-i " + QuoteArg(path), 15000, &listing);
+    if (dur <= 0) {
+        size_t pos = listing.find("Duration: ");
+        if (pos != std::string::npos) {
+            int h = 0, m = 0;
+            double sec = 0;
+            if (sscanf_s(listing.c_str() + pos + 10, "%d:%d:%lf", &h,
+                         &m, &sec) == 3)
+                dur = h * 3600 + m * 60 + sec;
+        }
+    }
+    s += L"재생시간: " +
+         (dur > 0 ? ClockText(dur) : std::wstring(L"알 수 없음")) +
+         L"\n";
+    std::wstring ext;
+    size_t dot = path.find_last_of(L'.');
+    if (dot != std::wstring::npos) ext = path.substr(dot + 1);
+    if (!ext.empty()) s += L"형식: " + ext + L"\n";
+    // Stream lines from the ffmpeg listing: codec + resolution /
+    // sample rate, one line per stream.
+    size_t pos = 0;
+    while ((pos = listing.find("Stream #", pos)) !=
+           std::string::npos) {
+        size_t eol = listing.find('\n', pos);
+        std::string line = listing.substr(
+            pos, eol == std::string::npos ? std::string::npos
+                                          : eol - pos);
+        struct Kind { const char* tag; const wchar_t* label; };
+        for (auto k : {Kind{": Video: ", L"영상 코덱: "},
+                       Kind{": Audio: ", L"소리 코덱: "},
+                       Kind{": Subtitle: ", L"자막 코덱: "}}) {
+            size_t at = line.find(k.tag);
+            if (at == std::string::npos) continue;
+            std::string rest = line.substr(at + strlen(k.tag));
+            // codec name up to the first comma, plus a resolution
+            // token when the listing carries one
+            std::string codec = rest.substr(0, rest.find(','));
+            s += k.label + Utf8ToWide(codec);
+            size_t res = rest.find("x", rest.find(','));
+            (void)res;
+            // resolution like 1920x1080 anywhere in the line
+            for (size_t i = 0; i + 2 < rest.size(); i++) {
+                if (isdigit((unsigned char)rest[i]) && rest[i + 1] == 'x' &&
+                    isdigit((unsigned char)rest[i + 2])) {
+                    size_t b = i;
+                    while (b > 0 &&
+                           isdigit((unsigned char)rest[b - 1]))
+                        b--;
+                    size_t e = i + 2;
+                    while (e < rest.size() &&
+                           isdigit((unsigned char)rest[e]))
+                        e++;
+                    s += L" " + Utf8ToWide(rest.substr(b, e - b));
+                    break;
+                }
+            }
+            s += L"\n";
+            break;
+        }
+        pos += 8;
+    }
+    return s;
+}
+static void ShowPlaylistFileInfo(int row) {
+    const PlNode* n = PlaylistRowNode(row);
+    if (!n || n->isFolder) return;
+    ShowModelessText(g_fileInfoWin, L"파일 정보",
+                     PlaylistFileInfoText(n->path));
+}
+// Playlist right-click menu (v2.0.48): file rows get 재생 /
+// 목록에서 제거 / 파일 정보 / 파일 위치, folder rows keep the
+// folder menu, empty area gets the list menu; 목록 저장/지우기
+// are in every variant.
+static HMENU BuildPlaylistContextMenu(int sel) {
+    const PlNode* selNode = PlaylistRowNode(sel);
+    HMENU m = CreatePopupMenu();
+    if (selNode) {
+        AppendMenuW(m, MF_STRING, ID_PL_PLAY,
+                    selNode->isFolder ? L"폴더 첫 파일 재생"
+                                      : L"재생");
+        AppendMenuW(m, MF_STRING, ID_PL_REMOVE,
+                    selNode->isFolder
+                        ? L"폴더 전체 목록에서 제거\tDel"
+                        : L"목록에서 제거\tDel");
+        if (!selNode->isFolder)
+            AppendMenuW(m, MF_STRING, ID_PL_FILE_INFO, L"파일 정보");
+        AppendMenuW(m, MF_STRING, ID_PL_EXPLORER,
+                    selNode->isFolder ? L"폴더 탐색기로 열기"
+                                      : L"파일 위치 탐색기로 열기");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, ID_MENU_SORT_ASC, L"이름순 정렬");
+    AppendMenuW(m, MF_STRING, ID_MENU_SORT_DESC, L"이름 역순 정렬");
+    AppendMenuW(m, MF_STRING | (g_set.shuffle ? MF_CHECKED : 0),
+                ID_MENU_SHUFFLE, L"섞기 (끝나면 무작위 다음)");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
+                L"폴더를 재생목록에 등록…");
+    AppendMenuW(m, MF_STRING | (g_playlist.empty() ? MF_GRAYED : 0),
+                ID_PL_SAVE, L"목록 저장 (.m3u8)…");
+    AppendMenuW(m, MF_STRING | (g_playlist.empty() ? MF_GRAYED : 0),
+                ID_PL_CLEAR, L"목록 지우기");
+    return m;
+}
+static void ShowPlaylistContextMenu(HWND owner, POINT screenPt,
+                                    int sel) {
+    HMENU m = BuildPlaylistContextMenu(sel);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                             screenPt.x, screenPt.y, 0, owner,
+                             nullptr);
+    DestroyMenu(m);
+    const PlNode* selNode = PlaylistRowNode(sel);
+    if (cmd == ID_PL_PLAY && sel >= 0) {
+        PlayPlaylistRow(sel);
+    } else if (cmd == ID_PL_REMOVE && sel >= 0) {
+        RemovePlaylistIndices(SelectedPlaylistIndices());
+    } else if (cmd == ID_PL_FILE_INFO && sel >= 0) {
+        ShowPlaylistFileInfo(sel);
+    } else if (cmd == ID_PL_SAVE) {
+        SavePlaylistDialog();
+    } else if (cmd == ID_PL_CLEAR) {
+        ClearPlaylist();
+    } else if (cmd == ID_PL_EXPLORER && sel >= 0 && selNode) {
+        if (selNode->isFolder) {
+            ShellExecuteW(owner, L"open", selNode->path.c_str(),
+                          nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            std::wstring arg =
+                L"/select,\"" + selNode->path + L"\"";
+            ShellExecuteW(owner, L"open", L"explorer.exe",
+                          arg.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+    } else if (cmd) {
+        // Entries from the playlist window add only (v2.0.44).
+        HandleMenuCommand(cmd, true);
+    }
+}
+// Playlist list subclass: Delete removes the selection, Ctrl+A
+// selects all, Enter / double-click plays the caret row, and
+// drops landing on the list forward to the playlist window
+// handler. A plain click only selects -- including clicking an
+// already-selected row (v2.0.48, user: the v2.0.44 selected-click
+// play was removed; play is Enter/double-click only). Dragging
+// selected rows reorders them (insertion line, Esc cancels, a
+// drag threshold separates drag from click). Shift/Ctrl clicks
 // and arrow keys only move the selection. Folder rows follow the
-// same rule (selected folder click plays its first file).
+// same rules (Enter/double-click plays the first file, dragging
+// moves the whole folder block).
 static std::map<HWND, WNDPROC> g_subclassed;  // defined here (v2.0.41)
+// Hi-res wheel remainder per list (v2.0.48): sub-notch deltas
+// accumulate so every 40 delta units move exactly one row.
+static std::map<HWND, int> g_playlistWheelRemainder;
+// Drag-reorder state (v2.0.48): candidate from mouse-down until
+// the threshold is crossed, then dragging with an insertion line.
+struct PlaylistDragState {
+    bool candidate = false;
+    bool dragging = false;
+    bool wasSelected = false;
+    int row = -1;
+    POINT start{};
+    int insertBefore = -1;
+    std::vector<int> rows;
+};
+static PlaylistDragState g_plDrag;
+static int PlaylistInsertLineY(HWND hwnd, int insertBefore) {
+    int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+    int itemH = (int)SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0);
+    if (itemH <= 0) itemH = kPlaylistRowH;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int y = (insertBefore - top) * itemH;
+    return std::clamp(y, 0, std::max(0, (int)rc.bottom - 2));
+}
+static void InvalidatePlaylistInsertLine(HWND hwnd,
+                                         int insertBefore) {
+    if (insertBefore < 0) return;
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int y = PlaylistInsertLineY(hwnd, insertBefore);
+    RECT band{0, std::max(0, y - 2), rc.right, y + 4};
+    InvalidateRect(hwnd, &band, FALSE);
+}
 static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
                                          WPARAM wp, LPARAM lp) {
     WNDPROC orig = nullptr;
@@ -15044,6 +15576,43 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
                     : DefWindowProcW(hwnd, msg, wp, lp);
     };
     switch (msg) {
+    case WM_MOUSEWHEEL: {
+        // Uniform wheel scrolling (v2.0.48, user: "목록에서
+        // 휠굴리면, 처음에는 강제로 느린느낌 후반에는 빠른느낌인데
+        // 똑같이 동작하게 해줘"). The stock listbox animates wheel
+        // scrolling with easing (SPI_GETLISTBOXSMOOTHSCROLLING),
+        // so it starts slow and speeds up. Handle it here instead:
+        // every notch (120 delta) moves exactly 3 rows at once,
+        // no animation, no acceleration; hi-res wheels accumulate
+        // proportionally (40 delta = 1 row).
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        int& rem = g_playlistWheelRemainder[hwnd];
+        rem += delta;
+        int rows = rem / 40;
+        rem -= rows * 40;
+        if (rows != 0) {
+            int count = (int)SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
+            int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+            int itemH = (int)SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            int page = itemH > 0
+                           ? std::max(1, (int)(rc.bottom - rc.top) / itemH)
+                           : 1;
+            int maxTop = std::max(0, count - page);
+            int newTop = std::clamp(top - rows, 0, maxTop);
+            if (newTop != top)
+                SendMessageW(hwnd, LB_SETTOPINDEX, newTop, 0);
+        }
+        return 0;
+    }
+    case WM_NCDESTROY: {
+        LRESULT r = forward();
+        g_plDrag = PlaylistDragState{};
+        g_playlistWheelRemainder.erase(hwnd);
+        g_subclassed.erase(hwnd);
+        return r;
+    }
     case WM_DROPFILES:
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
     case WM_SIZE: {
@@ -15059,8 +15628,24 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
         return r;
     }
     case WM_KEYDOWN:
+        if (wp == VK_ESCAPE && g_plDrag.candidate) {
+            InvalidatePlaylistInsertLine(hwnd, g_plDrag.insertBefore);
+            g_plDrag = PlaylistDragState{};
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return 0;
+        }
         if (wp == VK_DELETE) {
             RemovePlaylistIndices(SelectedPlaylistIndices());
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000)) {
+            // Ctrl+A: select every row, folder rows included
+            // (v2.0.48, user: "목록창에서 ctrl+a 동작하게 해줘
+            // 한번에 전체선택할수있게"). Selection only -- nothing
+            // plays; Del then removes the whole list. Alt+A is
+            // deliberately not bound (menu access keys).
+            SendMessageW(hwnd, LB_SETSEL, TRUE, (LPARAM)-1);
             return 0;
         }
         if (wp == VK_RETURN) {
@@ -15073,6 +15658,7 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
         bool multi = (wp & (MK_CONTROL | MK_SHIFT)) != 0;
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         int hitRow = -1;
         bool wasSelected = false;
         {
@@ -15083,31 +15669,159 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
                                            0) > 0;
             }
         }
-        LRESULT r = forward();
+        if (msg == WM_LBUTTONDBLCLK) {
+            // Double-click plays (Enter does too); a plain click
+            // never plays, selected row or not (v2.0.48). The
+            // first press of the double-click only selected.
+            LRESULT r = forward();
+            SetFocus(hwnd);
+            if (!multi && hitRow >= 0) {
+                int target = PlaylistRowPlayTarget(hitRow);
+                if (target >= 0 && target != g_playIndex)
+                    PlayPlaylistRow(hitRow);
+            }
+            return r;
+        }
+        if (multi || hitRow < 0) {
+            LRESULT r = forward();
+            SetFocus(hwnd);
+            return r;
+        }
+        // Plain press on a row: select it (preserving a multi-
+        // selection the press started in, so it can be dragged
+        // together) and arm a possible drag. Playback never
+        // starts here.
+        if (!wasSelected) forward();
         SetFocus(hwnd);
-        if (!multi && hitRow >= 0 &&
-            (msg == WM_LBUTTONDBLCLK || wasSelected)) {
-            // Double-click plays; a plain click plays only when
-            // the row was already selected before this click
-            // (v2.0.44). The first press of a double-click on an
-            // unselected row only selects, and the DBLCLK message
-            // (not a second DOWN) plays it once. Double-clicking
-            // an already-selected row plays on the first press;
-            // the DBLCLK that follows must not restart it, so the
-            // row/time of the last click-play is remembered.
-            static int lastClickPlayRow = -1;
-            static long long lastClickPlayMs = 0;
-            long long now = NowMs();
-            bool dup = msg == WM_LBUTTONDBLCLK &&
-                       hitRow == lastClickPlayRow &&
-                       now - lastClickPlayMs < 700;
-            const PlNode* n = PlaylistRowNode(hitRow);
-            int target = PlaylistRowPlayTarget(hitRow);
-            if (!dup && n && target >= 0 &&
-                target != g_playIndex) {
-                PlayPlaylistRow(hitRow);
-                lastClickPlayRow = hitRow;
-                lastClickPlayMs = now;
+        g_plDrag = PlaylistDragState{};
+        g_plDrag.candidate = true;
+        g_plDrag.wasSelected = wasSelected;
+        g_plDrag.row = hitRow;
+        g_plDrag.start = pt;
+        {
+            int count =
+                (int)SendMessageW(hwnd, LB_GETSELCOUNT, 0, 0);
+            if (count > 0) {
+                std::vector<int> buf(count);
+                int got = (int)SendMessageW(hwnd, LB_GETSELITEMS,
+                                            count, (LPARAM)buf.data());
+                for (int i = 0; i < got; i++)
+                    g_plDrag.rows.push_back(buf[i]);
+            }
+            if (g_plDrag.rows.empty()) g_plDrag.rows.push_back(hitRow);
+        }
+        SetCapture(hwnd);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!g_plDrag.candidate) break;
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (!g_plDrag.dragging) {
+            int dx = std::abs(pt.x - g_plDrag.start.x);
+            int dy = std::abs(pt.y - g_plDrag.start.y);
+            if (dx <= GetSystemMetrics(SM_CXDRAG) &&
+                dy <= GetSystemMetrics(SM_CYDRAG))
+                return 0;
+            g_plDrag.dragging = true;
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        int count = (int)SendMessageW(hwnd, LB_GETCOUNT, 0, 0);
+        int itemH = (int)SendMessageW(hwnd, LB_GETITEMHEIGHT, 0, 0);
+        if (itemH <= 0) itemH = kPlaylistRowH;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int top = (int)SendMessageW(hwnd, LB_GETTOPINDEX, 0, 0);
+        // Edge auto-scroll while dragging.
+        int page = std::max(1, (int)rc.bottom / itemH);
+        int maxTop = std::max(0, count - page);
+        if (pt.y < itemH / 2 && top > 0) {
+            SendMessageW(hwnd, LB_SETTOPINDEX, top - 1, 0);
+            top--;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (pt.y > (int)rc.bottom - itemH / 2 &&
+                   top < maxTop) {
+            SendMessageW(hwnd, LB_SETTOPINDEX, top + 1, 0);
+            top++;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        int rel = pt.y + itemH / 2;
+        int insertBefore = top + (rel >= 0 ? rel / itemH
+                                           : -((-rel + itemH - 1) /
+                                               itemH));
+        insertBefore = std::clamp(insertBefore, 0, count);
+        if (insertBefore != g_plDrag.insertBefore) {
+            InvalidatePlaylistInsertLine(hwnd,
+                                         g_plDrag.insertBefore);
+            g_plDrag.insertBefore = insertBefore;
+            InvalidatePlaylistInsertLine(hwnd, insertBefore);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!g_plDrag.candidate) break;
+        PlaylistDragState drag = g_plDrag;
+        g_plDrag = PlaylistDragState{};
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (drag.dragging) {
+            InvalidatePlaylistInsertLine(hwnd, drag.insertBefore);
+            if (drag.insertBefore >= 0)
+                ApplyPlaylistMove(drag.rows, drag.insertBefore);
+        } else if (drag.wasSelected && drag.row >= 0) {
+            // A click (no drag) inside a multi-selection collapses
+            // to the clicked row -- selection only, never play.
+            SendMessageW(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
+            SendMessageW(hwnd, LB_SETSEL, TRUE, drag.row);
+            SendMessageW(hwnd, LB_SETCARETINDEX, drag.row, FALSE);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (g_plDrag.candidate && (HWND)lp != hwnd) {
+            InvalidatePlaylistInsertLine(hwnd, g_plDrag.insertBefore);
+            g_plDrag = PlaylistDragState{};
+        }
+        break;
+    case WM_RBUTTONUP: {
+        // Right-click selects the row under the cursor (keeping a
+        // multi-selection it belongs to) and shows its menu.
+        if (g_plDrag.candidate) {
+            InvalidatePlaylistInsertLine(hwnd, g_plDrag.insertBefore);
+            g_plDrag = PlaylistDragState{};
+            if (GetCapture() == hwnd) ReleaseCapture();
+        }
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        int sel = -1;
+        LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
+        if (HIWORD(hit) == 0) sel = (int)LOWORD(hit);
+        if (sel >= 0 && sel < (int)g_plVisible.size()) {
+            if (!SendMessageW(hwnd, LB_GETSEL, sel, 0)) {
+                SendMessageW(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
+                SendMessageW(hwnd, LB_SETSEL, TRUE, sel);
+                SendMessageW(hwnd, LB_SETCARETINDEX, sel, FALSE);
+            }
+        } else {
+            sel = -1;
+        }
+        SetFocus(hwnd);
+        POINT sp = pt;
+        ClientToScreen(hwnd, &sp);
+        ShowPlaylistContextMenu(GetParent(hwnd), sp, sel);
+        return 0;
+    }
+    case WM_PAINT: {
+        LRESULT r = forward();
+        if (g_plDrag.dragging && g_plDrag.insertBefore >= 0) {
+            HDC dc = GetDC(hwnd);
+            if (dc) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                int y = PlaylistInsertLineY(hwnd,
+                                            g_plDrag.insertBefore);
+                RECT line{0, y, rc.right, y + 2};
+                HBRUSH br = CreateSolidBrush(Theme().accent);
+                FillRect(dc, &line, br);
+                DeleteObject(br);
+                ReleaseDC(hwnd, dc);
             }
         }
         return r;
@@ -15170,6 +15884,24 @@ static void DockPlaylistToMain() {
     SetWindowPos(g_playlistWnd, nullptr, x, y, sz.cx, sz.cy,
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
+// Playlist window layout: list fills the window above a bottom
+// bar holding 목록 저장 / 목록 지우기 icon buttons (v2.0.48).
+static void LayoutPlaylistWindow(int w, int h) {
+    int pad = DpiScale(6, g_dpi);
+    int barH = DpiScale(40, g_dpi);
+    if (g_playlistList)
+        MoveWindow(g_playlistList, pad, pad,
+                   std::max(0, w - pad * 2),
+                   std::max(0, h - pad * 2 - barH), TRUE);
+    int btnW = DpiScale(38, g_dpi);
+    int btnH = DpiScale(32, g_dpi);
+    int y = h - pad - btnH;
+    if (g_plClearBtn)
+        MoveWindow(g_plClearBtn, w - pad - btnW, y, btnW, btnH, TRUE);
+    if (g_plSaveBtn)
+        MoveWindow(g_plSaveBtn, w - pad - btnW * 2 - DpiScale(4, g_dpi),
+                   y, btnW, btnH, TRUE);
+}
 static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -15190,6 +15922,18 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         AllowDropMessages(g_playlistList);
         g_subclassed[g_playlistList] = (WNDPROC)SetWindowLongPtrW(
             g_playlistList, GWLP_WNDPROC, (LONG_PTR)PlaylistListProc);
+        // 목록 저장 / 목록 지우기 buttons (v2.0.48, user): icon
+        // only from the selected open-source set, tooltip names.
+        g_plSaveBtn = CreateWindowExW(
+            0, L"BUTTON", L"목록 저장",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0, 0, 10, 10, hwnd, (HMENU)(intptr_t)2, inst, nullptr);
+        g_plClearBtn = CreateWindowExW(
+            0, L"BUTTON", L"목록 지우기",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            0, 0, 10, 10, hwnd, (HMENU)(intptr_t)3, inst, nullptr);
+        AddTooltipFor(hwnd, g_plSaveBtn, L"목록 저장");
+        AddTooltipFor(hwnd, g_plClearBtn, L"목록 지우기");
         // Size the list to the client area now: a hidden window may
         // not get WM_SIZE until shown, leaving the list at its
         // 100x100 creation size (v2.0.46 selftest: row 5 fell
@@ -15197,21 +15941,16 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         {
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            int pad = DpiScale(6, g_dpi);
-            MoveWindow(g_playlistList, pad, pad,
-                       std::max(0, (int)(rc.right - rc.left) - pad * 2),
-                       std::max(0, (int)(rc.bottom - rc.top) - pad * 2),
-                       TRUE);
+            LayoutPlaylistWindow((int)(rc.right - rc.left),
+                                 (int)(rc.bottom - rc.top));
         }
         RefreshPlaylistUi();
         return 0;
     }
     case WM_SIZE: {
-        int pad = DpiScale(6, g_dpi);
         if (g_playlistList) {
-            MoveWindow(g_playlistList, pad, pad,
-                       std::max(0, (int)LOWORD(lp) - pad * 2),
-                       std::max(0, (int)HIWORD(lp) - pad * 2), TRUE);
+            LayoutPlaylistWindow((int)LOWORD(lp),
+                                 (int)HIWORD(lp));
             // Whole-client repaint at the new width (v2.0.47):
             // without it the right-aligned time/count ghosts at
             // every intermediate width during a drag-resize. The
@@ -15242,6 +15981,21 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_DRAWITEM: {
         auto* dis = (DRAWITEMSTRUCT*)lp;
+        if (dis->CtlID == 2 || dis->CtlID == 3) {
+            // 목록 저장/지우기: bar-button drawing on the list
+            // background so the pill matches the window.
+            ThemePalette t = Theme();
+            t.barBg = t.listBg;
+            t.barText = t.listText;
+            DrawBarButton(dis->hDC, dis->rcItem,
+                          dis->CtlID == 2 ? ICON_SAVE : ICON_TRASH,
+                          L"", false, false,
+                          (dis->itemState & ODS_SELECTED) != 0, false,
+                          (dis->itemState & ODS_DISABLED) != 0,
+                          (dis->itemState & ODS_FOCUS) != 0, t, g_dpi,
+                          g_fontList);
+            return TRUE;
+        }
         if (dis->CtlID != 1) return FALSE;
         if (dis->itemID == (UINT)-1) {
             HBRUSH bg = CreateSolidBrush(Theme().listBg);
@@ -15278,6 +16032,7 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             label = buf;
             rightText = PlaylistDurationText(0);
         }
+        if (!HasFileState()) current = false;
         bool rowPaused = current && !isFolder &&
                          g_mpv.GetFlag("pause", false);
         DrawPlaylistItem(dis->hDC, dis->rcItem, label, rightText,
@@ -15354,17 +16109,32 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_COMMAND:
+        // 목록 저장 / 목록 지우기 buttons (v2.0.48).
+        if (LOWORD(wp) == 2 && HIWORD(wp) == BN_CLICKED) {
+            SavePlaylistDialog();
+            return 0;
+        }
+        if (LOWORD(wp) == 3 && HIWORD(wp) == BN_CLICKED) {
+            ClearPlaylist();
+            return 0;
+        }
         // Selection change itself never plays: selecting an
         // unselected row, Shift/Ctrl select and arrow keys only
         // select, so Del right after selecting cannot jump
-        // playback. Clicking an already-selected row, double-click
-        // and Enter play (PlaylistListProc, v2.0.44).
+        // playback. A plain click never plays either (v2.0.48);
+        // double-click and Enter play (PlaylistListProc).
         return 0;
     case WM_KEYDOWN:
         // Del also works when the playlist window itself (not
-        // the list) has focus (v2.0.42).
+        // the list) has focus (v2.0.42); Ctrl+A select-all too
+        // (v2.0.48).
         if (wp == VK_DELETE) {
             RemovePlaylistIndices(SelectedPlaylistIndices());
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            !(GetKeyState(VK_MENU) & 0x8000) && g_playlistList) {
+            SendMessageW(g_playlistList, LB_SETSEL, TRUE, (LPARAM)-1);
             return 0;
         }
         break;
@@ -15376,17 +16146,19 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_RBUTTONUP: {
+        // Pad frame / bottom bar right-click: hit-test the list
+        // (pad-inset) and show the same row menu; rows themselves
+        // are handled in PlaylistListProc.
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        // The list sits pad-inset inside this window; item hit
-        // testing wants list client coordinates.
         int pad = DpiScale(6, g_dpi);
-        LRESULT hit = SendMessageW(g_playlistList, LB_ITEMFROMPOINT, 0,
-                                   MAKELPARAM(pt.x - pad, pt.y - pad));
-        int sel = (int)LOWORD(hit);
-        bool outside = HIWORD(hit) != 0;
-        if (!outside && sel >= 0 && sel < (int)g_plVisible.size()) {
-            // Right-clicking inside a multi-selection keeps it;
-            // outside it, the clicked row becomes the selection.
+        int sel = -1;
+        if (g_playlistList) {
+            LRESULT hit = SendMessageW(
+                g_playlistList, LB_ITEMFROMPOINT, 0,
+                MAKELPARAM(pt.x - pad, pt.y - pad));
+            if (HIWORD(hit) == 0) sel = (int)LOWORD(hit);
+        }
+        if (sel >= 0 && sel < (int)g_plVisible.size()) {
             if (!SendMessageW(g_playlistList, LB_GETSEL, sel, 0)) {
                 SendMessageW(g_playlistList, LB_SETSEL, FALSE,
                              (LPARAM)-1);
@@ -15394,55 +16166,12 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 SendMessageW(g_playlistList, LB_SETCARETINDEX, sel,
                              FALSE);
             }
-        } else
+        } else {
             sel = -1;
-        const PlNode* selNode = PlaylistRowNode(sel);
-        HMENU m = CreatePopupMenu();
-        UINT f = MF_STRING | (sel < 0 ? MF_GRAYED : 0);
-        AppendMenuW(m, f, ID_PL_PLAY,
-                    selNode && selNode->isFolder ? L"폴더 첫 파일 재생"
-                                                 : L"재생");
-        AppendMenuW(m, f, ID_PL_REMOVE,
-                    selNode && selNode->isFolder
-                        ? L"폴더 전체 목록에서 제거\tDel"
-                        : L"선택 항목 목록에서 제거\tDel");
-        AppendMenuW(m, f, ID_PL_EXPLORER,
-                    selNode && selNode->isFolder
-                        ? L"폴더 탐색기로 열기"
-                        : L"파일 위치 탐색기로 열기");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, ID_MENU_SORT_ASC, L"이름순 정렬");
-        AppendMenuW(m, MF_STRING, ID_MENU_SORT_DESC, L"이름 역순 정렬");
-        AppendMenuW(m, MF_STRING | (g_set.shuffle ? MF_CHECKED : 0),
-                    ID_MENU_SHUFFLE, L"섞기 (끝나면 무작위 다음)");
-        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, ID_MENU_FOLDER_TO_PLAYLIST,
-                    L"폴더를 재생목록에 등록…");
-        AppendMenuW(m, MF_STRING, ID_MENU_PLAYLIST_SAVE,
-                    L"재생목록 저장 (.m3u8)…");
+        }
         POINT sp = pt;
         ClientToScreen(hwnd, &sp);
-        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                 sp.x, sp.y, 0, hwnd, nullptr);
-        DestroyMenu(m);
-        if (cmd == ID_PL_PLAY && sel >= 0) {
-            PlayPlaylistRow(sel);
-        } else if (cmd == ID_PL_REMOVE && sel >= 0) {
-            RemovePlaylistIndices(SelectedPlaylistIndices());
-        } else if (cmd == ID_PL_EXPLORER && sel >= 0 && selNode) {
-            if (selNode->isFolder) {
-                ShellExecuteW(hwnd, L"open", selNode->path.c_str(),
-                              nullptr, nullptr, SW_SHOWNORMAL);
-            } else {
-                std::wstring arg =
-                    L"/select,\"" + selNode->path + L"\"";
-                ShellExecuteW(hwnd, L"open", L"explorer.exe",
-                              arg.c_str(), nullptr, SW_SHOWNORMAL);
-            }
-        } else if (cmd) {
-            // Entries from the playlist window add only (v2.0.44).
-            HandleMenuCommand(cmd, true);
-        }
+        ShowPlaylistContextMenu(hwnd, sp, sel);
         return 0;
     }
     case WM_CLOSE:
@@ -15456,6 +16185,8 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_plAnimTimerOn = false;
         g_playlistWnd = nullptr;
         g_playlistList = nullptr;
+        g_plSaveBtn = nullptr;
+        g_plClearBtn = nullptr;
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -16234,9 +16965,11 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                  L"전체 목록 반복"},
                 g_set.repeatMode, SID_REPEAT);
             y += 44;
-            // 폴더 드롭/등록 (v2.0.41, user): folder drop and the
-            // 폴더를 재생목록에 등록 menu follow these three.
-            g_ctl.folderAction = combo(1, L"폴더 드롭 동작:", y,
+            // 폴더 등록 (v2.0.41, user): the action governs the
+            // 폴더를 재생목록에 등록 menu only (v2.0.48); the
+            // subfolder/media-kind choices also apply when a
+            // folder is dropped on either window.
+            g_ctl.folderAction = combo(1, L"메뉴 폴더 등록 동작:", y,
                 {L"재생목록에 추가만", L"추가하고 첫 파일 재생",
                  L"기존 목록 교체하고 재생"},
                 g_set.folderDropAction, SID_FOLDER_ACTION);
@@ -16252,9 +16985,11 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             y += 44;
             note(1, L"영상 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
                     L"파일은 처음부터 재생됩니다. 음악 파일은 이 설정과 "
-                    L"무관하게 항상 처음부터 재생됩니다. 폴더 드롭 동작은 "
-                    L"우클릭 메뉴의 폴더를 재생목록에 등록에도 "
-                    L"적용됩니다.", y, 52);
+                    L"무관하게 항상 처음부터 재생됩니다. 플레이어 창에 "
+                    L"파일이나 폴더를 올리면 항상 기존 목록을 교체하고 "
+                    L"재생하고, 목록창에 올리면 목록에 추가만 합니다. "
+                    L"메뉴 폴더 등록 동작은 우클릭 메뉴의 폴더를 "
+                    L"재생목록에 등록에만 적용됩니다.", y, 66);
         }
         break;
     case 2:
@@ -17770,15 +18505,19 @@ static void SubclassVideoChildren() {
     }, 0);
 }
 
-static void AddTooltip(HWND ctl, const wchar_t* text) {
+static void AddTooltipFor(HWND owner, HWND ctl,
+                          const wchar_t* text) {
     if (!g_tooltip || !ctl) return;
     TOOLINFOW ti{};
     ti.cbSize = sizeof(ti);
     ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-    ti.hwnd = g_main;
+    ti.hwnd = owner;
     ti.uId = (UINT_PTR)ctl;
     ti.lpszText = (LPWSTR)text;
     SendMessageW(g_tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+}
+static void AddTooltip(HWND ctl, const wchar_t* text) {
+    AddTooltipFor(g_main, ctl, text);
 }
 
 // Seek/volume slider subclass (v2.0.25; ghost fix + hover v2.0.27).
@@ -18004,6 +18743,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_tooltip, TTM_SETMARGIN, 0, (LPARAM)&m);
         }
         if (g_font) SendMessageW(g_tooltip, WM_SETFONT, (WPARAM)g_font, TRUE);
+        if (g_plSaveBtn)
+            AddTooltipFor(g_playlistWnd, g_plSaveBtn, L"목록 저장");
+        if (g_plClearBtn)
+            AddTooltipFor(g_playlistWnd, g_plClearBtn, L"목록 지우기");
         auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip,
                          bool icon = true, DWORD extraStyle = 0) {
             // Owner-drawn so the skin theme colors every main-bar
@@ -18739,6 +19482,9 @@ static int RunSelfTest(const std::wstring& file) {
     // All settings writes during the test go to a temp file.
     g_settingsPathOverride = L"D:\\tmp\\easyplayer_selftest_settings.ini";
     DeleteFileW(g_settingsPathOverride.c_str());
+    g_playlistStatePathOverride =
+        L"D:\\tmp\\easyplayer_selftest_playlist_state.txt";
+    DeleteFileW(g_playlistStatePathOverride.c_str());
     g_set = Settings();
     std::string log;
     auto check = [&](const char* name, bool ok, const std::string& detail = "") {
@@ -18747,7 +19493,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.47", std::wstring(kAppVersion) == L"2.0.47",
+    all &= check("version is 2.0.48", std::wstring(kAppVersion) == L"2.0.48",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -19417,8 +20163,8 @@ static int RunSelfTest(const std::wstring& file) {
                              "removal math (v2.0.41)", foldOk);
             }
             // v2.0.43 tree/dock/no-bold + v2.0.44: folder icon,
-            // no collapse, selected-row click plays, playlist-
-            // window adds never interrupt playback.
+            // no collapse, click selects only (v2.0.48),
+            // playlist-window adds never interrupt playback.
             {
                 std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
                 // fixture from the v2.0.41 block: a.mp3 b.mp4 e.srt
@@ -19541,10 +20287,11 @@ static int RunSelfTest(const std::wstring& file) {
                     DeleteObject(lf);
                 }
                 // Click rules on the real playlist window
-                // (v2.0.44): unselected click selects only,
-                // selected click plays, double-click plays,
-                // Shift click only selects. Playlist-window adds
-                // keep the playing index; main-window drop plays.
+                // (v2.0.44, click-play removed v2.0.48): a plain
+                // click only selects, selected row or not;
+                // double-click plays; Shift click only selects.
+                // Playlist-window adds keep the playing index;
+                // main-window drop plays.
                 bool selOk = false;
                 int selStageOut = -1;
                 int selIdxAfter5 = -99, selIdxAfterDbl = -99;
@@ -19623,6 +20370,12 @@ static int RunSelfTest(const std::wstring& file) {
                             SendMessageW(
                                 g_playlistList, msg, keys,
                                 MAKELPARAM(60, (ir.top + ir.bottom) / 2));
+                            if (msg == WM_LBUTTONDOWN)
+                                SendMessageW(
+                                    g_playlistList, WM_LBUTTONUP,
+                                    keys,
+                                    MAKELPARAM(
+                                        60, (ir.top + ir.bottom) / 2));
                         };
                         // rows: 0 root 1 sub 2 c.flac 3 d.mkv
                         //       4 a.mp3 5 b.mp4 (playIndex 2 = a.mp3)
@@ -19631,12 +20384,15 @@ static int RunSelfTest(const std::wstring& file) {
                             SendMessageW(g_playlistList, LB_GETSEL,
                                          3, 0) > 0;
                         if (selOk) selStage = 1;
+                        // Clicking the already-selected row must
+                        // NOT play (v2.0.48 removed selected-click
+                        // play; Enter/double-click only).
                         clickRow(3, MK_LBUTTON, WM_LBUTTONDOWN);
-                        selOk = selOk && g_playIndex == 1;  // d.mkv
+                        selOk = selOk && g_playIndex == 2;
                         if (selOk) selStage = 2;
                         clickRow(5, MK_LBUTTON, WM_LBUTTONDOWN);
                         selIdxAfter5 = g_playIndex;
-                        selOk = selOk && g_playIndex == 1;
+                        selOk = selOk && g_playIndex == 2;
                         {
                             RECT ir{};
                             SendMessageW(g_playlistList,
@@ -22889,6 +23645,549 @@ static int RunSelfTest(const std::wstring& file) {
                          "(v2.0.47)",
                          flickOk, fd);
         }
+        // Playlist wheel uniformity (v2.0.48, user: "목록에서
+        // 휠굴리면, 처음에는 강제로 느린느낌 후반에는 빠른느낌인데
+        // 똑같이 동작하게 해줘"): the stock listbox eases wheel
+        // scrolling (smooth-scroll animation); PlaylistListProc
+        // now moves exactly 3 rows per notch immediately, hi-res
+        // deltas accumulate proportionally (40 = 1 row).
+        {
+            HWND wheelParent = CreateWindowExW(
+                0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 300,
+                280, nullptr, nullptr, GetModuleHandleW(nullptr),
+                nullptr);
+            HWND wheelList = CreateWindowExW(
+                0, L"LISTBOX", L"",
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL |
+                    LBS_OWNERDRAWFIXED | LBS_HASSTRINGS |
+                    LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL,
+                0, 0, 280, 230, wheelParent, (HMENU)1,
+                GetModuleHandleW(nullptr), nullptr);
+            g_subclassed[wheelList] = (WNDPROC)SetWindowLongPtrW(
+                wheelList, GWLP_WNDPROC, (LONG_PTR)PlaylistListProc);
+            SendMessageW(wheelList, LB_SETITEMHEIGHT, 0, 23);
+            for (int i = 0; i < 100; i++) {
+                wchar_t nm[32];
+                swprintf(nm, 32, L"track%03d.mp3", i);
+                SendMessageW(wheelList, LB_ADDSTRING, 0, (LPARAM)nm);
+            }
+            ShowWindow(wheelParent, SW_SHOWNOACTIVATE);
+            UpdateWindow(wheelList);
+            auto topIdx = [&]() {
+                return (int)SendMessageW(wheelList, LB_GETTOPINDEX,
+                                         0, 0);
+            };
+            auto wheel = [&](int delta) {
+                SendMessageW(wheelList, WM_MOUSEWHEEL,
+                             MAKEWPARAM(0, (WORD)(short)delta),
+                             MAKELPARAM(60, 60));
+                return topIdx();
+            };
+            // page = 230/23 = 10 rows, maxTop = 90
+            int t0 = topIdx();
+            int t1 = wheel(-120);   // notch down: +3
+            int t2 = wheel(-120);   // again: +3 (no easing/accel)
+            int t3 = wheel(-120);   // again: +3
+            int t4 = wheel(120);    // notch up: -3
+            int t5 = wheel(-40);    // hi-res third-notch: +1
+            int t6 = wheel(-40);    // +1
+            int t7 = wheel(-40);    // +1
+            int t8 = wheel(-10);    // sub-row: no move yet
+            int t9 = wheel(-10);
+            int t10 = wheel(-10);
+            int t11 = wheel(-10);   // accumulated 40: +1
+            SendMessageW(wheelList, LB_SETTOPINDEX, 90, 0);
+            int tEnd = wheel(-120);  // clamped at maxTop
+            SendMessageW(wheelList, LB_SETTOPINDEX, 1, 0);
+            int tStart = wheel(120);  // clamped at 0
+            bool wheelOk = t0 == 0 && t1 == 3 && t2 == 6 && t3 == 9 &&
+                           t4 == 6 && t5 == 7 && t6 == 8 && t7 == 9 &&
+                           t8 == 9 && t9 == 9 && t10 == 9 && t11 == 10 &&
+                           tEnd == 90 && tStart == 0;
+            DestroyWindow(wheelParent);
+            char wd[160];
+            snprintf(wd, sizeof wd,
+                     "tops=%d,%d,%d,%d,%d,%d,%d,%d,%d end=%d start=%d",
+                     t1, t2, t3, t4, t5, t6, t7, t8, t11, tEnd, tStart);
+            all &= check("playlist wheel uniform 3 rows/notch "
+                         "(v2.0.48)",
+                         wheelOk, wd);
+        }
+        // Main-window drop replaces, playlist-window drop appends
+        // (v2.0.48, user: "목록창에 파일 폴더 올릴때는 목록에
+        // 추가되는게 맞는데 플레이어 창에 다 올리면 왜 기존 목록을
+        // 유지하고 위에 추가되지?"). folderDropAction stays at the
+        // old append+play value on purpose: drops must ignore it.
+        {
+            std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
+            auto savedList48 = g_playlist;
+            auto savedNodes48 = g_plNodes;
+            int savedIndex48 = g_playIndex;
+            Settings savedSet48 = g_set;
+            g_set.captionOn = false;
+            g_set.repeatMode = 0;
+            g_set.folderDropAction = 1;  // append+play (menu only now)
+            g_set.folderDropRecursive = true;
+            g_set.folderDropMedia = 0;
+            g_playlist = {base + L"\\a.mp3", base + L"\\b.mp4"};
+            RebuildPlaylistNodesFlat();
+            g_playIndex = 1;
+            // main-window folder drop: replace + play first
+            HandleDroppedPaths({base}, false);
+            bool dropOk = g_playlist.size() == 4 && g_playIndex == 0 &&
+                          BaseName(g_playlist[0]) == L"c.flac" &&
+                          g_plNodes.size() == 6;
+            int stage48 = dropOk ? 1 : 0;
+            // playlist-window folder drop: append only, playing kept
+            HandleDroppedPaths({base}, true);
+            dropOk = dropOk && g_playlist.size() == 8 &&
+                     g_playIndex == 0;
+            if (dropOk) stage48 = 2;
+            // playlist-window file drop: append only
+            HandleDroppedPaths({base + L"\\a.mp3"}, true);
+            dropOk = dropOk && g_playlist.size() == 9 &&
+                     g_playIndex == 0;
+            if (dropOk) stage48 = 3;
+            // main-window file drop: replace + play
+            HandleDroppedPaths({base + L"\\b.mp4"}, false);
+            dropOk = dropOk && g_playlist.size() == 1 &&
+                     g_playIndex == 0;
+            if (dropOk) stage48 = 4;
+            // main-window mixed folder+file drop: replace + play
+            HandleDroppedPaths({base, base + L"\\a.mp3"}, false);
+            dropOk = dropOk && g_playlist.size() == 5 &&
+                     g_playIndex == 0;
+            if (dropOk) stage48 = 5;
+            g_playlist = savedList48;
+            g_plNodes = savedNodes48;
+            g_playIndex = savedIndex48;
+            g_set = savedSet48;
+            if (g_playlistList) RefreshPlaylistUi();
+            char dd48[96];
+            snprintf(dd48, sizeof dd48, "stage=%d", stage48);
+            all &= check("main drop replaces / playlist drop "
+                         "appends (v2.0.48)",
+                         dropOk, dd48);
+        }
+        // Playlist Ctrl+A select-all (v2.0.48, user: "목록창에서
+        // ctrl+a 동작하게 해줘 한번에 전체선택할수있게"; Alt+A
+        // deliberately unbound). Folder rows included, selection
+        // only (no play), Del afterwards clears the whole list.
+        {
+            std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
+            auto savedListA = g_playlist;
+            auto savedNodesA = g_plNodes;
+            int savedIndexA = g_playIndex;
+            Settings savedSetA = g_set;
+            g_set.captionOn = false;
+            g_set.repeatMode = 0;
+            std::vector<PlNode> nodesA;
+            std::vector<std::wstring> filesA;
+            CollectFolderTree(base, true, 0, 2000, nodesA, filesA);
+            ReplacePlaylistTree(filesA, nodesA);  // 4 files, 6 rows
+            g_playIndex = 2;
+            bool createdPlA = false;
+            if (!g_playlistWnd) {
+                HINSTANCE instA = GetModuleHandleW(nullptr);
+                WNDCLASSW pcA{};
+                pcA.style = CS_HREDRAW | CS_VREDRAW;
+                pcA.lpfnWndProc = PlaylistProc;
+                pcA.hInstance = instA;
+                pcA.lpszClassName = L"EasyPlayerPlaylist";
+                pcA.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                pcA.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+                RegisterClassW(&pcA);  // may already exist
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW, L"EasyPlayerPlaylist",
+                    L"재생목록 - EasyPlayer",
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                        WS_THICKFRAME,
+                    0, 0, 320, 480, nullptr, nullptr, instA, nullptr);
+                createdPlA = g_playlistWnd != nullptr;
+            }
+            bool selAllOk = false;
+            int selCountA = -1, rowCountA = -1;
+            if (g_playlistWnd && g_playlistList) {
+                RefreshPlaylistUi();
+                rowCountA = (int)SendMessageW(g_playlistList,
+                                              LB_GETCOUNT, 0, 0);
+                SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                             (LPARAM)-1);
+                // Plain A and Alt+A must not select anything.
+                SendMessageW(g_playlistList, WM_KEYDOWN, 'A', 0);
+                SendMessageW(g_playlistList, WM_SYSKEYDOWN, 'A', 0);
+                int selBefore = (int)SendMessageW(
+                    g_playlistList, LB_GETSELCOUNT, 0, 0);
+                BYTE ks[256] = {};
+                GetKeyboardState(ks);
+                BYTE savedCtrl = ks[VK_CONTROL];
+                ks[VK_CONTROL] = 0x80;
+                SetKeyboardState(ks);
+                SendMessageW(g_playlistList, WM_KEYDOWN, 'A', 0);
+                ks[VK_CONTROL] = savedCtrl;
+                SetKeyboardState(ks);
+                selCountA = (int)SendMessageW(g_playlistList,
+                                              LB_GETSELCOUNT, 0, 0);
+                selAllOk = rowCountA == 6 && selBefore == 0 &&
+                           selCountA == rowCountA &&
+                           g_playIndex == 2;  // selection only
+                // Del with everything selected clears the list.
+                SendMessageW(g_playlistList, WM_KEYDOWN, VK_DELETE, 0);
+                selAllOk = selAllOk && g_playlist.empty();
+            }
+            if (createdPlA && g_playlistWnd) {
+                DestroyWindow(g_playlistWnd);
+                g_playlistWnd = nullptr;
+                g_playlistList = nullptr;
+                g_plRowSig.clear();
+                g_dockSide = 0;
+            }
+            g_playlist = savedListA;
+            g_plNodes = savedNodesA;
+            g_playIndex = savedIndexA;
+            g_set = savedSetA;
+            if (g_playlistList) RefreshPlaylistUi();
+            char ad[96];
+            snprintf(ad, sizeof ad, "rows=%d selected=%d", rowCountA,
+                     selCountA);
+            all &= check("playlist Ctrl+A select all + Del clears "
+                         "(v2.0.48)",
+                         selAllOk, ad);
+        }
+        // Drag reorder / save+clear buttons / right-click menu /
+        // file info / order persistence (v2.0.48).
+        {
+            std::wstring base = L"D:\\tmp\\easyplayer_selftest_folder41";
+            auto savedListD = g_playlist;
+            auto savedNodesD = g_plNodes;
+            int savedIndexD = g_playIndex;
+            Settings savedSetD = g_set;
+            g_set.captionOn = false;
+            g_set.repeatMode = 0;
+            bool createdPlD = false;
+            if (!g_playlistWnd) {
+                HINSTANCE instD = GetModuleHandleW(nullptr);
+                WNDCLASSW pcD{};
+                pcD.style = CS_HREDRAW | CS_VREDRAW;
+                pcD.lpfnWndProc = PlaylistProc;
+                pcD.hInstance = instD;
+                pcD.lpszClassName = L"EasyPlayerPlaylist";
+                pcD.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                pcD.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+                RegisterClassW(&pcD);
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW, L"EasyPlayerPlaylist",
+                    L"재생목록 - EasyPlayer",
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                        WS_THICKFRAME,
+                    0, 0, 320, 480, nullptr, nullptr, instD, nullptr);
+                createdPlD = g_playlistWnd != nullptr;
+            }
+            bool dragOk48 = false;
+            int dragStage = 0;
+            auto namesOf = [](const std::vector<std::wstring>& v) {
+                std::wstring out;
+                for (auto& p : v) out += BaseName(p) + L";";
+                return out;
+            };
+            if (g_playlistWnd && g_playlistList) {
+                SetWindowPos(g_playlistWnd, nullptr, 0, 0, 320, 480,
+                             SWP_NOZORDER | SWP_NOACTIVATE |
+                                 SWP_NOMOVE);
+                auto rowY = [&](int row, int fracNum, int fracDen) {
+                    RECT ir{};
+                    SendMessageW(g_playlistList, LB_GETITEMRECT, row,
+                                 (LPARAM)&ir);
+                    return (int)(ir.top + (ir.bottom - ir.top) *
+                                               fracNum / fracDen);
+                };
+                auto dragRows = [&](int fromRow, int toY) {
+                    int y0 = rowY(fromRow, 1, 2);
+                    SendMessageW(g_playlistList, WM_LBUTTONDOWN,
+                                 MK_LBUTTON, MAKELPARAM(60, y0));
+                    SendMessageW(g_playlistList, WM_MOUSEMOVE,
+                                 MK_LBUTTON, MAKELPARAM(60, toY));
+                    SendMessageW(g_playlistList, WM_LBUTTONUP,
+                                 MK_LBUTTON, MAKELPARAM(60, toY));
+                };
+                // Flat list: drag f1 below f4 (insert before f5);
+                // playing index follows the moved file.
+                g_playlist = {L"D:\\tmp\\f1.mp3", L"D:\\tmp\\f2.mp3",
+                              L"D:\\tmp\\f3.mp3", L"D:\\tmp\\f4.mp3",
+                              L"D:\\tmp\\f5.mp3"};
+                RebuildPlaylistNodesFlat();
+                g_playIndex = 0;
+                RefreshPlaylistUi();
+                SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                             (LPARAM)-1);
+                SendMessageW(g_playlistList, LB_SETSEL, TRUE, 0);
+                dragRows(0, rowY(3, 3, 4));
+                dragOk48 = namesOf(g_playlist) ==
+                             L"f2.mp3;f3.mp3;f4.mp3;f1.mp3;f5.mp3;" &&
+                         g_playIndex == 3 &&
+                         SendMessageW(g_playlistList, LB_GETSEL, 3,
+                                      0) > 0;
+                if (dragOk48) dragStage = 1;
+                // Multi-select drag: f2+f3 together to the end.
+                SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                             (LPARAM)-1);
+                SendMessageW(g_playlistList, LB_SETSEL, TRUE, 0);
+                SendMessageW(g_playlistList, LB_SETSEL, TRUE, 1);
+                dragRows(0, rowY(4, 1, 1) + 30);
+                dragOk48 = dragOk48 &&
+                         namesOf(g_playlist) ==
+                             L"f4.mp3;f1.mp3;f5.mp3;f2.mp3;f3.mp3;" &&
+                         g_playIndex == 1;
+                if (dragOk48) dragStage = 2;
+                // Esc cancels: order unchanged.
+                SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                             (LPARAM)-1);
+                SendMessageW(g_playlistList, LB_SETSEL, TRUE, 0);
+                {
+                    int y0 = rowY(0, 1, 2);
+                    SendMessageW(g_playlistList, WM_LBUTTONDOWN,
+                                 MK_LBUTTON, MAKELPARAM(60, y0));
+                    SendMessageW(g_playlistList, WM_MOUSEMOVE,
+                                 MK_LBUTTON,
+                                 MAKELPARAM(60, rowY(3, 3, 4)));
+                    SendMessageW(g_playlistList, WM_KEYDOWN,
+                                 VK_ESCAPE, 0);
+                    SendMessageW(g_playlistList, WM_LBUTTONUP,
+                                 MK_LBUTTON,
+                                 MAKELPARAM(60, rowY(3, 3, 4)));
+                }
+                dragOk48 = dragOk48 &&
+                         namesOf(g_playlist) ==
+                             L"f4.mp3;f1.mp3;f5.mp3;f2.mp3;f3.mp3;";
+                if (dragOk48) dragStage = 3;
+                // Folder block drag: sub folder (c,d) to the end.
+                {
+                    std::vector<PlNode> nodesD;
+                    std::vector<std::wstring> filesD;
+                    CollectFolderTree(base, true, 0, 2000, nodesD,
+                                      filesD);
+                    ReplacePlaylistTree(filesD, nodesD);
+                    g_playIndex = 2;  // a.mp3
+                    RefreshPlaylistUi();
+                    SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                                 (LPARAM)-1);
+                    SendMessageW(g_playlistList, LB_SETSEL, TRUE, 1);
+                    dragRows(1, rowY(5, 1, 1) + 30);
+                    dragOk48 = dragOk48 &&
+                             namesOf(g_playlist) ==
+                                 L"a.mp3;b.mp4;c.flac;d.mkv;" &&
+                             g_playIndex == 0 &&
+                             g_plNodes.size() == 6 &&
+                             g_plNodes[3].isFolder &&
+                             BaseName(g_plNodes[3].path) == L"sub";
+                    if (dragOk48) dragStage = 4;
+                }
+                // Order persistence: save, wipe, restore.
+                SavePlaylistState();
+                {
+                    auto wantList = g_playlist;
+                    g_playlist.clear();
+                    g_plNodes.clear();
+                    g_playIndex = -1;
+                    bool restored = RestorePlaylistState();
+                    dragOk48 = dragOk48 && restored &&
+                             g_playlist == wantList &&
+                             g_playIndex == 0 &&
+                             g_plNodes.size() == 6;
+                    if (dragOk48) dragStage = 5;
+                }
+                // Save button target: m3u8 content in order.
+                {
+                    std::wstring out =
+                        L"D:\\tmp\\easyplayer_selftest_save48.m3u8";
+                    bool saved = SavePlaylistTo(out);
+                    HANDLE h = CreateFileW(
+                        out.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+                    std::string content;
+                    if (h != INVALID_HANDLE_VALUE) {
+                        char b[4096];
+                        DWORD got = 0;
+                        while (ReadFile(h, b, sizeof b, &got,
+                                        nullptr) &&
+                               got > 0)
+                            content.append(b, got);
+                        CloseHandle(h);
+                    }
+                    size_t pa = content.find("a.mp3");
+                    size_t pc = content.find("c.flac");
+                    dragOk48 = dragOk48 && saved &&
+                             content.rfind("#EXTM3U", 0) == 0 &&
+                             pa != std::string::npos &&
+                             pc != std::string::npos && pa < pc &&
+                             g_plSaveBtn && g_plClearBtn;
+                    if (dragOk48) dragStage = 6;
+                }
+                // Right-click menu contents per row kind.
+                {
+                    auto menuText = [](HMENU m) {
+                        std::wstring out;
+                        int cnt = GetMenuItemCount(m);
+                        for (int i = 0; i < cnt; i++) {
+                            wchar_t buf[128] = {};
+                            GetMenuStringW(m, i, buf, 128,
+                                           MF_BYPOSITION);
+                            out += buf;
+                            out += L"|";
+                        }
+                        return out;
+                    };
+                    // rows now: 0 root 1 a 2 b 3 sub 4 c 5 d
+                    HMENU mf = BuildPlaylistContextMenu(1);
+                    std::wstring tf = menuText(mf);
+                    DestroyMenu(mf);
+                    HMENU md = BuildPlaylistContextMenu(3);
+                    std::wstring td = menuText(md);
+                    DestroyMenu(md);
+                    HMENU me = BuildPlaylistContextMenu(-1);
+                    std::wstring te = menuText(me);
+                    DestroyMenu(me);
+                    dragOk48 = dragOk48 &&
+                             tf.find(L"목록에서 제거") !=
+                                 std::wstring::npos &&
+                             tf.find(L"파일 정보") !=
+                                 std::wstring::npos &&
+                             tf.find(L"목록 저장") !=
+                                 std::wstring::npos &&
+                             tf.find(L"목록 지우기") !=
+                                 std::wstring::npos &&
+                             td.find(L"폴더 전체 목록에서 제거") !=
+                                 std::wstring::npos &&
+                             te.find(L"파일 정보") ==
+                                 std::wstring::npos &&
+                             te.find(L"목록 지우기") !=
+                                 std::wstring::npos;
+                    if (dragOk48) dragStage = 7;
+                }
+                // File info text (real media when provided).
+                {
+                    std::wstring target =
+                        file.empty() ? (base + L"\\a.mp3") : file;
+                    std::wstring info =
+                        PlaylistFileInfoText(target);
+                    dragOk48 = dragOk48 &&
+                             info.find(L"파일명: ") !=
+                                 std::wstring::npos &&
+                             info.find(L"전체 경로: ") !=
+                                 std::wstring::npos &&
+                             info.find(L"크기: ") !=
+                                 std::wstring::npos &&
+                             info.find(L"재생시간: ") !=
+                                 std::wstring::npos;
+                    if (!file.empty())
+                        dragOk48 = dragOk48 &&
+                                 info.find(L"코덱: ") !=
+                                     std::wstring::npos;
+                    if (dragOk48) dragStage = 8;
+                }
+                // Enter plays the caret row (click never does).
+                {
+                    SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                                 (LPARAM)-1);
+                    SendMessageW(g_playlistList, LB_SETSEL, TRUE, 2);
+                    SendMessageW(g_playlistList, LB_SETCARETINDEX, 2,
+                                 FALSE);
+                    SendMessageW(g_playlistList, WM_KEYDOWN,
+                                 VK_RETURN, 0);
+                    dragOk48 = dragOk48 && g_playIndex == 1;
+                    if (dragOk48) dragStage = 9;
+                }
+                // Clear button: list empties, playback state kept.
+                {
+                    bool savedHas;
+                    std::wstring savedFile;
+                    {
+                        std::lock_guard<std::mutex> lk(g_st.mu);
+                        savedHas = g_st.hasFile;
+                        savedFile = g_st.file;
+                        g_st.hasFile = true;
+                        g_st.file = base + L"\\a.mp3";
+                    }
+                    SendMessageW(g_playlistWnd, WM_COMMAND,
+                                 MAKEWPARAM(3, BN_CLICKED),
+                                 (LPARAM)g_plClearBtn);
+                    bool kept;
+                    {
+                        std::lock_guard<std::mutex> lk(g_st.mu);
+                        kept = g_st.hasFile &&
+                               g_st.file == base + L"\\a.mp3";
+                        g_st.hasFile = savedHas;
+                        g_st.file = savedFile;
+                    }
+                    dragOk48 = dragOk48 && g_playlist.empty() &&
+                             g_plNodes.empty() && kept &&
+                             (int)SendMessageW(g_playlistList,
+                                               LB_GETCOUNT, 0,
+                                               0) == 0;
+                    if (dragOk48) dragStage = 10;
+                }
+                // Save/trash glyphs render in every icon set.
+                {
+                    const int W = 38, H = 36;
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = W;
+                    bi.bmiHeader.biHeight = -H;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    void* bits = nullptr;
+                    HDC dc = CreateCompatibleDC(nullptr);
+                    HBITMAP bmp = CreateDIBSection(
+                        dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+                    int savedSet = g_iconSetIndex;
+                    bool glyphOk = true;
+                    for (int set = 0; set < kIconSetCount; set++) {
+                        g_iconSetIndex = set;
+                        for (BarIcon ic : {ICON_SAVE, ICON_TRASH}) {
+                            RECT r{0, 0, W, H};
+                            HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
+                            FillRect(dc, &r, bg);
+                            DeleteObject(bg);
+                            DrawBarIcon(dc, r, ic, RGB(255, 255, 255),
+                                        96, RGB(0, 0, 0));
+                            int ink = 0;
+                            unsigned char* px =
+                                (unsigned char*)bits;
+                            for (int i = 0; i < W * H; i++)
+                                if (px[i * 4] > 40) ink++;
+                            if (ink < 20) glyphOk = false;
+                        }
+                    }
+                    g_iconSetIndex = savedSet;
+                    SelectObject(dc, oldBmp);
+                    DeleteObject(bmp);
+                    DeleteDC(dc);
+                    dragOk48 = dragOk48 && glyphOk;
+                    if (dragOk48) dragStage = 11;
+                }
+            }
+            if (createdPlD && g_playlistWnd) {
+                DestroyWindow(g_playlistWnd);
+                g_playlistWnd = nullptr;
+                g_playlistList = nullptr;
+                g_plSaveBtn = nullptr;
+                g_plClearBtn = nullptr;
+                g_plRowSig.clear();
+                g_dockSide = 0;
+            }
+            g_playlist = savedListD;
+            g_plNodes = savedNodesD;
+            g_playIndex = savedIndexD;
+            g_set = savedSetD;
+            if (g_playlistList) RefreshPlaylistUi();
+            char dg[96];
+            snprintf(dg, sizeof dg, "stage=%d", dragStage);
+            all &= check("playlist drag reorder/save/clear/menu/"
+                         "info/persist (v2.0.48)",
+                         dragOk48, dg);
+        }
         // Editor: sync buttons live-apply, align calc, dblclick seek,
         // z-order (front on open, video click raises video).
         bool editorOk = true;
@@ -24116,6 +25415,9 @@ static int RunBench(const std::wstring& file) {
     g_selfTest = true;
     g_settingsPathOverride = L"D:\\tmp\\easyplayer_bench_settings.ini";
     DeleteFileW(g_settingsPathOverride.c_str());
+    g_playlistStatePathOverride =
+        L"D:\\tmp\\easyplayer_bench_playlist_state.txt";
+    DeleteFileW(g_playlistStatePathOverride.c_str());
     g_set = Settings();
     std::string log;
     auto line = [&](const std::string& s) { log += s + "\n"; };
@@ -24478,11 +25780,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     if (g_set.alwaysOnTop)
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // Restore the saved playlist order/tree (v2.0.48) before any
+    // start-mode playback; restoring alone never autoplays.
+    bool restoredList = files.empty() && RestorePlaylistState();
     if (!files.empty()) {
         LoadFiles(files);
     } else if (g_set.startMode == 1 && !g_set.lastFile.empty() &&
                FileExists(g_set.lastFile)) {
-        LoadFiles({g_set.lastFile});  // 마지막 파일 이어보기
+        // 마지막 파일 이어보기: play it inside the restored list
+        // when it is there, so the saved order is kept.
+        int at = -1;
+        if (restoredList)
+            for (size_t i = 0; i < g_playlist.size(); i++)
+                if (g_playlist[i] == g_set.lastFile) {
+                    at = (int)i;
+                    break;
+                }
+        if (at >= 0)
+            LoadFileAt(at);
+        else
+            LoadFiles({g_set.lastFile});
     } else if (g_set.startMode == 2) {
         OpenDialog();  // 시작 시 파일 열기 창
     }
