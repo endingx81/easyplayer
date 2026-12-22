@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.51";
+static const wchar_t* kAppVersion = L"2.0.52";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -8231,12 +8231,13 @@ static void OnFileInfoSave() {
     }
     std::wstring err;
     if (SaveTagsWithPlayingHandling(d.path, f, err)) {
-        FillFileInfoDlg();
-        if (d.status)
-            SetWindowTextW(d.status, L"저장했습니다.");
+        // v2.0.52 (user: "저장누르면 창을 닫아줘"): close on
+        // success; failure keeps the window with the reason.
         SetStatusNote(L"태그 저장: " + BaseName(d.path));
         RefreshUi();
         RefreshPlaylistUi();
+        HWND dlg = d.dlg;
+        if (dlg && IsWindow(dlg)) DestroyWindow(dlg);
     } else {
         if (d.status) SetWindowTextW(d.status, err.c_str());
     }
@@ -8282,7 +8283,7 @@ static void ShowFileInfoDialog(const std::wstring& path) {
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
-    const int cw = 640, ch = 700;
+    const int cw = 720, ch = 820;
     int dpi = 96;
     HWND dlg = CreateClientDialog(L"EasyPlayerFileInfo", L"파일 정보",
                                   cw, ch, g_main, inst, &dpi,
@@ -8298,9 +8299,9 @@ static void ShowFileInfoDialog(const std::wstring& path) {
         WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
             ES_READONLY | ES_AUTOVSCROLL,
-        S(20), S(16), S(cw - 40), S(148), dlg, nullptr, inst, nullptr);
+        S(20), S(16), S(cw - 40), S(268), dlg, nullptr, inst, nullptr);
     setFont(d.info);
-    int y = 176;
+    int y = 296;
     for (int i = 0; i < 11; i++) {
         HWND label = CreateWindowExW(
             0, L"STATIC", kTagFieldLabels[i],
@@ -20740,7 +20741,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.51", std::wstring(kAppVersion) == L"2.0.51",
+    all &= check("version is 2.0.52", std::wstring(kAppVersion) == L"2.0.52",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -26761,6 +26762,92 @@ static int RunSelfTest(const std::wstring& file) {
                 all &= check("file tags CP949 read/edit/save "
                              "(v2.0.51)",
                              tagOk, tagDetail);
+            }
+
+            // File info dialog layout + save-close (v2.0.52,
+            // user: "위쪽 부분을 넓혀줘, 저장누르면 창을
+            // 닫아줘"): top info area is tall, save success
+            // closes the window, save failure (read-only)
+            // keeps it open with the reason shown.
+            {
+                bool fiOk = true;
+                std::string fiDetail;
+                auto fnote = [&](const char* what, bool ok) {
+                    fiOk = fiOk && ok;
+                    fiDetail += what;
+                    fiDetail += ok ? "=1 " : "=0 ";
+                };
+                std::wstring fp =
+                    L"D:\\tmp\\easyplayer_selftest_fi.mp3";
+                {
+                    HANDLE fh = CreateFileW(
+                        fp.c_str(), GENERIC_WRITE, 0, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+                    std::string dummy(4096, '\x55');
+                    DWORD wr = 0;
+                    WriteFile(fh, dummy.data(),
+                              (DWORD)dummy.size(), &wr, nullptr);
+                    CloseHandle(fh);
+                    TagFields ft;
+                    ft.title = L"정보창 테스트";
+                    std::wstring ferr;
+                    fnote("seed", WriteId3Tags(fp, ft, ferr));
+                }
+                ShowFileInfoDialog(fp);
+                fnote("open", g_fileInfoDlg.dlg &&
+                                  IsWindow(g_fileInfoDlg.dlg));
+                RECT ir{}, cr{};
+                if (g_fileInfoDlg.info)
+                    GetWindowRect(g_fileInfoDlg.info, &ir);
+                if (g_fileInfoDlg.dlg)
+                    GetClientRect(g_fileInfoDlg.dlg, &cr);
+                char dim[96];
+                snprintf(dim, sizeof dim,
+                         "infoH=%ld client=%ldx%ld ",
+                         (long)(ir.bottom - ir.top),
+                         (long)(cr.right - cr.left),
+                         (long)(cr.bottom - cr.top));
+                fiDetail += dim;
+                fnote("tallInfo", ir.bottom - ir.top >= 240);
+                fnote("clientSize", cr.right - cr.left >= 700 &&
+                                        cr.bottom - cr.top >= 800);
+                if (g_fileInfoDlg.fields[0])
+                    SetWindowTextW(g_fileInfoDlg.fields[0],
+                                   L"정보창 테스트 수정");
+                OnFileInfoSave();
+                fnote("closedOnSave", g_fileInfoDlg.dlg == nullptr);
+                TagFields ft2;
+                ParseId3Tags(fp, ft2);
+                fnote("savedTitle",
+                      ft2.title == L"정보창 테스트 수정");
+                // Failure: read-only file keeps the window open.
+                SetFileAttributesW(fp.c_str(),
+                                   FILE_ATTRIBUTE_READONLY);
+                ShowFileInfoDialog(fp);
+                OnFileInfoSave();
+                fnote("keptOnFail", g_fileInfoDlg.dlg &&
+                                        IsWindow(g_fileInfoDlg.dlg));
+                std::wstring stText;
+                if (g_fileInfoDlg.status) {
+                    int n = GetWindowTextLengthW(
+                        g_fileInfoDlg.status);
+                    stText.assign((size_t)n + 1, L'\0');
+                    GetWindowTextW(g_fileInfoDlg.status,
+                                   stText.data(), n + 1);
+                    stText.resize((size_t)n);
+                }
+                fnote("failReason",
+                      stText.find(L"읽기 전용") !=
+                          std::wstring::npos);
+                if (g_fileInfoDlg.dlg)
+                    DestroyWindow(g_fileInfoDlg.dlg);
+                SetFileAttributesW(fp.c_str(),
+                                   FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(fp.c_str());
+                all &= check("file info dialog tall top + "
+                             "save closes (v2.0.52)",
+                             fiOk, fiDetail);
             }
 
             // Destroy without MainProc WM_DESTROY (it would shut
