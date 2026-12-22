@@ -1949,3 +1949,53 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (2개만), programs 수동 배포(카드 v2.0.46·버튼 한글 정상·
   versions.json 해시/크기·구 v2.0.45 삭제·라이브 200/길이 일치).
   설치는 사용자 몫(⬆).
+
+### v2.0.47 영상 드래그 이동 재발 방지 + 재생목록 잔상/깜빡임 (2026-12-22)
+
+- 배경(사용자): "플레이어 재생창 부분 드래그 기능이 자꾸왜
+  없어지는거야" + 재생목록 창을 키우면 오른쪽 끝 재생시간/폴더
+  개수가 가로로 반복 복사된 잔상 + "목록에서 다른 음악을
+  실행하면 왜 목록전체를 다시 그리는거야 깜빡이자나".
+- **⭐ 핵심 규칙: 영상 영역(재생창) 왼쪽 드래그 = 창 이동.**
+  마우스/클릭 관련 수정을 할 때는 반드시 selftest
+  "video drag-move regression (v2.0.47)"를 통과시킬 것. 클릭만으로
+  일시정지 금지, 더블클릭 전체화면, 우드래그 제스처, 우클릭
+  메뉴와 충돌 금지. 전체화면/최대화에서 이동 안 되는 것은 정상.
+- **드래그가 자꾸 사라진 원인 확정**: WM_CREATE의 자식 창
+  열거가 g_video와 음악 라벨을 DropForwardProc로 먼저 등록했고,
+  SubclassVideoChildren는 "g_subclassed에 있으면 건너뜀"이라
+  g_video 자체에는 VideoProc가 영원히 설치되지 않았다. 그래서
+  mpv 자식 창이 덮는 영역에서만 드래그가 되고 빈 영상/음악
+  영역에서는 죽었다(상태에 따라 됐다 안 됐다). 파괴된 mpv 자식의
+  HWND가 재사용돼도 낡은 맵 항목이 새 자식 설치를 막았다.
+  v2.0.45 마우스 설정(mouseAct[9]=창 이동 기본값·저장)은 정상
+  이었다(사용자 settings.ini mouseAct9=1 확인).
+- **수정**: EnsureVideoProc가 실제 GWLP_WNDPROC를 검사해
+  VideoProc가 아니면 설치한다(DropForwardProc 교체 시 원래 proc
+  유지, 재귀 방지). 음악 라벨도 VideoProc. VideoProc
+  WM_NCDESTROY에서 맵 항목 삭제. 메인 창 자체에 닿은 영상 영역
+  눌림(HTTRANSPARENT 자식 통과 등)도 MainProc에서 같은 공유
+  핸들러(VideoPressBegin/VideoLeftMove/VideoLeftUp)로 처리.
+- **재생목록 잔상 원인/수정**: owner-draw 리스트박스는 리사이즈
+  때 새로 드러난 띠만 무효화해, 오른쪽 끝 시간/개수의 옛 위치
+  그림이 남고 새 위치에 또 그려졌다. 목록 WM_SIZE와 재생목록 창
+  WM_SIZE/WM_EXITSIZEMOVE에서 전체 클라이언트 무효화(배경 지우기
+  포함), 창 클래스 CS_HREDRAW|CS_VREDRAW. 행 그리기는 원래 행
+  전체 배경을 먼저 칠한다.
+- **재생목록 깜빡임 원인/수정**: LoadFileAt가 곡마다
+  RefreshPlaylistUi를 부르고 그게 LB_RESETCONTENT+전 항목 재추가라
+  목록 전체가 다시 그려졌다. 이제 행 시그니처(라벨+폴더 개수)가
+  같으면 재구성 없이 이전/새 재생 행(+폴더 조상)과 선택 행만
+  무효화한다. 행이 실제로 바뀔 때(추가/삭제/정렬)는
+  WM_SETREDRAW 끄고 재구성 후 지우기 없는 전체 무효화 1회.
+  RefreshUi의 전체 무효화도 이전/현재 행만으로 축소. 애니메이션
+  아이콘은 해당 행만(기존 유지).
+- 검증: Release x64 빌드 오류/경고 0, selftest 81 PASS/0 FAIL
+  (신규 3건: DropForward 선등록 재현 후 VideoProc 설치+드래그
+  이동 (+50,+30)px·파괴 자식 맵 정리·mouseAct9 저장/복원,
+  리사이즈 잔상 픽셀 동일성+전체 무효화 카운터, 곡 전환
+  fullDelta=0·rowDelta=2). settings.ini 해시 불변.
+- 배포: dist Setup.exe 106,813,323 / Setup.zip 105,840,286
+  (2개만, staging 입력, selftest.log 제외 확인), programs 수동
+  배포(카드 v2.0.47·버튼 한글 정상·versions.json 해시/크기·
+  구 v2.0.46 삭제·라이브 200/길이 일치). 설치는 사용자 몫(⬆).

@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.46";
+static const wchar_t* kAppVersion = L"2.0.47";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -14467,6 +14467,15 @@ static bool g_playlistRefreshing = false;
 // timer only while the window is visible and playback runs.
 static int g_plAnimFrame = 0;
 static bool g_plAnimTimerOn = false;
+// Resize ghost fix (v2.0.47): count whole-list invalidations on
+// WM_SIZE so selftest can prove a resize repaints every row at the
+// new width (session 0 discards update regions).
+static int g_playlistFullInvalidations = 0;
+// Track-change repaint scope (v2.0.47): rows invalidated one by
+// one vs whole-list invalidations, counted for selftest.
+static int g_playlistRowInvalidations = 0;
+static std::vector<std::wstring> g_plRowSig;  // labels+counts shown
+static int g_plLastPlayFile = -1;             // prev playing file
 static const UINT_PTR kPlaylistAnimTimerId = 77;
 static const int PLAYLIST_W = 280;  // at 96 DPI
 
@@ -14737,15 +14746,49 @@ static int PlaylistRowForFile(int fileIndex) {
 // Multi-selection (Shift/Ctrl, v2.0.41) is cleared back to the
 // single row here; callers that must keep a selection position
 // pass it explicitly.
+static const PlNode* PlaylistRowNode(int row);  // fwd
+// Invalidate ONE playlist row (no erase: DrawPlaylistItem fills
+// the row background itself).
+static void InvalidatePlaylistRow(int row) {
+    if (!g_playlistList || row < 0) return;
+    RECT rc{};
+    if (SendMessageW(g_playlistList, LB_GETITEMRECT, row,
+                     (LPARAM)&rc) != LB_ERR) {
+        g_playlistRowInvalidations++;
+        InvalidateRect(g_playlistList, &rc, FALSE);
+    }
+}
+// Invalidate a file's row plus its ancestor folder rows (their
+// accent icon follows the playing file).
+static void InvalidatePlaylistFileRows(int fileIndex) {
+    int row = PlaylistRowForFile(fileIndex);
+    if (row < 0) return;
+    InvalidatePlaylistRow(row);
+    const PlNode* n = PlaylistRowNode(row);
+    if (!n) return;
+    int wantDepth = n->depth - 1;
+    for (int r = row - 1; r >= 0 && wantDepth >= 0; r--) {
+        const PlNode* a = PlaylistRowNode(r);
+        if (a && a->isFolder && a->depth == wantDepth) {
+            InvalidatePlaylistRow(r);
+            wantDepth--;
+        }
+    }
+}
 static void RefreshPlaylistUiSel(int selIndex, int selNode) {
     if (!PlaylistNodesConsistent()) RebuildPlaylistNodesFlat();
     g_plVisible = VisiblePlaylistNodes(g_plNodes);
     if (!g_playlistList) return;
-    g_playlistRefreshing = true;
-    SendMessageW(g_playlistList, LB_RESETCONTENT, 0, 0);
+    // Row signature: label + folder file count per visible row.
+    std::vector<std::wstring> sig;
+    sig.reserve(g_plVisible.size());
     for (int ni : g_plVisible) {
         std::wstring label = PlaylistNodeLabel(g_plNodes[ni]);
-        SendMessageW(g_playlistList, LB_ADDSTRING, 0, (LPARAM)label.c_str());
+        if (g_plNodes[ni].isFolder)
+            label += L"\x1f" +
+                     std::to_wstring(
+                         NodeDescendantFiles(g_plNodes, ni).size());
+        sig.push_back(label);
     }
     int sel = -1;
     if (selNode >= 0) {
@@ -14755,11 +14798,59 @@ static void RefreshPlaylistUiSel(int selIndex, int selNode) {
         int fileSel = selIndex == -2 ? g_playIndex : selIndex;
         sel = PlaylistRowForFile(fileSel);
     }
-    if (sel >= 0 && sel < (int)g_plVisible.size()) {
-        SendMessageW(g_playlistList, LB_SETSEL, FALSE, (LPARAM)-1);
-        SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
-        SendMessageW(g_playlistList, LB_SETCARETINDEX, sel, FALSE);
+    bool sameRows =
+        sig == g_plRowSig &&
+        (int)SendMessageW(g_playlistList, LB_GETCOUNT, 0, 0) ==
+            (int)sig.size();
+    g_playlistRefreshing = true;
+    if (sameRows) {
+        // Track change only (v2.0.47, user: "다른 음악을 실행하면
+        // 왜 목록전체를 다시 그리는거야 깜빡이자나"): LoadFileAt
+        // calls this on every song, and the old LB_RESETCONTENT +
+        // re-add repainted the whole list. Now only the previous
+        // and new playing rows (plus folder ancestors) and the
+        // selection rows repaint; scroll/selection stay put.
+        if (sel >= 0 && sel < (int)g_plVisible.size() &&
+            SendMessageW(g_playlistList, LB_GETSELCOUNT, 0, 0) != 1) {
+            SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                         (LPARAM)-1);
+            SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
+            SendMessageW(g_playlistList, LB_SETCARETINDEX, sel,
+                         FALSE);
+        } else if (sel >= 0 && sel < (int)g_plVisible.size() &&
+                   SendMessageW(g_playlistList, LB_GETSEL, sel, 0) <= 0) {
+            SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                         (LPARAM)-1);
+            SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
+            SendMessageW(g_playlistList, LB_SETCARETINDEX, sel,
+                         FALSE);
+        }
+        InvalidatePlaylistFileRows(g_plLastPlayFile);
+        InvalidatePlaylistFileRows(g_playIndex);
+    } else {
+        // Rows really changed (add/remove/sort): rebuild with
+        // redraw off so the empty intermediate state never paints,
+        // then one whole-list repaint without erase.
+        SendMessageW(g_playlistList, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g_playlistList, LB_RESETCONTENT, 0, 0);
+        for (int ni : g_plVisible) {
+            std::wstring label = PlaylistNodeLabel(g_plNodes[ni]);
+            SendMessageW(g_playlistList, LB_ADDSTRING, 0,
+                         (LPARAM)label.c_str());
+        }
+        if (sel >= 0 && sel < (int)g_plVisible.size()) {
+            SendMessageW(g_playlistList, LB_SETSEL, FALSE,
+                         (LPARAM)-1);
+            SendMessageW(g_playlistList, LB_SETSEL, TRUE, sel);
+            SendMessageW(g_playlistList, LB_SETCARETINDEX, sel,
+                         FALSE);
+        }
+        SendMessageW(g_playlistList, WM_SETREDRAW, TRUE, 0);
+        g_playlistFullInvalidations++;
+        InvalidateRect(g_playlistList, nullptr, FALSE);
+        g_plRowSig = sig;
     }
+    g_plLastPlayFile = g_playIndex;
     g_playlistRefreshing = false;
     QueuePlaylistDurations();  // no-op while the list is hidden
 }
@@ -14773,12 +14864,7 @@ static void InvalidateCurrentPlaylistRow() {
     if (!g_playlistList || !g_playlistWnd ||
         !IsWindowVisible(g_playlistWnd))
         return;
-    int row = PlaylistRowForFile(g_playIndex);
-    if (row < 0) return;
-    RECT rc{};
-    if (SendMessageW(g_playlistList, LB_GETITEMRECT, row,
-                     (LPARAM)&rc) != LB_ERR)
-        InvalidateRect(g_playlistList, &rc, FALSE);
+    InvalidatePlaylistRow(PlaylistRowForFile(g_playIndex));
 }
 // Animation runs only while the list is visible, a file is loaded
 // and playback is not paused; hidden/paused stops the timer so it
@@ -14960,6 +15046,18 @@ static LRESULT CALLBACK PlaylistListProc(HWND hwnd, UINT msg,
     switch (msg) {
     case WM_DROPFILES:
         return SendMessageW(GetParent(hwnd), WM_DROPFILES, wp, lp);
+    case WM_SIZE: {
+        // Owner-draw rows right-align the time/count at the row's
+        // right edge. The stock listbox only invalidates the newly
+        // exposed strip on resize, so the old right-edge text stays
+        // and the new copy is drawn beside it -- repeated "4:48" /
+        // "202개" ghosts while widening (v2.0.47, user screenshot).
+        // Repaint the WHOLE list (with erase) at the new width.
+        LRESULT r = forward();
+        g_playlistFullInvalidations++;
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return r;
+    }
     case WM_KEYDOWN:
         if (wp == VK_DELETE) {
             RemovePlaylistIndices(SelectedPlaylistIndices());
@@ -15110,10 +15208,19 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_SIZE: {
         int pad = DpiScale(6, g_dpi);
-        if (g_playlistList)
+        if (g_playlistList) {
             MoveWindow(g_playlistList, pad, pad,
                        std::max(0, (int)LOWORD(lp) - pad * 2),
                        std::max(0, (int)HIWORD(lp) - pad * 2), TRUE);
+            // Whole-client repaint at the new width (v2.0.47):
+            // without it the right-aligned time/count ghosts at
+            // every intermediate width during a drag-resize. The
+            // list's own WM_SIZE does the same; this also covers
+            // the pad frame around it.
+            g_playlistFullInvalidations++;
+            InvalidateRect(g_playlistList, nullptr, TRUE);
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
     case WM_ERASEBKGND: {
@@ -15237,6 +15344,13 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         SaveSettings();
         if (g_dockSide) DockPlaylistToMain();
+        // Final whole-list repaint after a hand resize (v2.0.47
+        // ghost fix), in case the last WM_SIZE paint was clipped.
+        if (g_playlistList) {
+            g_playlistFullInvalidations++;
+            InvalidateRect(g_playlistList, nullptr, TRUE);
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
     case WM_COMMAND:
@@ -17237,10 +17351,12 @@ static void RefreshUi() {
         int durSec = dur > 0 ? (int)dur : 0;
         if (g_playlistWnd && IsWindowVisible(g_playlistWnd) &&
             (g_playIndex != lastPlIndex || durSec != lastPlDur)) {
+            // Only the previous/current rows repaint (v2.0.47);
+            // the whole-list invalidate flickered on track change.
+            InvalidatePlaylistFileRows(lastPlIndex);
             lastPlIndex = g_playIndex;
             lastPlDur = durSec;
-            if (g_playlistList)
-                InvalidateRect(g_playlistList, nullptr, FALSE);
+            InvalidatePlaylistFileRows(g_playIndex);
         }
         // Pause flip swaps the animated marker for the pause glyph
         // (and back); the animation timer follows visibility/pause.
@@ -17410,6 +17526,8 @@ static bool HandleRightDragGesture(POINT up) {
     RefreshUi();
     return true;
 }
+static LRESULT CALLBACK DropForwardProc(HWND hwnd, UINT msg,
+                                        WPARAM wp, LPARAM lp);
 static POINT g_dragStart{};      // cursor (screen) at press
 static POINT g_dragWinStart{};   // main window origin at press
 static bool g_dragDown = false;
@@ -17502,29 +17620,60 @@ static void VideoPressBegin(HWND hwnd, LPARAM lp, bool dblCandidate) {
     g_dragWinStart = {wr.left, wr.top};
     SetCapture(hwnd);
 }
+// Shared video-area left-button handling (v2.0.47). VideoProc
+// (g_video + mpv children + music label) and MainProc (presses that
+// land on the main window itself through a HTTRANSPARENT child, or
+// on empty video area no child covers) both route here, so drag-
+// move cannot silently die depending on which window is on top.
+// CORE RULE (user, repeated): dragging the video area moves the
+// window. Any mouse/click change must keep the selftest
+// "video drag-move regression (v2.0.47)" green.
+static bool VideoLeftMove(HWND hwnd, WPARAM wp, LPARAM lp) {
+    if (!g_dragDown || !(wp & MK_LBUTTON)) return false;
+    POINT pt = VideoMsgScreenPt(hwnd, lp);
+    int dx = pt.x - g_dragStart.x;
+    int dy = pt.y - g_dragStart.y;
+    if (!g_dragMoved && (std::abs(dx) > 5 || std::abs(dy) > 5) &&
+        !g_fullscreen && !IsZoomed(g_main)) {
+        g_dragMoved = true;
+        g_pendingDblClick = false;  // it is a drag, not a dblclick
+    }
+    if (g_dragMoved && g_set.mouseAct[9] != 0) {
+        SetWindowPos(g_main, nullptr, g_dragWinStart.x + dx,
+                     g_dragWinStart.y + dy, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    return true;
+}
+static void VideoLeftUp(HWND hwnd, LPARAM lp) {
+    bool wasDbl = g_pendingDblClick && !g_dragMoved;
+    bool wasDrag = g_dragMoved;
+    g_dragDown = false;
+    g_dragMoved = false;
+    g_pendingDblClick = false;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    POINT pt = VideoMsgScreenPt(hwnd, lp);
+    if (wasDbl) ExecuteMouseClickFn(g_set.mouseAct[2], pt);
+    else if (!wasDrag) ExecuteMouseClickFn(g_set.mouseAct[3], pt);
+}
 static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WNDPROC orig = nullptr;
     auto it = g_subclassed.find(hwnd);
     if (it != g_subclassed.end()) orig = it->second;
     switch (msg) {
+    case WM_NCDESTROY: {
+        // Drop the map entry with the window (v2.0.47): a stale
+        // HWND entry made SubclassVideoChildren skip a NEW mpv
+        // child that reused the handle, killing drag-move until
+        // restart. Chain to the original proc first.
+        LRESULT r = orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                         : DefWindowProcW(hwnd, msg, wp, lp);
+        g_subclassed.erase(hwnd);
+        return r;
+    }
     case WM_MOUSEMOVE: {
-        if (g_dragDown && (wp & MK_LBUTTON)) {
-            POINT pt = VideoMsgScreenPt(hwnd, lp);
-            int dx = pt.x - g_dragStart.x;
-            int dy = pt.y - g_dragStart.y;
-            if (!g_dragMoved && (std::abs(dx) > 5 || std::abs(dy) > 5) &&
-                !g_fullscreen && !IsZoomed(g_main)) {
-                g_dragMoved = true;
-                g_pendingDblClick = false;  // it is a drag, not a dblclick
-            }
-            if (g_dragMoved && g_set.mouseAct[9] != 0) {
-                SetWindowPos(g_main, nullptr, g_dragWinStart.x + dx,
-                             g_dragWinStart.y + dy, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                return 0;
-            }
-            if (g_dragDown) return 0;
-        }
+        if (VideoLeftMove(hwnd, wp, lp)) return 0;
+        if (hwnd == g_main) return 0;
         return SendMessageW(g_main, WM_MOUSEMOVE, wp, lp);
     }
     case WM_MOUSEWHEEL:
@@ -17542,18 +17691,9 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_lastClickPt = VideoMsgScreenPt(hwnd, lp);
         VideoPressBegin(hwnd, lp, true);
         return 0;
-    case WM_LBUTTONUP: {
-        bool wasDbl = g_pendingDblClick && !g_dragMoved;
-        bool wasDrag = g_dragMoved;
-        g_dragDown = false;
-        g_dragMoved = false;
-        g_pendingDblClick = false;
-        if (GetCapture() == hwnd) ReleaseCapture();
-        POINT pt = VideoMsgScreenPt(hwnd, lp);
-        if (wasDbl) ExecuteMouseClickFn(g_set.mouseAct[2], pt);
-        else if (!wasDrag) ExecuteMouseClickFn(g_set.mouseAct[3], pt);
+    case WM_LBUTTONUP:
+        VideoLeftUp(hwnd, lp);
         return 0;
-    }
     case WM_MBUTTONUP: {
         POINT pt = VideoMsgScreenPt(hwnd, lp);
         ExecuteMouseClickFn(g_set.mouseAct[4], pt);
@@ -17593,22 +17733,39 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
                 : DefWindowProcW(hwnd, msg, wp, lp);
 }
+// Install VideoProc on one video-area window, verifying the
+// ACTUAL current proc (v2.0.47 root-cause fix). The old code only
+// checked "is this HWND in g_subclassed", but WM_CREATE's
+// EnumChildWindows had already registered g_video (and the music
+// label) with DropForwardProc, so VideoProc was NEVER installed on
+// g_video itself: drag-move worked only where an mpv child covered
+// the area and died on empty/music area -- "자꾸 사라진다". A stale
+// map entry for a destroyed mpv child whose HWND got reused had
+// the same effect. Now: if the live proc is not VideoProc, install
+// it; the original proc is the map value when replacing our own
+// DropForwardProc (chaining to it would recurse through the map),
+// otherwise the live proc.
+static void EnsureVideoProc(HWND c) {
+    if (!c || !IsWindow(c)) return;
+    DragAcceptFiles(c, TRUE);
+    AllowDropMessages(c);
+    WNDPROC cur = (WNDPROC)GetWindowLongPtrW(c, GWLP_WNDPROC);
+    if (cur == VideoProc) return;
+    auto it = g_subclassed.find(c);
+    WNDPROC orig = (cur == DropForwardProc && it != g_subclassed.end())
+                       ? it->second
+                       : cur;
+    g_subclassed[c] = orig;
+    SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)VideoProc);
+}
 static void SubclassVideoChildren() {
     if (!g_video) return;
-    DragAcceptFiles(g_video, TRUE);
-    AllowDropMessages(g_video);
-    if (!g_subclassed.count(g_video)) {
-        g_subclassed[g_video] =
-            (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
-    }
+    EnsureVideoProc(g_video);
+    // The music label floats over the video area; it must drag too.
+    if (g_musicLabel) EnsureVideoProc(g_musicLabel);
     EnumChildWindows(g_video, [](HWND c, LPARAM) -> BOOL {
         if (c == g_restoreOverlay) return TRUE;  // v2.0.33 overlay
-        DragAcceptFiles(c, TRUE);
-        AllowDropMessages(c);
-        if (!g_subclassed.count(c)) {
-            g_subclassed[c] =
-                (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)VideoProc);
-        }
+        EnsureVideoProc(c);
         return TRUE;
     }, 0);
 }
@@ -18058,7 +18215,35 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        // Presses that reach the main window itself (through a
+        // HTTRANSPARENT child like the music label, or on video
+        // area no child covers) drag-move exactly like presses on
+        // the video child (v2.0.47). Bar-area presses keep their
+        // stock behavior.
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int videoH = (int)(rc.bottom - rc.top) -
+                     (BarShown() ? BarH() : 0);
+        if (GET_Y_LPARAM(lp) < videoH) {
+            if (msg == WM_LBUTTONDBLCLK) {
+                g_lastClickMs = NowMs();
+                g_lastClickPt = VideoMsgScreenPt(hwnd, lp);
+            }
+            VideoPressBegin(hwnd, lp, true);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_LBUTTONUP:
+        if (g_dragDown) {
+            VideoLeftUp(hwnd, lp);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_MOUSEMOVE:
+        if (VideoLeftMove(hwnd, wp, lp)) return 0;
         if (NoteMouseActivity() && g_fullscreen && !g_barVisible) {
             g_barVisible = true;
             SetCursorHidden(false);
@@ -18562,7 +18747,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.46", std::wstring(kAppVersion) == L"2.0.46",
+    all &= check("version is 2.0.47", std::wstring(kAppVersion) == L"2.0.47",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -19063,6 +19248,97 @@ static int RunSelfTest(const std::wstring& file) {
                                       PlaylistEqBarH(0, 1);
                     all &= check("playlist playing animation frames "
                                  "(v2.0.46)", animOk);
+                }
+                // Resize ghost (v2.0.47, user screenshot): widening
+                // the playlist left repeated right-edge time/count
+                // copies because only the exposed strip repainted.
+                // (a) Pixel: a row drawn at 280 then fully redrawn
+                // at 560 over the same bitmap must equal a fresh
+                // 560 render -- no old "4:48" left behind.
+                // (b) Window: resizing the real list must trigger
+                // the whole-list invalidation (counter; session 0
+                // discards update regions).
+                {
+                    const int GW = 560, GH = kPlaylistRowH;
+                    auto makeBmp = [&](void** bitsOut, HDC& dcOut,
+                                       HBITMAP& bmpOut,
+                                       HGDIOBJ& oldOut) {
+                        BITMAPINFO gbi{};
+                        gbi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                        gbi.bmiHeader.biWidth = GW;
+                        gbi.bmiHeader.biHeight = -GH;
+                        gbi.bmiHeader.biPlanes = 1;
+                        gbi.bmiHeader.biBitCount = 32;
+                        dcOut = CreateCompatibleDC(nullptr);
+                        bmpOut = CreateDIBSection(
+                            dcOut, &gbi, DIB_RGB_COLORS, bitsOut,
+                            nullptr, 0);
+                        oldOut = SelectObject(dcOut, bmpOut);
+                    };
+                    void *bitsG1 = nullptr, *bitsG2 = nullptr;
+                    HDC dcG1 = nullptr, dcG2 = nullptr;
+                    HBITMAP bmpG1 = nullptr, bmpG2 = nullptr;
+                    HGDIOBJ oldG1 = nullptr, oldG2 = nullptr;
+                    makeBmp(&bitsG1, dcG1, bmpG1, oldG1);
+                    RECT narrow{0, 0, 280, GH};
+                    RECT wide{0, 0, GW, GH};
+                    DrawPlaylistItem(dcG1, narrow, L"song.mp3",
+                                     L"4:48", false, false, false, t,
+                                     96, listFont);
+                    DrawPlaylistItem(dcG1, wide, L"song.mp3", L"4:48",
+                                     false, false, false, t, 96,
+                                     listFont);
+                    makeBmp(&bitsG2, dcG2, bmpG2, oldG2);
+                    DrawPlaylistItem(dcG2, wide, L"song.mp3", L"4:48",
+                                     false, false, false, t, 96,
+                                     listFont);
+                    bool ghostPx =
+                        memcmp(bitsG1, bitsG2, (size_t)GW * GH * 4) == 0;
+                    SelectObject(dcG1, oldG1);
+                    SelectObject(dcG2, oldG2);
+                    DeleteObject(bmpG1);
+                    DeleteObject(bmpG2);
+                    DeleteDC(dcG1);
+                    DeleteDC(dcG2);
+                    HWND ghostParent = CreateWindowExW(
+                        0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0,
+                        300, 200, nullptr, nullptr,
+                        GetModuleHandleW(nullptr), nullptr);
+                    HWND ghostList = CreateWindowExW(
+                        0, L"LISTBOX", L"",
+                        WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED |
+                            LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
+                        0, 0, 280, 180, ghostParent, (HMENU)1,
+                        GetModuleHandleW(nullptr), nullptr);
+                    g_subclassed[ghostList] =
+                        (WNDPROC)SetWindowLongPtrW(
+                            ghostList, GWLP_WNDPROC,
+                            (LONG_PTR)PlaylistListProc);
+                    SendMessageW(ghostList, LB_ADDSTRING, 0,
+                                 (LPARAM)L"song.mp3");
+                    ShowWindow(ghostParent, SW_SHOWNOACTIVATE);
+                    UpdateWindow(ghostList);
+                    int inval0 = g_playlistFullInvalidations;
+                    SetWindowPos(ghostList, nullptr, 0, 0, 520, 180,
+                                 SWP_NOMOVE | SWP_NOZORDER |
+                                     SWP_NOACTIVATE);
+                    int invalWide = g_playlistFullInvalidations;
+                    SetWindowPos(ghostList, nullptr, 0, 0, 240, 120,
+                                 SWP_NOMOVE | SWP_NOZORDER |
+                                     SWP_NOACTIVATE);
+                    int invalNarrow = g_playlistFullInvalidations;
+                    bool ghostWin = invalWide > inval0 &&
+                                    invalNarrow > invalWide;
+                    g_subclassed.erase(ghostList);
+                    DestroyWindow(ghostParent);
+                    char gd[128];
+                    snprintf(gd, sizeof gd,
+                             "pixel=%d inval=%d->%d->%d",
+                             ghostPx ? 1 : 0, inval0, invalWide,
+                             invalNarrow);
+                    all &= check("playlist resize no right-edge ghost "
+                                 "(v2.0.47)",
+                                 ghostPx && ghostWin, gd);
                 }
                 char pd[160];
                 snprintf(pd, sizeof pd,
@@ -22460,6 +22736,159 @@ static int RunSelfTest(const std::wstring& file) {
             SetWindowPos(fakeMain, nullptr, 100, 100, 900, 600,
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        // Drag-move regression (v2.0.47, user: "재생창 부분 드래그
+        // 기능이 자꾸 왜 없어지는거야"). Root cause: WM_CREATE's
+        // child enumeration registered g_video with DropForwardProc
+        // first, and SubclassVideoChildren skipped any HWND already
+        // in g_subclassed, so VideoProc never landed on g_video
+        // itself -- drag worked only where an mpv child covered the
+        // area, dead on empty/music area. Reproduce that exact
+        // pre-registration, then prove SubclassVideoChildren now
+        // installs VideoProc (actual-proc check) and the drag moves
+        // the window. Also: destroyed-child map cleanup (HWND
+        // reuse) and mouseAct[9]=창 이동 save/load roundtrip.
+        {
+            HWND prevVideo = g_video;
+            HWND prevLabel = g_musicLabel;
+            HWND video2 = CreateWindowExW(
+                0, L"STATIC", L"",
+                WS_CHILD | WS_VISIBLE | SS_BLACKRECT | SS_NOTIFY, 0, 0,
+                800, 500, fakeMain, nullptr,
+                GetModuleHandleW(nullptr), nullptr);
+            // Exactly what WM_CREATE did to g_video before v2.0.47.
+            g_subclassed[video2] = (WNDPROC)SetWindowLongPtrW(
+                video2, GWLP_WNDPROC, (LONG_PTR)DropForwardProc);
+            g_video = video2;
+            g_musicLabel = nullptr;
+            SubclassVideoChildren();
+            bool procOk =
+                (WNDPROC)GetWindowLongPtrW(video2, GWLP_WNDPROC) ==
+                VideoProc;
+            RECT dBefore{};
+            GetWindowRect(fakeMain, &dBefore);
+            SendMessageW(video2, WM_LBUTTONDOWN, MK_LBUTTON,
+                         MAKELPARAM(100, 100));
+            SendMessageW(video2, WM_MOUSEMOVE, MK_LBUTTON,
+                         MAKELPARAM(150, 130));
+            RECT dDuring{};
+            GetWindowRect(fakeMain, &dDuring);
+            SendMessageW(video2, WM_LBUTTONUP, 0, MAKELPARAM(150, 130));
+            bool moveOk = dDuring.left - dBefore.left == 50 &&
+                          dDuring.top - dBefore.top == 30;
+            // Destroyed mpv child: map entry must die with it, and
+            // a fresh child (possibly reusing the HWND) must get
+            // VideoProc installed.
+            HWND kid = CreateWindowExW(
+                0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 100,
+                100, video2, nullptr, GetModuleHandleW(nullptr),
+                nullptr);
+            EnsureVideoProc(kid);
+            bool kidOk =
+                (WNDPROC)GetWindowLongPtrW(kid, GWLP_WNDPROC) ==
+                VideoProc;
+            DestroyWindow(kid);
+            bool eraseOk = g_subclassed.count(kid) == 0;
+            HWND kid2 = CreateWindowExW(
+                0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 100,
+                100, video2, nullptr, GetModuleHandleW(nullptr),
+                nullptr);
+            EnsureVideoProc(kid2);
+            kidOk = kidOk && eraseOk &&
+                    (WNDPROC)GetWindowLongPtrW(kid2, GWLP_WNDPROC) ==
+                        VideoProc;
+            DestroyWindow(kid2);
+            // mouseAct[9] default 창 이동 survives save/load.
+            Settings savedDragSet = g_set;
+            g_set.mouseAct[9] = 1;
+            SaveSettings();
+            g_set = Settings();
+            LoadSettings();
+            bool actOk = g_set.mouseAct[9] == 1 &&
+                         Settings().mouseAct[9] == 1;
+            g_set = savedDragSet;
+            SaveSettings();
+            DestroyWindow(video2);  // NCDESTROY erases its entry
+            g_video = prevVideo;
+            g_musicLabel = prevLabel;
+            SetWindowPos(fakeMain, nullptr, 100, 100, 900, 600,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            char dd[128];
+            snprintf(dd, sizeof dd,
+                     "proc=%d move=%d kid=%d mouseAct9=%d",
+                     procOk ? 1 : 0, moveOk ? 1 : 0, kidOk ? 1 : 0,
+                     actOk ? 1 : 0);
+            all &= check("video drag-move regression (v2.0.47)",
+                         procOk && moveOk && kidOk && actOk, dd);
+        }
+        // Track-change repaint scope (v2.0.47, user: "목록에서
+        // 다른 음악을 실행하면 왜 목록전체를 다시 그리는거야
+        // 깜빡이자나"): switching the playing file with identical
+        // rows must invalidate only prev/current rows, never the
+        // whole list, and must not rebuild the listbox content.
+        {
+            auto savedList47 = g_playlist;
+            auto savedNodes47 = g_plNodes;
+            int savedIndex47 = g_playIndex;
+            bool createdPl47 = false;
+            if (!g_playlistWnd) {
+                HINSTANCE inst47 = GetModuleHandleW(nullptr);
+                WNDCLASSW pc47{};
+                pc47.style = CS_HREDRAW | CS_VREDRAW;
+                pc47.lpfnWndProc = PlaylistProc;
+                pc47.hInstance = inst47;
+                pc47.lpszClassName = L"EasyPlayerPlaylist";
+                pc47.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+                pc47.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+                RegisterClassW(&pc47);  // may already exist
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW, L"EasyPlayerPlaylist",
+                    L"재생목록 - EasyPlayer",
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
+                        WS_THICKFRAME,
+                    0, 0, 320, 480, nullptr, nullptr, inst47,
+                    nullptr);
+                createdPl47 = g_playlistWnd != nullptr;
+            }
+            bool flickOk = false;
+            int fullDelta = -1, rowDelta = -1;
+            if (g_playlistWnd && g_playlistList) {
+                g_playlist = {L"D:\\tmp\\f1.mp3", L"D:\\tmp\\f2.mp3",
+                              L"D:\\tmp\\f3.mp3", L"D:\\tmp\\f4.mp3",
+                              L"D:\\tmp\\f5.mp3"};
+                RebuildPlaylistNodesFlat();
+                g_playIndex = 0;
+                RefreshPlaylistUi();
+                int full0 = g_playlistFullInvalidations;
+                int row0 = g_playlistRowInvalidations;
+                g_playIndex = 3;  // another song, same rows
+                RefreshPlaylistUi();
+                fullDelta = g_playlistFullInvalidations - full0;
+                rowDelta = g_playlistRowInvalidations - row0;
+                flickOk = fullDelta == 0 && rowDelta >= 1 &&
+                          rowDelta <= 2 &&
+                          (int)SendMessageW(g_playlistList,
+                                            LB_GETCOUNT, 0, 0) == 5 &&
+                          SendMessageW(g_playlistList, LB_GETSEL, 3,
+                                       0) > 0;
+            }
+            if (createdPl47 && g_playlistWnd) {
+                DestroyWindow(g_playlistWnd);
+                g_playlistWnd = nullptr;
+                g_playlistList = nullptr;
+                g_plRowSig.clear();
+                g_dockSide = 0;
+            }
+            g_playlist = savedList47;
+            g_plNodes = savedNodes47;
+            g_playIndex = savedIndex47;
+            if (g_playlistList) RefreshPlaylistUi();
+            char fd[128];
+            snprintf(fd, sizeof fd, "fullDelta=%d rowDelta=%d",
+                     fullDelta, rowDelta);
+            all &= check("playlist track-change row repaint only "
+                         "(v2.0.47)",
+                         flickOk, fd);
+        }
         // Editor: sync buttons live-apply, align calc, dblclick seek,
         // z-order (front on open, video click raises video).
         bool editorOk = true;
@@ -24000,6 +24429,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     RegisterClassW(&wc);
 
     WNDCLASSW pc{};
+    pc.style = CS_HREDRAW | CS_VREDRAW;  // resize repaints all (v2.0.47)
     pc.lpfnWndProc = PlaylistProc;
     pc.hInstance = inst;
     pc.lpszClassName = L"EasyPlayerPlaylist";
