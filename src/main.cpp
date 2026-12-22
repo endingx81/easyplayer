@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.48";
+static const wchar_t* kAppVersion = L"2.0.49";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -207,7 +207,8 @@ static LRESULT DialogCtlColor(UINT msg, WPARAM wp) {
 // match the window body instead of the default gray frame (Win11;
 // older Windows ignores unknown attributes).
 static void ApplyDwmChrome(HWND hwnd, COLORREF caption, COLORREF text,
-                           COLORREF border, bool dark) {
+                           COLORREF border, bool dark,
+                           int cornerPref = 2) {
     if (!hwnd) return;
     using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
     static DwmSetFn fn = []() -> DwmSetFn {
@@ -216,7 +217,7 @@ static void ApplyDwmChrome(HWND hwnd, COLORREF caption, COLORREF text,
                  : nullptr;
     }();
     if (!fn) return;
-    int corner = 2;  // DWMWCP_ROUND
+    int corner = cornerPref;  // 2=DWMWCP_ROUND, 1=DWMWCP_DONOTROUND
     fn(hwnd, 33, &corner, sizeof(corner));
     int darkMode = dark ? 1 : 0;
     fn(hwnd, 20, &darkMode, sizeof(darkMode));  // immersive dark mode
@@ -683,10 +684,25 @@ static std::string SkinBackgroundHex(const ThemePalette& t) {
              GetGValue(t.barBg), GetBValue(t.barBg));
     return b;
 }
+// v2.0.49 (user: "영상을 전체화면으로 하면 영상주위에 흰선이
+// 있는데 검은색으로 바꿔줘 흰색은 눈에 띄자나"): in fullscreen
+// (and maximized, same letterbox frame) everything around the
+// video is pure black regardless of skin -- mpv letterbox, the
+// main/video-area erase, and the DWM border/corner. The skin
+// color letterbox + gray hairline/border read as a light frame
+// around the picture once the window frame is gone. Windowed
+// mode keeps the v2.0.39 skin-colored empty area. The flag is
+// recomputed by UpdateVideoBackground (fullscreen toggle and
+// WM_SIZE zoom changes); theme changes re-apply through here
+// and keep black while the flag is on.
+static bool g_videoBgBlack = false;
+static std::string VideoBackgroundHex() {
+    return g_videoBgBlack ? "#000000" : SkinBackgroundHex(Theme());
+}
 static void ApplySkinBackgroundToMpv() {
     if (!g_mpv.h) return;
     g_mpv.SetProp("background", "color");
-    g_mpv.SetProp("background-color", SkinBackgroundHex(Theme()));
+    g_mpv.SetProp("background-color", VideoBackgroundHex());
 }
 // Main/playlist caption follows the skin (v2.0.29).
 static void ApplyThemeChrome(HWND hwnd) {
@@ -2970,6 +2986,11 @@ static bool ForwardToExistingInstance(const std::vector<std::wstring>& files) {
     int port = (int)JsonNum(s, "port", 0);
     std::string token = JsonStr(s, "token");
     if (port <= 0 || token.empty()) return false;
+    // Explorer launched us, so we hold foreground rights the
+    // running instance does not; hand them over so its window
+    // can actually come to the front (v2.0.49).
+    int pid = (int)JsonNum(s, "pid", 0);
+    if (pid > 0) AllowSetForegroundWindow((DWORD)pid);
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -6097,7 +6118,47 @@ static void SaveCurrentPosition() {
         }
     }
 }
-static void LoadFileAt(int index) {
+// v2.0.49 (user: "영상 실행중에 다른 영상 플레이하면
+// 플레이어창이 뒤쪽에서 안보이다가도 앞으로 나와서 보이게
+// 해야하는데 안보이던 상태가 유지되는건 잘못된거지"): a
+// user-initiated play (drop, file open, playlist Enter/
+// double-click, Explorer open forwarded to this instance,
+// recent/bookmark/URL) brings the main window to the front,
+// restoring it first when minimized. Automatic next-track on
+// EOF and the delete-playing-row survivor pass bringToFront
+// =false so playback never steals focus by itself. Music
+// follows the same rule as video. SetForegroundWindow alone
+// is not enough when another app holds the foreground (the
+// old WM_APP_OPEN_FILES call silently failed): attach to the
+// foreground thread's input queue for the raise, and the
+// forwarding second instance grants foreground rights with
+// AllowSetForegroundWindow before it posts the files.
+static int g_bringFrontCount = 0;  // selftest instrumentation
+static void BringMainToFront() {
+    if (!g_main || !IsWindow(g_main)) return;
+    g_bringFrontCount++;
+    if (IsIconic(g_main))
+        ShowWindow(g_main, SW_RESTORE);
+    else if (!IsWindowVisible(g_main))
+        ShowWindow(g_main, SW_SHOW);
+    HWND fg = GetForegroundWindow();
+    DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    DWORD myTid = GetCurrentThreadId();
+    bool attached = false;
+    if (fgTid && fgTid != myTid)
+        attached = AttachThreadInput(myTid, fgTid, TRUE) != 0;
+    // HWND_TOP only for a normal window; a topmost one
+    // (fullscreen / 항상 위에) is already above the rest and
+    // must not lose that band.
+    if (!(GetWindowLongPtrW(g_main, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        SetWindowPos(g_main, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(g_main);
+    SetForegroundWindow(g_main);
+    SetFocus(g_main);
+    if (attached) AttachThreadInput(myTid, fgTid, FALSE);
+}
+static void LoadFileAt(int index, bool bringToFront = true) {
     if (index < 0 || index >= (int)g_playlist.size()) return;
     SaveCurrentPosition();  // 이어보기: remember where the old file stopped
     g_playIndex = index;
@@ -6162,6 +6223,10 @@ static void LoadFileAt(int index) {
         }
         g_mpv.SetProp("pause", "no");
     }
+    // User-initiated play shows the player (v2.0.49); restore
+    // from minimized before the music/video size decision so
+    // it sees the real window state.
+    if (bringToFront) BringMainToFront();
     // Music needs no video area: shrink now (video restores the
     // pre-music size). Audio-only files with a video extension are
     // caught by RefreshUi once the track list is known.
@@ -7294,7 +7359,7 @@ static void SyncTick() {
             : NextIndexOnEof(g_playIndex, (int)g_playlist.size(),
                              g_set.repeatMode);
         if (next >= 0 && next != g_playIndex) {
-            LoadFileAt(next);
+            LoadFileAt(next, false);  // auto next: no focus steal
         } else if (next == g_playIndex) {
             SeekTo(0);
             g_mpv.SetProp("pause", "no");
@@ -7412,7 +7477,7 @@ static const int kSubDelaySteps[] = {-1000, -500, -100, 0, 100, 500,
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
 static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
 static HWND g_btnRepeat = nullptr;  // 반복 모드 순환 (v2.0.46)
-static HWND g_seek = nullptr, g_vol = nullptr, g_status = nullptr, g_time = nullptr;
+static HWND g_seek = nullptr, g_vol = nullptr, g_time = nullptr;
 static HWND g_musicLabel = nullptr;  // 음악 파일명/메타데이터 표시 (영상 영역 하단)
 static HWND g_tooltip = nullptr;
 static bool g_fullscreen = false;
@@ -7450,7 +7515,13 @@ static bool g_settingsOpen = false;
 static bool g_cursorHidden = false;
 static std::wstring g_statusNote;
 static long long g_statusNoteMs = 0;
-static const int BAR_H = 94;  // v2.0.29: seek 28 + buttons 36 + status 16, 12px side padding  // at 96 DPI; scaled by g_dpi in Layout
+// v2.0.49 (user: "플레이어 아랫쪽에 디버그 화면이라고 할수있는
+// 현재 상황바가 아직도 있네 없애줘"): the debug status line
+// (영상/크롬 음성/차이/보정…) is gone; the bar is seek row +
+// button row only and the video area takes the freed height.
+// SetStatusNote still records the note (repeat-mode etc. show
+// in tooltips), it just has no on-screen line anymore.
+static const int BAR_H = 76;  // seek 28 + buttons 36 + padding, 12px side padding  // at 96 DPI; scaled by g_dpi in Layout
 static int g_dpi = 96;
 static int BarH() { return DpiScale(BAR_H, g_dpi); }
 static HFONT g_font = nullptr;
@@ -7591,7 +7662,7 @@ static void ApplyTheme(int index) {
         int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
                      ID_CC, ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                      ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
-                     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC};
+                     ID_SEEK, ID_VOL, ID_TIME, ID_MUSIC};
         for (int id : ids) {
             HWND c = GetDlgItem(g_main, id);
             // RDW_ERASE+UPDATENOW: the volume trackbar otherwise keeps
@@ -7673,7 +7744,11 @@ static LRESULT CALLBACK BarBgProc(HWND hwnd, UINT msg, WPARAM wp,
         GetClientRect(hwnd, &rc);
         FillRect(dc, &rc, BarBrush());
         const ThemePalette& t = Theme();
-        HBRUSH line = CreateSolidBrush(MixColor(t.barBg, t.barText, 0.20));
+        // v2.0.49: no light hairline between black fullscreen
+        // video and the bar; the bar background stays skin color.
+        HBRUSH line = CreateSolidBrush(
+            g_videoBgBlack ? t.barBg
+                           : MixColor(t.barBg, t.barText, 0.20));
         RECT sep{rc.left, rc.top, rc.right, rc.top + 1};
         FillRect(dc, &sep, line);
         if (g_barDividerX[1] > 0) {
@@ -8361,7 +8436,6 @@ static void Layout() {
     rbtn(g_btnCaption, 38);
     rbtn(GetDlgItem(g_main, ID_FULL), 38);
     rbtn(GetDlgItem(g_main, ID_SETTINGS), 38);
-    if (g_status) mv(g_status, S(14), S(74), std::max(S(50), w - S(28)), S(16));
     if (g_musicLabel)
         moves.push_back({g_musicLabel, S(40),
                          std::max(0, (videoH - S(52)) / 2),
@@ -8469,7 +8543,7 @@ static void Layout() {
     };
     int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
                  ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL,
-                 ID_SETTINGS, ID_SEEK, ID_VOL, ID_STATUS, ID_TIME};
+                 ID_SETTINGS, ID_SEEK, ID_VOL, ID_TIME};
     setVis(g_barBg, BarShown());
     setVis(g_btnUpdate, BarShown() && upd);
     for (int id : ids) setVis(GetDlgItem(g_main, id), BarShown());
@@ -8493,6 +8567,19 @@ static void Layout() {
     }
     if (g_musicLabel && childIndex(g_musicLabel) > childIndex(g_video))
         raise(g_musicLabel);
+}
+// v2.0.49: black around the video in fullscreen/maximized,
+// skin color windowed (see g_videoBgBlack). Called on the
+// fullscreen toggle and on WM_SIZE zoom changes; a no-op when
+// the state did not change so plain resizes repaint nothing.
+static void UpdateVideoBackground() {
+    bool black = g_fullscreen || (g_main && IsZoomed(g_main));
+    if (black == g_videoBgBlack) return;
+    g_videoBgBlack = black;
+    ApplySkinBackgroundToMpv();
+    if (g_main) InvalidateRect(g_main, nullptr, TRUE);
+    if (g_video) InvalidateRect(g_video, nullptr, TRUE);
+    if (g_barBg) InvalidateRect(g_barBg, nullptr, FALSE);
 }
 static void SetFullscreen(bool on) {
     if (on == g_fullscreen || !g_main) return;
@@ -8522,6 +8609,13 @@ static void SetFullscreen(bool on) {
         // one bar-height short, then fitted by the Layout below.
         g_fullscreen = true;
         g_barVisible = true;
+        // Black letterbox/border before the resize so the first
+        // fullscreen frame has no light frame (v2.0.49). The
+        // DWM border color + rounded corner from the windowed
+        // theme would otherwise outline the screen edge.
+        UpdateVideoBackground();
+        ApplyDwmChrome(g_main, RGB(0, 0, 0), RGB(255, 255, 255),
+                       RGB(0, 0, 0), true, 1);
         SetWindowLongPtrW(g_main, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left,
@@ -8542,6 +8636,11 @@ static void SetFullscreen(bool on) {
         // Flag first, same reason as entering fullscreen.
         g_fullscreen = false;
         g_barVisible = true;
+        // Back to the skin letterbox + themed DWM frame; if the
+        // restored placement is maximized, WM_SIZE re-blackens
+        // via UpdateVideoBackground (v2.0.49).
+        UpdateVideoBackground();
+        ApplyThemeChrome(g_main);
         SetWindowLongPtrW(g_main, GWL_STYLE, g_savedStyle);
         SetWindowPlacement(g_main, &g_savedPlacement);
         SetWindowPos(g_main, nullptr, 0, 0, 0, 0,
@@ -15162,7 +15261,7 @@ static void RemovePlaylistIndices(const std::vector<int>& indices) {
     }
     g_playlist = r.list;
     if (r.playNext >= 0) {
-        LoadFileAt(r.playNext);  // refreshes the list UI itself
+        LoadFileAt(r.playNext, false);  // survivor; keep list focus
         RefreshPlaylistUi(r.selIndex);
     } else if (r.playNext == -2) {
         g_playIndex = -1;
@@ -18112,41 +18211,6 @@ static void RefreshUi() {
         if (SendMessageW(g_vol, TBM_GETPOS, 0, 0) != want)
             SendMessageW(g_vol, TBM_SETPOS, TRUE, (LPARAM)want);
     }
-    if (g_status) {
-        bool hasFile, connected, chromePaused;
-        double chromePos; int corrections;
-        std::string cerr, cvis;
-        {
-            std::lock_guard<std::mutex> lk(g_st.mu);
-            hasFile = g_st.hasFile; connected = g_st.chromeConnected;
-            chromePos = g_st.chromePos; chromePaused = g_st.chromePaused;
-            corrections = g_st.corrections; cerr = g_st.chromeErr;
-            cvis = g_st.chromeVis;
-        }
-        std::wstring s;
-        if (!hasFile) {
-            s = L"파일을 열어주세요 (열기 버튼 / 드래그&드롭). 음성만 크롬으로 보내 실시간 자막을 받습니다.";
-        } else {
-            char b[256];
-            snprintf(b, sizeof b, "영상 %.1f초 / 크롬 음성 %.1f초 / 차이 %+.2f초 / 보정 %d회",
-                     pos, chromePos, chromePos - pos, corrections);
-            s = Utf8ToWide(b);
-            s += connected ? (chromePaused ? L" / 크롬 일시정지" : L" / 크롬 재생 중")
-                           : L" / 크롬 연결 안 됨";
-            s += g_set.captionOn ? L" / 크롬 자막 켜짐" : L" / 크롬 자막 꺼짐";
-            if (g_abA >= 0 && g_abB > g_abA)
-                s += L" / 구간 반복 " + ClockText(g_abA) + L"~" + ClockText(g_abB);
-            else if (g_abA >= 0)
-                s += L" / 구간 반복 A " + ClockText(g_abA);
-            s += L" / 플레이어 소리";
-            if (!cvis.empty() && cvis != "visible")
-                s += L" / 크롬 창 " + Utf8ToWide(cvis);
-            if (!cerr.empty()) s += L" / " + Utf8ToWide(cerr);
-        }
-        if (!g_statusNote.empty() && NowMs() - g_statusNoteMs < 8000)
-            s += L" / " + g_statusNote;
-        SetTextIfChanged(g_status, s.c_str());
-    }
     {
         // Button state text moved to tooltips (v2.0.39): speed value
         // and CC/caption on-off are readable on hover, while the
@@ -18406,6 +18470,20 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_subclassed.erase(hwnd);
         return r;
     }
+    case WM_ERASEBKGND:
+        // Exposed video-area edges (mpv child not covering yet):
+        // black in fullscreen/maximized, skin windowed (v2.0.49).
+        if (hwnd == g_video) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wp, &rc,
+                     g_videoBgBlack
+                         ? (HBRUSH)GetStockObject(BLACK_BRUSH)
+                         : BarBrush());
+            return 1;
+        }
+        return orig ? CallWindowProcW(orig, hwnd, msg, wp, lp)
+                    : DefWindowProcW(hwnd, msg, wp, lp);
     case WM_MOUSEMOVE: {
         if (VideoLeftMove(hwnd, wp, lp)) return 0;
         if (hwnd == g_main) return 0;
@@ -18795,10 +18873,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AddTooltip(g_vol, L"볼륨 (마우스 휠)");
         g_time = CreateWindowExW(0, L"STATIC", L"0:00 / 0:00", WS_CHILD | WS_VISIBLE | SS_RIGHT,
                                  0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_TIME, inst, nullptr);
-        g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
-                                   0, 0, 10, 10, hwnd, (HMENU)(intptr_t)ID_STATUS, inst, nullptr);
         SendMessageW(g_time, WM_SETFONT, (WPARAM)g_fontSemi, TRUE);
-        SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         g_musicLabel = CreateWindowExW(0, L"STATIC", L"",
             WS_CHILD | SS_CENTER, 0, 0, 10, 10, hwnd,
             (HMENU)(intptr_t)ID_MUSIC, inst, nullptr);
@@ -18847,8 +18922,6 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND c = GetDlgItem(hwnd, id);
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)g_fontSemi, TRUE);
         }
-        if (g_status)
-            SendMessageW(g_status, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         if (g_musicLabel)
             SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
         if (g_playlistList) {
@@ -18873,6 +18946,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE: {
         Layout();
+        UpdateVideoBackground();  // maximize/restore letterbox (v2.0.49)
         // v2.0.33: maximized -> restored transition. Show the
         // pre-grabbed frame at the final video rect until mpv
         // presents at the restored size (see overlay section).
@@ -19023,17 +19097,23 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(hwnd, &rc);
-        // Empty area is skin-colored (v2.0.39), never black; the
-        // video child covers this while a video is playing.
-        FillRect((HDC)wp, &rc, BarBrush());
+        // Empty area is skin-colored windowed (v2.0.39); in
+        // fullscreen/maximized the area around the video is
+        // pure black (v2.0.49). The bar strip below stays skin.
+        FillRect((HDC)wp, &rc,
+                 g_videoBgBlack
+                     ? (HBRUSH)GetStockObject(BLACK_BRUSH)
+                     : BarBrush());
         if (BarShown()) {
             RECT bar = rc;
             bar.top = std::max(0L, rc.bottom - BarH());
             FillRect((HDC)wp, &bar, BarBrush());
-            // Hairline where the bar meets the video + group divider.
+            // Hairline where the bar meets the video + group
+            // divider (hairline hidden against black, v2.0.49).
             const ThemePalette& t = Theme();
             HBRUSH line = CreateSolidBrush(
-                MixColor(t.barBg, t.barText, 0.20));
+                g_videoBgBlack ? t.barBg
+                               : MixColor(t.barBg, t.barText, 0.20));
             RECT sep{rc.left, bar.top, rc.right, bar.top + 1};
             FillRect((HDC)wp, &sep, line);
             if (g_barDividerX[1] > 0) {
@@ -19047,12 +19127,17 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     }
     case WM_CTLCOLORSTATIC: {
-        // Status/time/music label and the trackbars sit on the bar.
+        // Status/time/trackbars sit on the bar; the video area
+        // and music label sit on the video background (skin
+        // windowed, black fullscreen/maximized, v2.0.49).
         HDC dc = (HDC)wp;
         const ThemePalette& t = Theme();
-        SetTextColor(dc, (HWND)lp == g_status
-                             ? MixColor(t.barBg, t.barText, 0.72)
-                             : t.barText);
+        SetTextColor(dc, t.barText);
+        if (((HWND)lp == g_video || (HWND)lp == g_musicLabel) &&
+            g_videoBgBlack) {
+            SetBkColor(dc, RGB(0, 0, 0));
+            return (LRESULT)GetStockObject(BLACK_BRUSH);
+        }
         SetBkColor(dc, t.barBg);
         return (LRESULT)BarBrush();
     }
@@ -19166,8 +19251,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_OPEN_FILES: {
         auto* files = (std::vector<std::wstring>*)lp;
         if (files && !files->empty()) {
-            LoadFiles(*files);
-            SetForegroundWindow(hwnd);
+            LoadFiles(*files);  // brings the window front (v2.0.49)
         }
         delete files;
         return 0;
@@ -19493,7 +19577,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.48", std::wstring(kAppVersion) == L"2.0.48",
+    all &= check("version is 2.0.49", std::wstring(kAppVersion) == L"2.0.49",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -24636,7 +24720,7 @@ static int RunSelfTest(const std::wstring& file) {
         HWND prevBarBg = g_barBg;
         HWND prevBtns[] = {g_btnPlay, g_btnSpeed, g_btnCc, g_btnMute,
                            g_btnUpdate, g_btnCaption, g_seek, g_vol,
-                           g_status, g_time, g_musicLabel, g_tooltip};
+                           nullptr, g_time, g_musicLabel, g_tooltip};
         int prevDpi = g_dpi;
         bool prevFs = g_fullscreen, prevBar = g_barVisible;
         bool prevMini = g_miniMode, prevMiniBar = g_miniBarShown;
@@ -25029,6 +25113,149 @@ static int RunSelfTest(const std::wstring& file) {
                 DestroyRestoreOverlay();
                 g_overlayStop = false;  // selftest only; app exits
             }
+            // v2.0.49: black around the video in fullscreen and
+            // maximized (mpv letterbox + main/video erase pixels),
+            // skin color windowed, bar strip stays skin. Erase
+            // pixels are sampled from a memory DC the erase
+            // handler paints directly (session 0, no screen).
+            {
+                auto erasePixel = [&](HWND target, int x, int y) {
+                    RECT cr{};
+                    GetClientRect(target, &cr);
+                    HDC dc = GetDC(nullptr);
+                    HDC mem = CreateCompatibleDC(dc);
+                    HBITMAP bmp = CreateCompatibleBitmap(
+                        dc, std::max(1L, cr.right),
+                        std::max(1L, cr.bottom));
+                    HGDIOBJ old = SelectObject(mem, bmp);
+                    RECT full{0, 0, cr.right, cr.bottom};
+                    FillRect(mem, &full,
+                             (HBRUSH)GetStockObject(WHITE_BRUSH));
+                    SendMessageW(target, WM_ERASEBKGND,
+                                 (WPARAM)mem, 0);
+                    COLORREF px = GetPixel(mem, x, y);
+                    SelectObject(mem, old);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                    ReleaseDC(nullptr, dc);
+                    return px;
+                };
+                auto mpvBgBlack = [&]() {
+                    std::string c =
+                        g_mpv.h ? g_mpv.GetString("background-color")
+                                : "";
+                    return c == "#000000" || c == "#FF000000";
+                };
+                int stage = 0;
+                // Windowed: skin letterbox + skin erase.
+                UpdateVideoBackground();
+                if (!g_videoBgBlack && !mpvBgBlack() &&
+                    erasePixel(main2, 2, 2) == Theme().barBg)
+                    stage |= 1;
+                // Maximized: black letterbox + black erase.
+                ShowWindow(main2, SW_MAXIMIZE);
+                if (g_videoBgBlack && mpvBgBlack() &&
+                    erasePixel(main2, 2, 2) == RGB(0, 0, 0) &&
+                    erasePixel(g_video, 2, 2) == RGB(0, 0, 0))
+                    stage |= 2;
+                ShowWindow(main2, SW_RESTORE);
+                if (!g_videoBgBlack && !mpvBgBlack() &&
+                    erasePixel(main2, 2, 2) == Theme().barBg)
+                    stage |= 4;
+                // Fullscreen: black corners/edges, skin bar strip.
+                SetFullscreen(true);
+                {
+                    RECT cr{};
+                    GetClientRect(main2, &cr);
+                    int barY = (int)cr.bottom - BarH() / 2;
+                    if (g_videoBgBlack && mpvBgBlack() &&
+                        erasePixel(main2, 2, 2) == RGB(0, 0, 0) &&
+                        erasePixel(main2, (int)cr.right - 3, 2) ==
+                            RGB(0, 0, 0) &&
+                        erasePixel(main2, 2,
+                                   (int)cr.bottom - BarH() - 3) ==
+                            RGB(0, 0, 0) &&
+                        erasePixel(g_video, 2, 2) == RGB(0, 0, 0) &&
+                        erasePixel(main2, 2, barY) == Theme().barBg)
+                        stage |= 8;
+                }
+                SetFullscreen(false);
+                if (!g_videoBgBlack && !mpvBgBlack() &&
+                    erasePixel(main2, 2, 2) == Theme().barBg)
+                    stage |= 16;
+                // Let any transition overlay hide itself.
+                long long dl = NowMs() + 3000;
+                MSG msg2;
+                while (g_overlayActive && NowMs() < dl) {
+                    while (PeekMessageW(&msg2, nullptr, 0, 0,
+                                        PM_REMOVE)) {
+                        TranslateMessage(&msg2);
+                        DispatchMessageW(&msg2);
+                    }
+                    Sleep(5);
+                }
+                if (g_overlayActive) HideRestoreOverlay();
+                DestroyRestoreOverlay();
+                g_overlayStop = false;
+                // Status line removed (v2.0.49): no ID_STATUS
+                // control, bar is seek+buttons only (76 @96dpi).
+                if (!GetDlgItem(main2, ID_STATUS) &&
+                    BarH() == DpiScale(76, g_dpi))
+                    stage |= 32;
+                // Bring-to-front (v2.0.49): a cover window above
+                // main2, user play raises main2 above it; auto
+                // next (bringToFront=false) does not; minimized
+                // main2 restores on bring.
+                {
+                    HWND cover = CreateWindowExW(
+                        0, L"STATIC", L"cover",
+                        WS_POPUP | WS_VISIBLE, 0, 0, 200, 200,
+                        nullptr, nullptr,
+                        GetModuleHandleW(nullptr), nullptr);
+                    auto mainAboveCover = [&]() {
+                        for (HWND w = GetTopWindow(nullptr); w;
+                             w = GetWindow(w, GW_HWNDNEXT)) {
+                            if (w == main2) return true;
+                            if (w == cover) return false;
+                        }
+                        return false;
+                    };
+                    int idx = g_playIndex >= 0
+                                  ? g_playIndex
+                                  : (g_playlist.empty() ? -1 : 0);
+                    if (cover && idx >= 0) {
+                        SetWindowPos(cover, HWND_TOP, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE |
+                                         SWP_SHOWWINDOW);
+                        int c0 = g_bringFrontCount;
+                        LoadFileAt(idx, false);  // auto next
+                        if (g_bringFrontCount == c0 &&
+                            !mainAboveCover())
+                            stage |= 64;
+                        LoadFileAt(idx);  // user play
+                        if (g_bringFrontCount == c0 + 1 &&
+                            mainAboveCover())
+                            stage |= 128;
+                        ShowWindow(main2, SW_MINIMIZE);
+                        bool wasIconic = IsIconic(main2) != 0;
+                        BringMainToFront();
+                        if (wasIconic && !IsIconic(main2) &&
+                            mainAboveCover())
+                            stage |= 256;
+                    }
+                    if (cover) DestroyWindow(cover);
+                }
+                char fb2[192];
+                snprintf(fb2, sizeof fb2,
+                         "stage=%d skin=%s black=%d barH=%d bring=%d",
+                         stage, SkinBackgroundHex(Theme()).c_str(),
+                         g_videoBgBlack ? 1 : 0, BarH(),
+                         g_bringFrontCount);
+                all &= check("fullscreen/maximized black video "
+                             "surround, windowed skin, no status "
+                             "line, play brings front (v2.0.49)",
+                             stage == 511, fb2);
+            }
             // Destroy without MainProc WM_DESTROY (it would shut
             // down the selftest mpv / delete the instance file).
             SetWindowLongPtrW(main2, GWLP_WNDPROC,
@@ -25042,7 +25269,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_btnCc = prevBtns[2]; g_btnMute = prevBtns[3];
         g_btnUpdate = prevBtns[4]; g_btnCaption = prevBtns[5];
         g_seek = prevBtns[6]; g_vol = prevBtns[7];
-        g_status = prevBtns[8]; g_time = prevBtns[9];
+        g_time = prevBtns[9];
         g_musicLabel = prevBtns[10]; g_tooltip = prevBtns[11];
         g_dpi = prevDpi;
         g_fullscreen = prevFs;
