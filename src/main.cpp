@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.39";
+static const wchar_t* kAppVersion = L"2.0.40";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // ---------- small helpers ----------
@@ -14364,10 +14364,18 @@ static void DrawSettingsTabItem(HDC dc, const RECT& rc,
     DrawTextW(dc, text, -1, &tr,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
+static void CreateSettingsTab(HWND hwnd, int tab);  // fwd (below)
 static void ShowSettingsTab(int tab) {
     g_setCurrentTab = tab;
-    for (auto& c : g_setTabControls)
-        ShowWindow(c.first, c.second == tab ? SW_SHOW : SW_HIDE);
+    if (g_settingsWnd && IsWindow(g_settingsWnd))
+        CreateSettingsTab(g_settingsWnd, tab);  // lazy (v2.0.40)
+    for (auto& c : g_setTabControls) {
+        bool want = c.second == tab;
+        bool shown =
+            (GetWindowLongPtrW(c.first, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (want != shown)
+            ShowWindow(c.first, want ? SW_SHOW : SW_HIDE);
+    }
     if (g_setTabList)
         SendMessageW(g_setTabList, LB_SETCURSEL, tab, 0);
 }
@@ -14390,6 +14398,11 @@ static void UpdateSliderLabels() {
 static bool CtlChecked(HWND c) {
     return c && SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
+// Lazy tabs (v2.0.40): a tab that was never built has no controls;
+// its values must stay at the draft, never fall to unchecked/0.
+static bool CtlCheckedOr(HWND c, bool fallback) {
+    return c ? CtlChecked(c) : fallback;
+}
 static int CtlSel(HWND c, int fallback) {
     if (!c) return fallback;
     int sel = (int)SendMessageW(c, CB_GETCURSEL, 0, 0);
@@ -14403,25 +14416,29 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
                                  bool* audioChecked) {
     d = g_setDraft;
     d.startMode = CtlSel(g_ctl.startMode, d.startMode);
-    d.recentOn = CtlChecked(g_ctl.recentOn);
-    d.updateAuto = CtlChecked(g_ctl.updateAuto);
-    d.singleInstance = CtlChecked(g_ctl.singleInstance);
-    int skipSel = CtlSel(g_ctl.skip, 1);
-    d.skipSec = skipSel == 0 ? 5 : (skipSel == 2 ? 30 : 10);
-    int rateSel = CtlSel(g_ctl.rate, 2);
-    if (rateSel >= 0 && rateSel < kRateCount) d.defaultRate = kRates[rateSel];
-    d.resumePos = CtlChecked(g_ctl.resume);
+    d.recentOn = CtlCheckedOr(g_ctl.recentOn, d.recentOn);
+    d.updateAuto = CtlCheckedOr(g_ctl.updateAuto, d.updateAuto);
+    d.singleInstance = CtlCheckedOr(g_ctl.singleInstance, d.singleInstance);
+    if (g_ctl.skip) {
+        int skipSel = CtlSel(g_ctl.skip, 1);
+        d.skipSec = skipSel == 0 ? 5 : (skipSel == 2 ? 30 : 10);
+    }
+    if (g_ctl.rate) {
+        int rateSel = CtlSel(g_ctl.rate, 2);
+        if (rateSel >= 0 && rateSel < kRateCount)
+            d.defaultRate = kRates[rateSel];
+    }
+    d.resumePos = CtlCheckedOr(g_ctl.resume, d.resumePos);
     d.repeatMode = CtlSel(g_ctl.repeat, d.repeatMode);
     d.aspectMode = CtlSel(g_ctl.aspect, d.aspectMode);
-    int rotSel = CtlSel(g_ctl.rotation, 0);
-    d.rotation = rotSel * 90;
+    if (g_ctl.rotation) d.rotation = CtlSel(g_ctl.rotation, 0) * 90;
     d.brightness = CtlSlider(g_ctl.bright, d.brightness);
     d.contrast = CtlSlider(g_ctl.contrast, d.contrast);
     d.saturation = CtlSlider(g_ctl.saturation, d.saturation);
     d.gamma = CtlSlider(g_ctl.gamma, d.gamma);
-    d.flipH = CtlChecked(g_ctl.flipH);
-    d.flipV = CtlChecked(g_ctl.flipV);
-    d.deinterlace = CtlChecked(g_ctl.deinterlace);
+    d.flipH = CtlCheckedOr(g_ctl.flipH, d.flipH);
+    d.flipV = CtlCheckedOr(g_ctl.flipV, d.flipV);
+    d.deinterlace = CtlCheckedOr(g_ctl.deinterlace, d.deinterlace);
     d.toneMapping = CtlSel(g_ctl.tone, d.toneMapping);
     {
         int devSel = CtlSel(g_ctl.audioDevice, -1);
@@ -14432,66 +14449,88 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     }
     d.eqPreset = CtlSel(g_ctl.eq, d.eqPreset);
     d.channelMix = CtlSel(g_ctl.channel, d.channelMix);
-    d.trayMinimize = CtlChecked(g_ctl.tray);
-    d.loudnorm = CtlChecked(g_ctl.loudnorm);
+    d.trayMinimize = CtlCheckedOr(g_ctl.tray, d.trayMinimize);
+    d.loudnorm = CtlCheckedOr(g_ctl.loudnorm, d.loudnorm);
     d.audioDelayMs = CtlSlider(g_ctl.audioDelay, d.audioDelayMs);
-    d.ccOn = CtlChecked(g_ctl.cc);
-    d.subAutoLoad = CtlChecked(g_ctl.subAuto);
+    d.ccOn = CtlCheckedOr(g_ctl.cc, d.ccOn);
+    d.subAutoLoad = CtlCheckedOr(g_ctl.subAuto, d.subAutoLoad);
     d.subFontSize = CtlSlider(g_ctl.subSize, d.subFontSize);
     d.subPos = CtlSlider(g_ctl.subPos, d.subPos);
     d.subColor = CtlSel(g_ctl.subColor, d.subColor);
-    d.subBackOn = CtlChecked(g_ctl.subBackOn);
+    d.subBackOn = CtlCheckedOr(g_ctl.subBackOn, d.subBackOn);
     d.subBackColor = CtlSel(g_ctl.subBackColor, d.subBackColor);
     d.subBackOpacity = CtlSlider(g_ctl.subBackOpacity, d.subBackOpacity);
     d.subDelayMs = CtlSlider(g_ctl.subDelay, d.subDelayMs);
-    {
+    if (g_ctl.subTrSource) {
         int srcSel = CtlSel(g_ctl.subTrSource, 0);
         d.subTranslateSource =
             srcSel <= 0 ? "auto"
                         : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
                               .targetCode;
     }
-    d.subFileFormat = CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
-    d.captionOn = CtlChecked(g_ctl.captionToggle);
-    d.translateOn = CtlChecked(g_ctl.translateToggle);
-    int capLang = CtlSel(g_ctl.captionLang, 0);
-    if (capLang >= 0 && capLang < kLangCount)
-        d.captionLang = kLangOptions[capLang].captionCode;
-    int trLang = CtlSel(g_ctl.translateLang, 0);
-    if (trLang >= 0 && trLang < kLangCount)
-        d.translateLang = kLangOptions[trLang].targetCode;
-    {
+    if (g_ctl.subFormat)
+        d.subFileFormat = CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
+    d.captionOn = CtlCheckedOr(g_ctl.captionToggle, d.captionOn);
+    d.translateOn = CtlCheckedOr(g_ctl.translateToggle, d.translateOn);
+    if (g_ctl.captionLang) {
+        int capLang = CtlSel(g_ctl.captionLang, 0);
+        if (capLang >= 0 && capLang < kLangCount)
+            d.captionLang = kLangOptions[capLang].captionCode;
+    }
+    if (g_ctl.translateLang) {
+        int trLang = CtlSel(g_ctl.translateLang, 0);
+        if (trLang >= 0 && trLang < kLangCount)
+            d.translateLang = kLangOptions[trLang].targetCode;
+    }
+    if (g_ctl.whisperModel) {
         int modelSel = CtlSel(g_ctl.whisperModel, 0);
         if (modelSel >= 0 && modelSel < kWhisperModelCount)
             d.whisperModel = kWhisperModels[modelSel].id;
+    }
+    if (g_ctl.whisperLang) {
         int langSel = CtlSel(g_ctl.whisperLang, 0);
         d.whisperLang =
             langSel <= 0
                 ? "auto"
                 : kLangOptions[std::min(langSel - 1, kLangCount - 1)]
                       .targetCode;
+    }
+    if (g_ctl.whisperDevice) {
         int devSel = CtlSel(g_ctl.whisperDevice, 0);
         d.whisperDevice = devSel == 1 ? "gpu" : (devSel == 2 ? "cpu" : "auto");
-        d.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
     }
+    d.whisperAutoTranslate =
+        CtlCheckedOr(g_ctl.whisperAutoTr, d.whisperAutoTranslate);
     int themeSel = CtlSel(g_ctl.theme, ThemeIndexFromName(d.theme));
     if (themeSel >= 0 && themeSel < kThemeCount)
         d.theme = kThemes[themeSel].id;
     int iconSel = CtlSel(g_ctl.iconSet, IconSetIndexFromName(d.iconSet));
     if (iconSel >= 0 && iconSel < kIconSetCount)
         d.iconSet = kIconSets[iconSel].id;
-    d.barAutoHide = CtlChecked(g_ctl.barAutoHide);
-    d.alwaysOnTop = CtlChecked(g_ctl.alwaysTop);
+    d.barAutoHide = CtlCheckedOr(g_ctl.barAutoHide, d.barAutoHide);
+    d.alwaysOnTop = CtlCheckedOr(g_ctl.alwaysTop, d.alwaysOnTop);
     // 단축키 tab draft (v2.0.28): applied on 확인, discarded on 취소.
     d.keyMute = g_hotkeyDraft[0];
     d.keyTop = g_hotkeyDraft[1];
     d.keyBookmark = g_hotkeyDraft[2];
     d.keyFull = g_hotkeyDraft[3];
     d.keyOpen = g_hotkeyDraft[4];
+    // Association tabs never built: preserve the current registry
+    // state exactly (never unregister by omission).
     for (int i = 0; i < kVideoExtCount; i++)
-        videoChecked[i] = CtlChecked(g_ctl.assocVideo[i]);
+        videoChecked[i] =
+            g_ctl.assocVideo[i]
+                ? CtlChecked(g_ctl.assocVideo[i])
+                : (IsAssocDefault(kVideoExts[i], kVideoProgId) ||
+                   IsAssocRegistered(kVideoExts[i], kVideoProgId));
     for (int i = 0; i < kAudioExtCount; i++)
-        audioChecked[i] = CtlChecked(g_ctl.assocAudio[i]);
+        audioChecked[i] =
+            g_ctl.assocAudio[i]
+                ? CtlChecked(g_ctl.assocAudio[i])
+                : (IsAssocDefault(kAudioExts[i], kAudioProgId) ||
+                   IsAssocRegistered(kAudioExts[i], kAudioProgId) ||
+                   IsAssocDefault(kAudioExts[i], kVideoProgId) ||
+                   IsAssocRegistered(kAudioExts[i], kVideoProgId));
 }
 // 확인: apply the collected draft everywhere it takes effect.
 static void ApplySettingsDraft(const Settings& draft,
@@ -14644,30 +14683,41 @@ static void RaiseSettingsWindow(HWND hwnd) {
                  0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(hwnd);
 }
-static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_CTLCOLORLISTBOX:
-        if ((HWND)lp == g_setTabList) {
-            SetBkColor((HDC)wp, kDlgBg);
-            return (LRESULT)DialogBrush();
-        }
-        return DialogCtlColor(msg, wp);
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-    case WM_CTLCOLOREDIT:
-        return DialogCtlColor(msg, wp);
-    case WM_CREATE: {
-        g_settingsWnd = hwnd;
-        g_setDraft = g_set;
-        InitHotkeyDraft();  // 단축키 tab draft (v2.0.28)
-        g_clearRecentPending = false;
-        g_ctl = SetCtls();
-        g_setTabControls.clear();
-        HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
-        // DPI-scaled layout (client size is 784x568 at 96 DPI; see
-        // CreateSettingsWindow). Coordinates below are 96-DPI units.
-        int dpi = DpiForAnchor(hwnd);
-        auto S = [dpi](int v) { return DpiScale(v, dpi); };
+// Settings-open timing (v2.0.40): section breakdown of WM_CREATE,
+// filled on every settings window creation and read by --bench.
+// QueryPerformanceCounter microseconds; marks are cumulative
+// section durations in creation order.
+static std::vector<std::pair<const char*, long long>> g_settingsTiming;
+static long long QpcNowUs() {
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f;
+    }();
+    LARGE_INTEGER t{}; QueryPerformanceCounter(&t);
+    return freq.QuadPart ? t.QuadPart * 1000000 / freq.QuadPart : 0;
+}
+static void AddSettingsTiming(const char* name, long long us) {
+    g_settingsTiming.push_back({name, us});
+}
+
+// Lazy settings tabs (v2.0.40): only the initially shown tab's
+// controls are created when the window opens; every other tab is
+// built on first selection (ShowSettingsTab). Creating all 11
+// tabs up front cost ~40ms in session 0 (200+ controls, audio
+// device enumeration, 28 association registry reads, whisper
+// model stats, license EDIT class load) before anything showed.
+// CollectSettingsDraft falls back to the draft for tabs that were
+// never built, so 확인/적용 without visiting a tab changes
+// nothing there (association state is re-read, never cleared).
+static bool g_setTabCreated[kSettingsTabCount] = {};
+struct SettingsBuilder {
+    HWND hwnd;
+    HINSTANCE inst;
+    int dpi;
+    HFONT font;
+    HFONT semiFont;
+    explicit SettingsBuilder(HWND h) : hwnd(h) {
+        inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        dpi = DpiForAnchor(hwnd);
         static HFONT scaledFont = nullptr;
         static int scaledFontDpi = 0;
         if (!scaledFont || scaledFontDpi != dpi) {
@@ -14675,88 +14725,92 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             scaledFont = MakeDpiFont(dpi);
             scaledFontDpi = dpi;
         }
-        HFONT font = scaledFont;
-        auto mk = [&](int tab, const wchar_t* cls, const wchar_t* text,
-                      DWORD style, int x, int y, int w, int h, int id) {
-            HWND c = CreateWindowExW(0, cls, text, WS_CHILD | style,
-                                     S(x), S(y), S(w), S(h), hwnd,
-                                     (HMENU)(intptr_t)id, inst, nullptr);
-            if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-            if (tab >= 0) g_setTabControls.push_back({c, tab});
-            return c;
-        };
-        const int PX = 200, PW = 568;       // right panel
-        const int IX = 220, IW = 528;       // inner area
-        const int LX = 220, CX = 400;       // label / control columns
-        static HFONT semiFont = nullptr;
-        static int semiFontDpi = 0;
-        if (!semiFont || semiFontDpi != dpi) {
-            if (semiFont) DeleteObject(semiFont);
-            semiFont = MakeUiFont(dpi, 14, FW_SEMIBOLD);
-            semiFontDpi = dpi;
+        font = scaledFont;
+        static HFONT semi = nullptr;
+        static int semiDpi = 0;
+        if (!semi || semiDpi != dpi) {
+            if (semi) DeleteObject(semi);
+            semi = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+            semiDpi = dpi;
         }
-        auto group = [&](int tab) {
-            HWND g = mk(tab, L"BUTTON", kSettingsTabs[tab], BS_GROUPBOX,
-                        PX, 16, PW, 488, 0);
-            if (semiFont) SendMessageW(g, WM_SETFONT, (WPARAM)semiFont, TRUE);
-        };
-        auto note = [&](int tab, const wchar_t* text, int y, int h = 36) {
-            mk(tab, L"STATIC", text, 0, IX, y, IW, h, 0);
-        };
-        auto check = [&](int tab, const wchar_t* text, int y, bool on, int id) {
-            HWND c = mk(tab, L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP,
-                        IX, y, IW, 24, id);
-            SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-            return c;
-        };
-        auto combo = [&](int tab, const wchar_t* label, int y,
-                         const std::vector<const wchar_t*>& items, int sel,
-                         int id) {
-            mk(tab, L"STATIC", label, 0, LX, y + 5, 172, 20, 0);
-            HWND c = mk(tab, L"COMBOBOX", L"",
-                        CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
-                        CX, y, 348, 240, id);
-            for (auto it : items)
-                SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)it);
-            SendMessageW(c, CB_SETCURSEL, sel, 0);
-            return c;
-        };
-        auto slider = [&](int tab, const wchar_t* label, int y, int lo,
-                          int hi, int val, int id, HWND& valLabel) {
-            mk(tab, L"STATIC", label, 0, LX, y + 6, 172, 20, 0);
-            HWND c = mk(tab, L"msctls_trackbar32", L"",
-                        TBS_HORZ | WS_TABSTOP, CX, y, 252, 28, id);
-            SendMessageW(c, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
-            SendMessageW(c, TBM_SETPOS, TRUE, val);
-            valLabel = mk(tab, L"STATIC", L"", 0, CX + 260, y + 6, 88, 20, 0);
-            return c;
-        };
-        auto button = [&](int tab, const wchar_t* text, int x, int y, int w,
-                          int id) {
-            return mk(tab, L"BUTTON", text, BS_PUSHBUTTON | WS_TABSTOP,
-                      x, y, w, 32, id);
-        };
-
-        // left tab list + 확인/적용/취소 (always visible, tab = -1).
-        // 확인 applies and closes, 적용 applies and keeps the
-        // window open, 취소 discards (v2.0.36 user request).
-        g_setTabList = CreateWindowExW(
-            0, L"LISTBOX", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY |
-                LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-            S(16), S(16), S(172), S(488), hwnd, (HMENU)(intptr_t)SID_TABS,
-            inst, nullptr);
-        if (font) SendMessageW(g_setTabList, WM_SETFONT, (WPARAM)font, TRUE);
-        for (int i = 0; i < kSettingsTabCount; i++)
-            SendMessageW(g_setTabList, LB_ADDSTRING, 0,
-                         (LPARAM)kSettingsTabs[i]);
-        mk(-1, L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           488, 516, 88, 36, SID_OK);
-        mk(-1, L"BUTTON", L"적용", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           584, 516, 88, 36, SID_APPLY);
-        mk(-1, L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           680, 516, 88, 36, SID_CANCEL);
-
+        semiFont = semi;
+    }
+    int S(int v) const { return DpiScale(v, dpi); }
+    HWND mk(int tab, const wchar_t* cls, const wchar_t* text,
+            DWORD style, int x, int y, int w, int h, int id) {
+        HWND c = CreateWindowExW(0, cls, text, WS_CHILD | style,
+                                 S(x), S(y), S(w), S(h), hwnd,
+                                 (HMENU)(intptr_t)id, inst, nullptr);
+        // No redraw: controls start hidden (tab not shown yet).
+        if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
+        if (tab >= 0) g_setTabControls.push_back({c, tab});
+        return c;
+    }
+    void group(int tab) {
+        HWND g = mk(tab, L"BUTTON", kSettingsTabs[tab], BS_GROUPBOX,
+                    200, 16, 568, 488, 0);
+        if (semiFont) SendMessageW(g, WM_SETFONT, (WPARAM)semiFont, FALSE);
+    }
+    void note(int tab, const wchar_t* text, int y, int h = 36) {
+        mk(tab, L"STATIC", text, 0, 220, y, 528, h, 0);
+    }
+    HWND check(int tab, const wchar_t* text, int y, bool on, int id) {
+        HWND c = mk(tab, L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP,
+                    220, y, 528, 24, id);
+        SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        return c;
+    }
+    HWND combo(int tab, const wchar_t* label, int y,
+               const std::vector<const wchar_t*>& items, int sel, int id) {
+        mk(tab, L"STATIC", label, 0, 220, y + 5, 172, 20, 0);
+        HWND c = mk(tab, L"COMBOBOX", L"",
+                    CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                    400, y, 348, 240, id);
+        for (auto it : items)
+            SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)it);
+        SendMessageW(c, CB_SETCURSEL, sel, 0);
+        return c;
+    }
+    HWND slider(int tab, const wchar_t* label, int y, int lo, int hi,
+                int val, int id, HWND& valLabel) {
+        mk(tab, L"STATIC", label, 0, 220, y + 6, 172, 20, 0);
+        HWND c = mk(tab, L"msctls_trackbar32", L"",
+                    TBS_HORZ | WS_TABSTOP, 400, y, 252, 28, id);
+        SendMessageW(c, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
+        SendMessageW(c, TBM_SETPOS, TRUE, val);
+        valLabel = mk(tab, L"STATIC", L"", 0, 660, y + 6, 88, 20, 0);
+        return c;
+    }
+    HWND button(int tab, const wchar_t* text, int x, int y, int w,
+                int id) {
+        return mk(tab, L"BUTTON", text, BS_PUSHBUTTON | WS_TABSTOP,
+                  x, y, w, 32, id);
+    }
+};
+static void CreateSettingsTab(HWND hwnd, int tab) {
+    if (tab < 0 || tab >= kSettingsTabCount || g_setTabCreated[tab])
+        return;
+    g_setTabCreated[tab] = true;
+    long long t0 = QpcNowUs();
+    SettingsBuilder b(hwnd);
+    auto S = [&](int v) { return b.S(v); };
+    auto mk = [&](auto&&... a) { return b.mk(a...); };
+    auto group = [&](int t) { b.group(t); };
+    auto note = [&](auto&&... a) { b.note(a...); };
+    auto check = [&](auto&&... a) { return b.check(a...); };
+    auto combo = [&](int t, const wchar_t* label, int y,
+                     const std::vector<const wchar_t*>& items, int sel,
+                     int id) {
+        return b.combo(t, label, y, items, sel, id);
+    };
+    auto slider = [&](auto&&... a) { return b.slider(a...); };
+    auto button = [&](auto&&... a) { return b.button(a...); };
+    const int PX = 200, PW = 568;
+    const int IX = 220, IW = 528;
+    const int LX = 220, CX = 400;
+    (void)PX; (void)PW; (void)LX; (void)CX;
+    switch (tab) {
+    case 0:
         // ---- 0 일반 ----
         group(0);
         {
@@ -14789,6 +14843,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"새 창은 크롬 자막용 프로필을 따로 쓰므로 처음 한 번 "
                     L"언어 팩을 받을 수 있습니다.", y, 52);
         }
+        break;
+    case 1:
         // ---- 1 재생 ----
         group(1);
         {
@@ -14819,6 +14875,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             note(1, L"이어보기 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
                     L"파일은 처음부터 재생됩니다.", y);
         }
+        break;
+    case 2:
         // ---- 2 영상 ----
         group(2);
         {
@@ -14862,6 +14920,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"재생 중인 영상에 적용됩니다. 색상 프리셋은 우클릭 "
                     L"영상 메뉴에도 있습니다.", y);
         }
+        break;
+    case 3:
         // ---- 3 소리 ----
         group(3);
         {
@@ -14870,7 +14930,12 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             // system-default entry shows the default device's
             // name + 기본 표시, a disconnected saved device stays
             // listed as such (playback falls back to the default).
-            g_settingsAudioDevices = ListAudioDevicesForUi();
+            {
+                long long tAudio = QpcNowUs();
+                g_settingsAudioDevices = ListAudioDevicesForUi();
+                AddSettingsTiming("audio_devices_enum",
+                                  QpcNowUs() - tAudio);
+            }
             {
                 std::vector<std::wstring> labels;
                 std::vector<const wchar_t*> items;
@@ -14920,6 +14985,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"정규화를 끄면 조용한 파일은 실시간 자막이 못 들을 "
                     L"수 있습니다.", y, 88);
         }
+        break;
+    case 4:
         // ---- 4 자막 (내장) ----
         group(4);
         {
@@ -14999,6 +15066,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"자막(PGS/VobSub)은 적용되지 않을 수 있습니다.",
                  y - 4, 40);
         }
+        break;
+    case 5:
         // ---- 5 음성인식·번역 ----
         group(5);
         {
@@ -15090,9 +15159,12 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.whisperBtn = button(5, L"영상 자막 추출…", IX, y, 320,
                                       SID_WHISPER_GENERATE);
         }
+        break;
+    case 6:
+    case 7:
         // ---- 6/7 파일 연결 ----
-        for (int cat = 0; cat < 2; cat++) {
-            int tab = 6 + cat;
+        {
+            int cat = tab - 6;
             group(tab);
             int y = 44;
             note(tab, cat == 0
@@ -15135,6 +15207,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             button(tab, L"Windows 기본 앱 설정 열기", IX, 364, 260,
                    SID_ASSOC_SETTINGS);
         }
+        break;
+    case 8:
         // ---- 8 스킨·화면 ----
         group(8);
         {
@@ -15165,6 +15239,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_ctl.alwaysTop = check(8, L"창 항상 위에 표시", y,
                                     g_set.alwaysOnTop, SID_ALWAYS_TOP);
         }
+        break;
+    case 9:
         // ---- 9 단축키 (v2.0.28: 설정창 안에) ----
         group(9);
         {
@@ -15203,6 +15279,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     L"우클릭 메뉴. 화면 클릭으로는 일시정지되지 않습니다.",
                  y, 92);
         }
+        break;
+    case 10:
         // ---- 10 정보 ----
         group(10);
         {
@@ -15242,10 +15320,147 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                         SID_UPDATE_INSTALL);
         }
 
+        break;
+    default:
+        break;
+    }
+    static const char* kTabTimingNames[kSettingsTabCount] = {
+        "tab0_general", "tab1_playback", "tab2_video", "tab3_sound",
+        "tab4_subtitle", "tab5_speech", "tab6_assoc_video",
+        "tab7_assoc_audio", "tab8_skin", "tab9_hotkey", "tab10_info"};
+    AddSettingsTiming(kTabTimingNames[tab], QpcNowUs() - t0);
+    UpdateSliderLabels();
+}
+
+static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CTLCOLORLISTBOX:
+        if ((HWND)lp == g_setTabList) {
+            SetBkColor((HDC)wp, kDlgBg);
+            return (LRESULT)DialogBrush();
+        }
+        return DialogCtlColor(msg, wp);
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+        return DialogCtlColor(msg, wp);
+    case WM_CREATE: {
+        g_settingsTiming.clear();
+        long long tMark = QpcNowUs();
+        auto mark = [&](const char* name) {
+            long long now = QpcNowUs();
+            AddSettingsTiming(name, now - tMark);
+            tMark = now;
+        };
+        g_settingsWnd = hwnd;
+        g_setDraft = g_set;
+        InitHotkeyDraft();  // 단축키 tab draft (v2.0.28)
+        g_clearRecentPending = false;
+        g_ctl = SetCtls();
+        g_setTabControls.clear();
+        for (bool& c : g_setTabCreated) c = false;
+        HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        // DPI-scaled layout (client size is 784x568 at 96 DPI; see
+        // CreateSettingsWindow). Coordinates below are 96-DPI units.
+        int dpi = DpiForAnchor(hwnd);
+        auto S = [dpi](int v) { return DpiScale(v, dpi); };
+        static HFONT scaledFont = nullptr;
+        static int scaledFontDpi = 0;
+        if (!scaledFont || scaledFontDpi != dpi) {
+            if (scaledFont) DeleteObject(scaledFont);
+            scaledFont = MakeDpiFont(dpi);
+            scaledFontDpi = dpi;
+        }
+        HFONT font = scaledFont;
+        auto mk = [&](int tab, const wchar_t* cls, const wchar_t* text,
+                      DWORD style, int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowExW(0, cls, text, WS_CHILD | style,
+                                     S(x), S(y), S(w), S(h), hwnd,
+                                     (HMENU)(intptr_t)id, inst, nullptr);
+            if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
+            if (tab >= 0) g_setTabControls.push_back({c, tab});
+            return c;
+        };
+        const int PX = 200, PW = 568;       // right panel
+        const int IX = 220, IW = 528;       // inner area
+        const int LX = 220, CX = 400;       // label / control columns
+        static HFONT semiFont = nullptr;
+        static int semiFontDpi = 0;
+        if (!semiFont || semiFontDpi != dpi) {
+            if (semiFont) DeleteObject(semiFont);
+            semiFont = MakeUiFont(dpi, 14, FW_SEMIBOLD);
+            semiFontDpi = dpi;
+        }
+        auto group = [&](int tab) {
+            HWND g = mk(tab, L"BUTTON", kSettingsTabs[tab], BS_GROUPBOX,
+                        PX, 16, PW, 488, 0);
+            if (semiFont) SendMessageW(g, WM_SETFONT, (WPARAM)semiFont, TRUE);
+        };
+        auto note = [&](int tab, const wchar_t* text, int y, int h = 36) {
+            mk(tab, L"STATIC", text, 0, IX, y, IW, h, 0);
+        };
+        auto check = [&](int tab, const wchar_t* text, int y, bool on, int id) {
+            HWND c = mk(tab, L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP,
+                        IX, y, IW, 24, id);
+            SendMessageW(c, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+            return c;
+        };
+        auto combo = [&](int tab, const wchar_t* label, int y,
+                         const std::vector<const wchar_t*>& items, int sel,
+                         int id) {
+            mk(tab, L"STATIC", label, 0, LX, y + 5, 172, 20, 0);
+            HWND c = mk(tab, L"COMBOBOX", L"",
+                        CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                        CX, y, 348, 240, id);
+            for (auto it : items)
+                SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)it);
+            SendMessageW(c, CB_SETCURSEL, sel, 0);
+            return c;
+        };
+        auto slider = [&](int tab, const wchar_t* label, int y, int lo,
+                          int hi, int val, int id, HWND& valLabel) {
+            mk(tab, L"STATIC", label, 0, LX, y + 6, 172, 20, 0);
+            HWND c = mk(tab, L"msctls_trackbar32", L"",
+                        TBS_HORZ | WS_TABSTOP, CX, y, 252, 28, id);
+            SendMessageW(c, TBM_SETRANGE, TRUE, MAKELPARAM(lo, hi));
+            SendMessageW(c, TBM_SETPOS, TRUE, val);
+            valLabel = mk(tab, L"STATIC", L"", 0, CX + 260, y + 6, 88, 20, 0);
+            return c;
+        };
+        auto button = [&](int tab, const wchar_t* text, int x, int y, int w,
+                          int id) {
+            return mk(tab, L"BUTTON", text, BS_PUSHBUTTON | WS_TABSTOP,
+                      x, y, w, 32, id);
+        };
+
+        // left tab list + 확인/적용/취소 (always visible, tab = -1).
+        // 확인 applies and closes, 적용 applies and keeps the
+        // window open, 취소 discards (v2.0.36 user request).
+        g_setTabList = CreateWindowExW(
+            0, L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY |
+                LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+            S(16), S(16), S(172), S(488), hwnd, (HMENU)(intptr_t)SID_TABS,
+            inst, nullptr);
+        if (font) SendMessageW(g_setTabList, WM_SETFONT, (WPARAM)font, TRUE);
+        for (int i = 0; i < kSettingsTabCount; i++)
+            SendMessageW(g_setTabList, LB_ADDSTRING, 0,
+                         (LPARAM)kSettingsTabs[i]);
+        mk(-1, L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
+           488, 516, 88, 36, SID_OK);
+        mk(-1, L"BUTTON", L"적용", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
+           584, 516, 88, 36, SID_APPLY);
+        mk(-1, L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
+           680, 516, 88, 36, SID_CANCEL);
+
+        mark("chrome_tablist_buttons");
+        CreateSettingsTab(hwnd, g_setCurrentTab);
+        mark("initial_tab");
         UpdateSliderLabels();
         ShowSettingsTab(g_setCurrentTab);
         SetTimer(hwnd, 1, 500, nullptr);
         RefreshSettingsUpdate();
+        mark("finish_show_refresh");
         return 0;
     }
     case WM_TIMER:
@@ -15536,6 +15751,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_settingsWnd = nullptr;
         g_setTabList = nullptr;
         g_setTabControls.clear();
+        for (bool& c : g_setTabCreated) c = false;
         g_ctl = SetCtls();
         g_setCaption = g_setUpdateStatus = g_setUpdateInstall = nullptr;
         return 0;
@@ -16904,7 +17120,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.39", std::wstring(kAppVersion) == L"2.0.39",
+    all &= check("version is 2.0.40", std::wstring(kAppVersion) == L"2.0.40",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -19331,6 +19547,8 @@ static int RunSelfTest(const std::wstring& file) {
             // No Chrome/player sound-routing option in any
             // settings tab (v2.0.30), but the 오디오 출력장치
             // device combo exists on the 소리 tab (v2.0.32).
+            // Tabs are lazy (v2.0.40): visit 소리 to build it.
+            ShowSettingsTab(3);
             {
                 std::vector<std::wstring> texts;
                 EnumChildWindows(dlg, [](HWND c, LPARAM lp) -> BOOL {
@@ -19353,16 +19571,19 @@ static int RunSelfTest(const std::wstring& file) {
                 }
                 noSoundUi = noSoundUi && deviceLabel;
             }
+            ShowSettingsTab(1);  // 재생 (builds it, lazy tabs)
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);      // 30초
             ShowSettingsTab(2);  // 영상
             bool videoShown = visibleBit(g_ctl.bright) &&
                               !visibleBit(g_ctl.skip);
-            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);      // 30초
             SendMessageW(g_ctl.bright, TBM_SETPOS, TRUE, 33);
             ShowSettingsTab(1);  // 재생
             ShowSettingsTab(2);
             tabSwitch = videoShown &&
                 SendMessageW(g_ctl.skip, CB_GETCURSEL, 0, 0) == 2 &&
                 SendMessageW(g_ctl.bright, TBM_GETPOS, 0, 0) == 33;
+            ShowSettingsTab(5);  // 음성인식·번역 (lazy build)
+            ShowSettingsTab(4);  // 자막 (lazy build)
             wchar_t whisperBtnText[128] = {};
             if (g_ctl.whisperBtn)
                 GetWindowTextW(g_ctl.whisperBtn, whisperBtnText, 128);
@@ -19394,6 +19615,7 @@ static int RunSelfTest(const std::wstring& file) {
             g_set = Settings();
             SaveSettings();
             dlg = CreateSettingsWindow(nullptr, 2, false);
+            ShowSettingsTab(1);  // 재생 (lazy build)
             SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);
             SendMessageW(g_ctl.bright, TBM_SETPOS, TRUE, 33);
             SendMessageW(g_ctl.aspect, CB_SETCURSEL, 1, 0);    // 16:9
@@ -19496,6 +19718,35 @@ static int RunSelfTest(const std::wstring& file) {
         g_set = Settings();
         SaveSettings();
         if (g_mpv.h) ApplyMpvSettings();
+    }
+    // Lazy settings tabs (v2.0.40): opening builds only the shown
+    // tab, and 확인 without visiting the other tabs preserves
+    // every value (checkboxes/assoc must not fall to unchecked).
+    {
+        g_set = Settings();
+        g_set.captionOn = false;   // no Chrome launch from apply
+        g_set.updateAuto = false;
+        g_set.ccOn = true;
+        g_set.skipSec = 30;
+        g_set.whisperModel = "base";
+        g_set.subFileFormat = "srt";
+        SaveSettings();
+        HWND dlg = CreateSettingsWindow(nullptr, 0, false);
+        bool lazyOk = dlg && g_setTabCreated[0] &&
+                      !g_setTabCreated[1] && !g_setTabCreated[3] &&
+                      !g_setTabCreated[5] && !g_setTabCreated[6] &&
+                      !g_setTabCreated[10] && !g_ctl.skip &&
+                      !g_ctl.audioDevice && !g_ctl.assocVideo[0];
+        if (dlg) SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
+        lazyOk = lazyOk && !g_settingsWnd && g_set.ccOn &&
+                 g_set.skipSec == 30 && g_set.whisperModel == "base" &&
+                 g_set.subFileFormat == "srt" && !g_set.captionOn;
+        all &= check("settings lazy tabs open fast + unvisited preserved (v2.0.40)",
+                     lazyOk);
+        g_set = Settings();
+        SaveSettings();
+        ApplyTheme(0);
+        ApplyIconSet(0);
     }
     // 설정 적용 버튼 (v2.0.36) + 적용 후 창이 메인 뒤로 넘어가던
     // 버그 (v2.0.37, user: "창이 뒤로 넘어가서 닫힌줄알았네"):
@@ -21566,6 +21817,58 @@ static int RunBench(const std::wstring& file) {
         snprintf(b, sizeof b, "context_menu_build_avg_us=%lld",
                  (NowMs() - a) * 1000 / 200);
         line(b);
+    }
+    {
+        // Settings window open: create (all tabs) + show/paint,
+        // first vs repeat, with the WM_CREATE section breakdown.
+        INITCOMMONCONTROLSEX icc{sizeof(icc),
+                                 ICC_BAR_CLASSES | ICC_PROGRESS_CLASS |
+                                     ICC_STANDARD_CLASSES};
+        InitCommonControlsEx(&icc);
+        for (int iter = 0; iter < 6; iter++) {
+            long long a = QpcNowUs();
+            HWND dlg = CreateSettingsWindow(nullptr, 0, false);
+            long long createUs = QpcNowUs() - a;
+            long long showUs = 0;
+            if (dlg) {
+                long long b0 = QpcNowUs();
+                ShowWindow(dlg, SW_SHOW);
+                UpdateWindow(dlg);
+                showUs = QpcNowUs() - b0;
+            }
+            snprintf(b, sizeof b,
+                     "settings_open iter=%d create_ms=%.2f show_paint_ms=%.2f total_ms=%.2f",
+                     iter, createUs / 1000.0, showUs / 1000.0,
+                     (createUs + showUs) / 1000.0);
+            line(b);
+            if (iter == 0 || iter == 5) {
+                for (auto& t : g_settingsTiming) {
+                    snprintf(b, sizeof b, "  section %s ms=%.2f",
+                             t.first, t.second / 1000.0);
+                    line(b);
+                }
+            }
+            if (dlg) {
+                for (int tab = 0; tab < kSettingsTabCount; tab++) {
+                    long long tv0 = QpcNowUs();
+                    ShowSettingsTab(tab);
+                    UpdateWindow(dlg);
+                    if (iter == 0 || iter == 5) {
+                        snprintf(b, sizeof b,
+                                 "  tab_visit tab=%d ms=%.2f", tab,
+                                 (QpcNowUs() - tv0) / 1000.0);
+                        line(b);
+                    }
+                }
+                DestroyWindow(dlg);
+            }
+            // Pump destroy/paint leftovers so the next iter is clean.
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
     }
     {
         std::wstring dir = L"D:\\tmp\\easyplayer_bench_files";
