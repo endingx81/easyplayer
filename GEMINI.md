@@ -1759,3 +1759,26 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (EasyPlayer만), 카드 v2.0.41·versions.json 해시/크기 일치,
   라이브 200·크기 일치, 구 v2.0.40 서버 파일 삭제, 카드 버튼
   한글 문구 정상 확인. 설치·실기 확인은 사용자 몫.
+
+### v2.0.42 드롭 UIPI 허용 + 폰트 추가 축소 + Del 포커스 확대 (2026-12-22)
+
+- 배경: v2.0.41 배포 직후 사용자 "수정된게 없는데?". 실측 결과 설치본은
+  v2.0.41이 맞았고(해시=빌드 산출물, settings.ini에 folderDrop 키 저장),
+  세션 0에서 PostMessage WM_DROPFILES로 검증하면 음악/폴더 드롭·Del 삭제
+  전부 동작했음. 못 느낀 이유 후보: 폰트 축소가 1px뿐(재생목록 12→11,
+  설정 14→13), 설치 직후 관리자 권한 실행 시 탐색기 드롭이 UIPI에 막힘
+  (ChangeWindowMessageFilterEx 부재), Del은 리스트박스 포커스일 때만 동작.
+- 변경: AllowDropMessages()로 WM_DROPFILES/WM_COPYDATA/WM_COPYGLOBALDATA를
+  ChangeWindowMessageFilterEx MSGFLT_ALLOW — 메인 창+모든 자식, g_video와
+  mpv 자식(SubclassVideoChildren), 재생목록 창+리스트박스. 재생목록 폰트
+  11→10px·행 23→21, 설정 폰트 13→12px·탭 행 32→30. PlaylistProc에도
+  WM_KEYDOWN VK_DELETE 추가(재생목록 창 포커스에서도 선택 삭제).
+- 주의: WM_DROPFILES 검증 하니스는 SendMessage로는 전달이 안 되고
+  PostMessage를 써야 함 (HDROP GMEM 0x2042). selftest 입력은 영상 파일
+  기준 (3초 wav면 재생 관련 5건 실패).
+- 검증: 빌드 오류·경고 0, selftest 74 PASS·0 FAIL, 하니스(음악 재생목록
+  드롭 count2, 폴더 드롭 count4, 메인 드롭 count1, 재생목록 창 Del count0,
+  행 높이 21, settings.ini 해시 복원). Setup.exe 106,785,700B +
+  Setup.zip 105,812,045B, programs 수동 배포(EasyPlayer만), 카드 v2.0.42·
+  versions.json 해시/크기 일치, 라이브 200·크기 일치, 구 v2.0.41 서버
+  파일 삭제, 카드 버튼 한글 정상. 설치·실기 확인은 사용자 몫.

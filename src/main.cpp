@@ -70,8 +70,24 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.41";
+static const wchar_t* kAppVersion = L"2.0.42";
 static const wchar_t* kAppName = L"EasyPlayer";
+
+// UIPI (v2.0.42): when the player runs elevated (e.g. launched
+// right after install) Explorer drops from a normal-integrity
+// process are blocked by the window message filter, so
+// drag-and-drop silently does nothing. Allow the three drop
+// messages on every window that accepts files; a no-op when
+// the player is not elevated.
+static void AllowDropMessages(HWND hwnd) {
+    if (!hwnd) return;
+    ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW,
+                                nullptr);
+    ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW,
+                                nullptr);
+    ChangeWindowMessageFilterEx(hwnd, 0x0049 /*WM_COPYGLOBALDATA*/,
+                                MSGFLT_ALLOW, nullptr);
+}
 
 // ---------- small helpers ----------
 static std::wstring Utf8ToWide(const std::string& s) {
@@ -13895,12 +13911,13 @@ static int PlaylistW() { return DpiScale(PLAYLIST_W, g_dpi); }
 
 // v2.0.39 (user: "목록창 폰트가 너무커.. 오른쪽 끝에 재생시간이
 // 나오게 해줘"): playlist rows get their own smaller type (12px at
-// 96 DPI, row 26 -- the main bar stays 14px) and every row shows the
+// 96 DPI, row 26 -- the main bar stays 14px; 11px/23 in v2.0.41,
+// 10px/21 in v2.0.42) and every row shows the
 // file length right-aligned at the row's right edge. The name gets
 // the remaining width and ellipsizes before the time column, so a
 // long name can never run under the time.
-static const int kPlaylistFontPx = 11;   // at 96 DPI (12 in v2.0.39)
-static const int kPlaylistRowH = 23;     // at 96 DPI (26 in v2.0.39)
+static const int kPlaylistFontPx = 10;   // at 96 DPI (11 in v2.0.41)
+static const int kPlaylistRowH = 21;     // at 96 DPI (23 in v2.0.41)
 static std::wstring PlaylistDurationText(double sec) {
     if (sec <= 0 || !std::isfinite(sec)) return L"--:--";
     return Utf8ToWide(FmtTime(sec));
@@ -14288,9 +14305,11 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         ApplyThemeChrome(hwnd);
         if (g_fontList) SendMessageW(g_playlistList, WM_SETFONT, (WPARAM)g_fontList, TRUE);
         DragAcceptFiles(hwnd, TRUE);
+        AllowDropMessages(hwnd);
         // The list covers the whole window, so drops land on it,
         // not on the parent (v2.0.41: playlist drop never fired).
         DragAcceptFiles(g_playlistList, TRUE);
+        AllowDropMessages(g_playlistList);
         g_subclassed[g_playlistList] = (WNDPROC)SetWindowLongPtrW(
             g_playlistList, GWLP_WNDPROC, (LONG_PTR)PlaylistListProc);
         RefreshPlaylistUi();
@@ -14391,6 +14410,14 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (sel >= 0 && sel != g_playIndex) LoadFileAt(sel);
         }
         return 0;
+    case WM_KEYDOWN:
+        // Del also works when the playlist window itself (not
+        // the list) has focus (v2.0.42).
+        if (wp == VK_DELETE) {
+            RemovePlaylistIndices(SelectedPlaylistIndices());
+            return 0;
+        }
+        break;
     case WM_DROPFILES: {
         auto files = ReadDropFiles((HDROP)wp);
         if (!files.empty()) HandleDroppedPaths(files);
@@ -14534,7 +14561,7 @@ static const wchar_t* kSettingsTabs[] = {
     L"동영상 파일 연결", L"음악 파일 연결", L"스킨·화면", L"단축키",
     L"정보"};
 static const int kSettingsTabCount = 11;
-static const int kSettingsFontPx = 13;  // settings window (v2.0.41)
+static const int kSettingsFontPx = 12;  // settings window (13 in v2.0.41)
 static HWND g_settingsWnd = nullptr;
 static HWND g_setTabList = nullptr;
 static std::vector<std::pair<HWND, int>> g_setTabControls;
@@ -15860,7 +15887,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_MEASUREITEM: {
         auto* mis = (MEASUREITEMSTRUCT*)lp;
         if (mis->CtlID == SID_TABS) {
-            mis->itemHeight = (UINT)DpiScale(32, DpiForAnchor(hwnd));
+            mis->itemHeight = (UINT)DpiScale(30, DpiForAnchor(hwnd));
             return TRUE;
         }
         return FALSE;
@@ -16546,6 +16573,7 @@ static LRESULT CALLBACK VideoProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static void SubclassVideoChildren() {
     if (!g_video) return;
     DragAcceptFiles(g_video, TRUE);
+    AllowDropMessages(g_video);
     if (!g_subclassed.count(g_video)) {
         g_subclassed[g_video] =
             (WNDPROC)SetWindowLongPtrW(g_video, GWLP_WNDPROC, (LONG_PTR)VideoProc);
@@ -16553,6 +16581,7 @@ static void SubclassVideoChildren() {
     EnumChildWindows(g_video, [](HWND c, LPARAM) -> BOOL {
         if (c == g_restoreOverlay) return TRUE;  // v2.0.33 overlay
         DragAcceptFiles(c, TRUE);
+        AllowDropMessages(c);
         if (!g_subclassed.count(c)) {
             g_subclassed[c] =
                 (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)VideoProc);
@@ -16851,11 +16880,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             (HMENU)(intptr_t)ID_MUSIC, inst, nullptr);
         SendMessageW(g_musicLabel, WM_SETFONT, (WPARAM)g_font, TRUE);
         DragAcceptFiles(hwnd, TRUE);
+        AllowDropMessages(hwnd);
         // Every child accepts drops and forwards them to the main
         // handler; buttons/sliders/video already have subclasses
         // that forward, the rest get DropForwardProc (v2.0.41).
         EnumChildWindows(hwnd, [](HWND c, LPARAM) -> BOOL {
             DragAcceptFiles(c, TRUE);
+            AllowDropMessages(c);
             if (!g_subclassed.count(c))
                 g_subclassed[c] = (WNDPROC)SetWindowLongPtrW(
                     c, GWLP_WNDPROC, (LONG_PTR)DropForwardProc);
@@ -17492,7 +17523,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.41", std::wstring(kAppVersion) == L"2.0.41",
+    all &= check("version is 2.0.42", std::wstring(kAppVersion) == L"2.0.42",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -17903,8 +17934,8 @@ static int RunSelfTest(const std::wstring& file) {
                         (unsigned char*)bits + ((size_t)y * W + x) * 4;
                     return RGB(b[2], b[1], b[0]);
                 };
-                bool plOk = kPlaylistFontPx == 11 && kPlaylistRowH == 23 &&
-                            kSettingsFontPx == 13 &&
+                bool plOk = kPlaylistFontPx == 10 && kPlaylistRowH == 21 &&
+                            kSettingsFontPx == 12 &&
                             PlaylistDurationText(3725) == L"1:02:05" &&
                             PlaylistDurationText(754) == L"12:34" &&
                             PlaylistDurationText(7) == L"0:07" &&
@@ -17956,7 +17987,7 @@ static int RunSelfTest(const std::wstring& file) {
                          maxX[2], maxX[3], maxX[4], nameRcs[1].right,
                          probed, cap ? 1 : 0);
                 all &= check("playlist smaller font + right-edge length "
-                             "(v2.0.41)",
+                             "(v2.0.42)",
                              plOk && cap, pd);
                 SelectObject(dc, oldBmp);
                 DeleteObject(bmp);
