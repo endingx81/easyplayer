@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.52";
+static const wchar_t* kAppVersion = L"2.0.53";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5331,19 +5331,62 @@ static void RefreshRegisteredApplication() {
                        L"\\App Paths\\EasyPlayer.exe");
     }
 }
+// Current checked state of one extension in the registry
+// (legacy audio-under-Video entries count as checked for audio).
+static bool AssocExtCheckedNow(const wchar_t* ext, const wchar_t* progId) {
+    return IsAssocDefault(ext, progId) || IsAssocRegistered(ext, progId) ||
+           (progId == kAudioProgId &&
+            (IsAssocDefault(ext, kVideoProgId) ||
+             IsAssocRegistered(ext, kVideoProgId)));
+}
+static void ReadAssocState(bool* videoChecked, bool* audioChecked) {
+    for (int i = 0; i < kVideoExtCount; i++)
+        videoChecked[i] = AssocExtCheckedNow(kVideoExts[i], kVideoProgId);
+    for (int i = 0; i < kAudioExtCount; i++)
+        audioChecked[i] = AssocExtCheckedNow(kAudioExts[i], kAudioProgId);
+}
+// Shell association-change notifications sent by the settings
+// apply path (selftest instrumentation, v2.0.53). Every
+// SHCNE_ASSOCCHANGED broadcast makes Windows Explorer refresh
+// its icons (taskbar/desktop/Explorer windows flicker), so the
+// settings 확인/적용 must send it only when the user actually
+// changed a file association in the dialog.
+static int g_shellAssocNotifyCount = 0;
+// Selftest only: count the notification an association change
+// would send without writing the registry or broadcasting, so
+// the test never changes the user's real associations.
+static bool g_assocApplyDryRun = false;
+
 // Write Capabilities FileAssociations for the checked extensions
 // (used by 확인/적용 via ApplyAssocCategory and by the Windows
 // 기본 앱 설정 button so the app appears on that page). Does not
 // change any default by itself.
 static void RegisterAssocCapabilities(const bool* videoChecked,
                                       const bool* audioChecked) {
-    auto apply = [](const wchar_t* const* exts, int count,
-                    const bool* checked, const wchar_t* progId) {
+    // Skip entries already in the desired state (v2.0.53): this
+    // runs at startup and from the 기본 앱 설정 button, and
+    // rewriting the same registry values every time is needless
+    // shell churn.
+    bool changed = false;
+    auto apply = [&](const wchar_t* const* exts, int count,
+                     const bool* checked, const wchar_t* progId) {
+        bool progIdWritten = false;
         for (int i = 0; i < count; i++) {
+            std::wstring cap;
+            bool hasCap = ReadRegString(
+                L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
+                exts[i], cap);
+            if (checked[i] && hasCap && cap == progId) continue;
+            if (!checked[i] && !hasCap) continue;
+            changed = true;
             if (checked[i]) {
-                WriteProgId(progId,
-                            progId == kVideoProgId ? L"EasyPlayer 동영상"
-                                                   : L"EasyPlayer 음악");
+                if (!progIdWritten) {
+                    progIdWritten = true;
+                    WriteProgId(progId,
+                                progId == kVideoProgId
+                                    ? L"EasyPlayer 동영상"
+                                    : L"EasyPlayer 음악");
+                }
                 RegSetString(
                     L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
                     exts[i], progId);
@@ -5356,7 +5399,7 @@ static void RegisterAssocCapabilities(const bool* videoChecked,
     };
     apply(kVideoExts, kVideoExtCount, videoChecked, kVideoProgId);
     apply(kAudioExts, kAudioExtCount, audioChecked, kAudioProgId);
-    RefreshRegisteredApplication();
+    if (changed) RefreshRegisteredApplication();
 }
 // Apply one category: checked[i] for exts[i]. Checked extensions
 // become EasyPlayer defaults (UserChoice + Hash); unchecked ones
@@ -5366,8 +5409,20 @@ static int ApplyAssocCategory(const wchar_t* const* exts, int count,
                               const wchar_t* friendly) {
     int registered = 0;
     for (int i = 0; i < count; i++) if (checked[i]) registered++;
-    if (registered > 0) WriteProgId(progId, friendly);
+    // Only extensions whose state actually changes are written
+    // (v2.0.53). Rewriting every association on every settings
+    // 확인/적용 -- plus the SHCNE_ASSOCCHANGED broadcast -- made
+    // Windows Explorer icons flicker even for unrelated changes
+    // on other tabs.
+    int changed = 0;
+    bool progIdWritten = false;
     for (int i = 0; i < count; i++) {
+        if (checked[i] == AssocExtCheckedNow(exts[i], progId)) continue;
+        changed++;
+        if (checked[i] && !progIdWritten) {
+            progIdWritten = true;
+            WriteProgId(progId, friendly);
+        }
         std::wstring classesKey =
             std::wstring(L"Software\\Classes\\") + exts[i];
         std::wstring fileExtsKey =
@@ -5420,17 +5475,49 @@ static int ApplyAssocCategory(const wchar_t* const* exts, int count,
                     L"Software\\EasyPlayer\\Capabilities\\FileAssociations",
                     exts[i]);
             DeleteUserChoiceIfOurs(exts[i], progId);
+            if (progId == kAudioProgId) {
+                // Legacy audio-under-Video entries go too, or the
+                // extension would still count as checked.
+                RegDeleteValueIn(std::wstring(L"Software\\Classes\\") +
+                                     exts[i] + L"\\OpenWithProgids",
+                                 kVideoProgId);
+                DeleteUserChoiceIfOurs(exts[i], kVideoProgId);
+            }
         }
     }
-    if (registered == 0)
+    if (registered == 0 && changed > 0)
         RegDeleteTreeW(HKEY_CURRENT_USER,
                        (std::wstring(L"Software\\Classes\\") + progId).c_str());
-    RefreshRegisteredApplication();
+    if (changed > 0) RefreshRegisteredApplication();
     return registered;
 }
-// Settings 확인/적용: apply both tabs at once.
-static void ApplyFileAssocSelection(const bool* videoChecked,
-                                    const bool* audioChecked) {
+// Settings 확인/적용: apply both tabs at once. baseVideo/
+// baseAudio are the association state captured when the dialog
+// opened (or last applied). When the selection equals that
+// baseline the user changed nothing on the association tabs,
+// so nothing is written and no shell notification is sent --
+// unrelated changes on other tabs must never refresh Explorer
+// icons (v2.0.53, user: "다른창에서 눌러도 적용되면 안되지").
+// Returns true when an association change was applied (and the
+// one SHCNE_ASSOCCHANGED broadcast sent).
+static bool ApplyFileAssocSelection(const bool* videoChecked,
+                                    const bool* audioChecked,
+                                    const bool* baseVideo,
+                                    const bool* baseAudio) {
+    int desired = 0;
+    bool changed = false;
+    for (int i = 0; i < kVideoExtCount; i++) {
+        if (videoChecked[i]) desired++;
+        if (videoChecked[i] != baseVideo[i]) changed = true;
+    }
+    for (int i = 0; i < kAudioExtCount; i++) {
+        if (audioChecked[i]) desired++;
+        if (audioChecked[i] != baseAudio[i]) changed = true;
+    }
+    g_set.fileAssoc = desired > 0 ? 1 : 0;
+    if (!changed) return false;
+    g_shellAssocNotifyCount++;
+    if (g_assocApplyDryRun) return true;  // selftest: count only
     int v = ApplyAssocCategory(kVideoExts, kVideoExtCount, videoChecked,
                                kVideoProgId, L"EasyPlayer 동영상");
     int a = ApplyAssocCategory(kAudioExts, kAudioExtCount, audioChecked,
@@ -5438,8 +5525,8 @@ static void ApplyFileAssocSelection(const bool* videoChecked,
     if (v + a == 0)
         RegDeleteTreeW(HKEY_CURRENT_USER,
                        L"Software\\Classes\\Applications\\EasyPlayer.exe");
-    g_set.fileAssoc = (v + a > 0) ? 1 : 0;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return true;
 }
 static int CountAssocRegistered() {
     int n = 0;
@@ -5480,6 +5567,7 @@ static void RefreshFileAssocOnStartup() {
 }
 // --unregister (uninstall): remove only our own entries, all of them.
 static void UnregisterFileAssoc() {
+    bool hadAny = CountAssocRegistered() > 0;
     bool noneV[64] = {};
     bool noneA[64] = {};
     ApplyAssocCategory(kVideoExts, kVideoExtCount, noneV, kVideoProgId,
@@ -5498,7 +5586,10 @@ static void UnregisterFileAssoc() {
     RegDeleteTreeW(HKEY_CURRENT_USER,
                    L"Software\\Classes\\Applications\\EasyPlayer.exe");
     RefreshRegisteredApplication();
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    if (hadAny) {
+        g_shellAssocNotifyCount++;
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    }
 }
 
 // ---------- update check / install ----------
@@ -17523,6 +17614,22 @@ static std::vector<std::pair<HWND, int>> g_setTabControls;
 static int g_setCurrentTab = 0;
 static Settings g_setDraft;  // snapshot at open; controls edit from this
 static bool g_clearRecentPending = false;
+// 적용 button + dirty baselines (v2.0.53, user: "수정된게 없으면
+// 적용버튼은 비활성상태여야하고, 적용할께 있으면 활성화 되었다가,
+// 적용누르면 다시 비활성화되어야지"). g_setControlBase is the
+// collected control state at open / after the last 적용; the
+// button is enabled only while the current controls differ
+// from it (or the association selection differs from the
+// registry state captured at open / last 적용).
+static HWND g_setApplyBtn = nullptr;
+static Settings g_setControlBase;
+static bool g_setAssocBaseV[18] = {};
+static bool g_setAssocBaseA[10] = {};
+static bool g_setAssocBaseValid = false;
+static void CaptureAssocBaseline() {
+    ReadAssocState(g_setAssocBaseV, g_setAssocBaseA);
+    g_setAssocBaseValid = true;
+}
 struct SetCtls {
     HWND startMode = nullptr, recentOn = nullptr, recentInfo = nullptr;
     HWND updateAuto = nullptr, singleInstance = nullptr;
@@ -17831,22 +17938,23 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
     d.keyFull = d.hotkeys[3] & 0xFF;
     d.keyOpen = d.hotkeys[4] & 0xFF;
     d.mouseGesture = d.mouseAct[8] != 0;
-    // Association tabs never built: preserve the current registry
-    // state exactly (never unregister by omission).
+    // Association tabs never built: the baseline captured at
+    // open is the selection (never unregister by omission, and
+    // no registry reads on every dirty check).
     for (int i = 0; i < kVideoExtCount; i++)
         videoChecked[i] =
             g_ctl.assocVideo[i]
                 ? CtlChecked(g_ctl.assocVideo[i])
-                : (IsAssocDefault(kVideoExts[i], kVideoProgId) ||
-                   IsAssocRegistered(kVideoExts[i], kVideoProgId));
+                : (g_setAssocBaseValid
+                       ? g_setAssocBaseV[i]
+                       : AssocExtCheckedNow(kVideoExts[i], kVideoProgId));
     for (int i = 0; i < kAudioExtCount; i++)
         audioChecked[i] =
             g_ctl.assocAudio[i]
                 ? CtlChecked(g_ctl.assocAudio[i])
-                : (IsAssocDefault(kAudioExts[i], kAudioProgId) ||
-                   IsAssocRegistered(kAudioExts[i], kAudioProgId) ||
-                   IsAssocDefault(kAudioExts[i], kVideoProgId) ||
-                   IsAssocRegistered(kAudioExts[i], kVideoProgId));
+                : (g_setAssocBaseValid
+                       ? g_setAssocBaseA[i]
+                       : AssocExtCheckedNow(kAudioExts[i], kAudioProgId));
 }
 // 확인: apply the collected draft everywhere it takes effect.
 static void ApplySettingsDraft(const Settings& draft,
@@ -17896,7 +18004,18 @@ static void ApplySettingsDraft(const Settings& draft,
     d.resume = old.resume;
     d.bookmarks = old.bookmarks;
     g_set = d;
-    ApplyFileAssocSelection(videoChecked, audioChecked);  // sets fileAssoc
+    // File associations are written (and Explorer notified)
+    // only when the selection differs from the baseline captured
+    // at open / last 적용 (v2.0.53). Other tabs' changes and
+    // no-change 확인/적용 never touch the registry or shell.
+    if (g_setAssocBaseValid) {
+        ApplyFileAssocSelection(videoChecked, audioChecked,
+                                g_setAssocBaseV, g_setAssocBaseA);
+    } else {
+        bool curV[18] = {}, curA[10] = {};
+        ReadAssocState(curV, curA);
+        ApplyFileAssocSelection(videoChecked, audioChecked, curV, curA);
+    }
     SaveSettings();
     ApplyTheme(ThemeIndexFromName(d.theme));  // 확인: preview becomes saved
     ApplyIconSet(IconSetIndexFromName(d.iconSet));
@@ -17955,6 +18074,85 @@ static void ApplySettingsDraft(const Settings& draft,
         RequestCaptionPrefApply(newPrefs, prev, true);
     }
     if (g_main) RefreshUi();
+}
+
+// Every field the settings controls can edit. Live state
+// (volume, last file, recent/resume/bookmarks, playlist size)
+// is excluded: it moves while the dialog is open and must not
+// light the 적용 button by itself.
+static bool SettingsEditableEqual(const Settings& a, const Settings& b) {
+    if (a.skipSec != b.skipSec || a.captionOn != b.captionOn ||
+        a.ccOn != b.ccOn || a.startMode != b.startMode ||
+        a.recentOn != b.recentOn || a.updateAuto != b.updateAuto ||
+        a.singleInstance != b.singleInstance ||
+        a.trayMinimize != b.trayMinimize ||
+        std::fabs(a.defaultRate - b.defaultRate) > 0.001 ||
+        a.resumePos != b.resumePos || a.repeatMode != b.repeatMode ||
+        a.folderDropAction != b.folderDropAction ||
+        a.folderDropRecursive != b.folderDropRecursive ||
+        a.folderDropMedia != b.folderDropMedia ||
+        a.aspectMode != b.aspectMode || a.rotation != b.rotation ||
+        a.brightness != b.brightness || a.contrast != b.contrast ||
+        a.saturation != b.saturation || a.gamma != b.gamma ||
+        a.flipH != b.flipH || a.flipV != b.flipV ||
+        a.deinterlace != b.deinterlace ||
+        a.toneMapping != b.toneMapping ||
+        a.audioDevice != b.audioDevice || a.loudnorm != b.loudnorm ||
+        a.audioDelayMs != b.audioDelayMs || a.eqPreset != b.eqPreset ||
+        a.channelMix != b.channelMix ||
+        a.subAutoLoad != b.subAutoLoad ||
+        a.subFontSize != b.subFontSize || a.subPos != b.subPos ||
+        a.subColor != b.subColor || a.subBackOn != b.subBackOn ||
+        a.subBackColor != b.subBackColor ||
+        a.subBackOpacity != b.subBackOpacity ||
+        a.subDelayMs != b.subDelayMs ||
+        a.subTranslateSource != b.subTranslateSource ||
+        a.subFileFormat != b.subFileFormat ||
+        a.translateOn != b.translateOn ||
+        a.captionStartMode != b.captionStartMode ||
+        a.captionLang != b.captionLang ||
+        a.translateLang != b.translateLang ||
+        a.whisperModel != b.whisperModel ||
+        WhisperLangCode(a.whisperLang) !=
+            WhisperLangCode(b.whisperLang) ||
+        a.whisperDevice != b.whisperDevice ||
+        a.whisperAutoTranslate != b.whisperAutoTranslate ||
+        a.theme != b.theme || a.iconSet != b.iconSet ||
+        a.barAutoHide != b.barAutoHide ||
+        a.alwaysOnTop != b.alwaysOnTop)
+        return false;
+    for (int i = 0; i < kHotkeyCount; i++)
+        if (a.hotkeys[i] != b.hotkeys[i]) return false;
+    for (int i = 0; i < kMouseSlotCount; i++)
+        if (a.mouseAct[i] != b.mouseAct[i]) return false;
+    return true;
+}
+static bool SettingsDraftDirty() {
+    if (!g_settingsWnd) return false;
+    if (g_clearRecentPending) return true;
+    Settings cur;
+    bool videoChecked[18] = {}, audioChecked[10] = {};
+    CollectSettingsDraft(cur, videoChecked, audioChecked);
+    if (!SettingsEditableEqual(cur, g_setControlBase)) return true;
+    if (g_setAssocBaseValid) {
+        for (int i = 0; i < kVideoExtCount; i++)
+            if (videoChecked[i] != g_setAssocBaseV[i]) return true;
+        for (int i = 0; i < kAudioExtCount; i++)
+            if (audioChecked[i] != g_setAssocBaseA[i]) return true;
+    }
+    return false;
+}
+// Snapshot the current control state as the new clean baseline
+// (dialog open and after 적용).
+static void SnapshotSettingsControlBase() {
+    bool videoChecked[18] = {}, audioChecked[10] = {};
+    CollectSettingsDraft(g_setControlBase, videoChecked, audioChecked);
+}
+static void UpdateApplyButtonState() {
+    if (!g_setApplyBtn || !IsWindow(g_setApplyBtn)) return;
+    bool dirty = SettingsDraftDirty();
+    if ((IsWindowEnabled(g_setApplyBtn) != FALSE) != dirty)
+        EnableWindow(g_setApplyBtn, dirty);
 }
 
 // Live preview of the subtitle style controls (v2.0.36): size,
@@ -18156,27 +18354,27 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             int y = 44;
             g_ctl.startMode = combo(0, L"시작 시 동작:", y,
                 {L"빈 화면", L"마지막 파일 이어보기", L"파일 열기 창 띄우기"},
-                g_set.startMode, SID_START_MODE);
+                g_setDraft.startMode, SID_START_MODE);
             y += 40;
             g_ctl.recentOn = check(0, L"최근 파일 목록 기록 (우클릭 메뉴에 표시)",
-                                   y, g_set.recentOn, SID_RECENT_ON);
+                                   y, g_setDraft.recentOn, SID_RECENT_ON);
             y += 32;
             g_ctl.recentInfo = mk(0, L"STATIC", L"", 0, IX, y + 4, 320, 20, 0);
             SetWindowTextW(g_ctl.recentInfo,
-                (L"최근 파일 " + std::to_wstring(g_set.recent.size()) +
+                (L"최근 파일 " + std::to_wstring(g_setDraft.recent.size()) +
                  L"개 저장됨").c_str());
             button(0, L"최근 파일 지우기", 584, y, 164, SID_RECENT_CLEAR);
             y += 44;
             g_ctl.updateAuto = check(0, L"업데이트 자동 확인 (시작 10초 후, 30분마다)",
-                                     y, g_set.updateAuto, SID_UPDATE_AUTO);
+                                     y, g_setDraft.updateAuto, SID_UPDATE_AUTO);
             y += 32;
             g_ctl.singleInstance = check(0,
                 L"단일 인스턴스 (끄면 파일을 열 때 새 창 허용)",
-                y, g_set.singleInstance, SID_SINGLE_INSTANCE);
+                y, g_setDraft.singleInstance, SID_SINGLE_INSTANCE);
             y += 32;
             g_ctl.tray = check(0,
                 L"최소화하면 시스템 트레이로 숨기기 (트레이 아이콘 눌러서 열기)",
-                y, g_set.trayMinimize, SID_TRAY);
+                y, g_setDraft.trayMinimize, SID_TRAY);
             y += 36;
             note(0, L"단일 인스턴스 변경은 다음 실행부터 적용됩니다. "
                     L"새 창은 크롬 자막용 프로필을 따로 쓰므로 처음 한 번 "
@@ -18190,7 +18388,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             int y = 44;
             g_ctl.skip = combo(1, L"스킵 간격:", y,
                 {L"5초", L"10초", L"30초"},
-                g_set.skipSec == 5 ? 0 : (g_set.skipSec == 30 ? 2 : 1), SID_SKIP);
+                g_setDraft.skipSec == 5 ? 0 : (g_setDraft.skipSec == 30 ? 2 : 1), SID_SKIP);
             y += 40;
             std::vector<const wchar_t*> rates;
             int rateSel = 2;
@@ -18198,18 +18396,18 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             for (int i = 0; i < kRateCount; i++) {
                 swprintf(rateLabels[i], 16, L"%.2gx", kRates[i]);
                 rates.push_back(rateLabels[i]);
-                if (std::fabs(g_set.defaultRate - kRates[i]) < 0.001)
+                if (std::fabs(g_setDraft.defaultRate - kRates[i]) < 0.001)
                     rateSel = i;
             }
             g_ctl.rate = combo(1, L"기본 배속:", y, rates, rateSel, SID_RATE);
             y += 40;
             g_ctl.resume = check(1, L"영상 이전 실행 위치 기억 (음악은 항상 처음부터)",
-                                 y, g_set.resumePos, SID_RESUME);
+                                 y, g_setDraft.resumePos, SID_RESUME);
             y += 32;
             g_ctl.repeat = combo(1, L"반복 재생:", y,
                 {L"반복 없음 (목록 한 번 재생)", L"한 파일 반복",
                  L"전체 목록 반복"},
-                g_set.repeatMode, SID_REPEAT);
+                g_setDraft.repeatMode, SID_REPEAT);
             y += 44;
             // 폴더 등록 (v2.0.41, user): the action governs the
             // 폴더를 재생목록에 등록 menu only (v2.0.48); the
@@ -18218,16 +18416,16 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             g_ctl.folderAction = combo(1, L"메뉴 폴더 등록 동작:", y,
                 {L"재생목록에 추가만", L"추가하고 첫 파일 재생",
                  L"기존 목록 교체하고 재생"},
-                g_set.folderDropAction, SID_FOLDER_ACTION);
+                g_setDraft.folderDropAction, SID_FOLDER_ACTION);
             y += 40;
             g_ctl.folderRecursive = combo(1, L"폴더 안 하위 폴더:", y,
                 {L"포함", L"제외"},
-                g_set.folderDropRecursive ? 0 : 1,
+                g_setDraft.folderDropRecursive ? 0 : 1,
                 SID_FOLDER_RECURSIVE);
             y += 40;
             g_ctl.folderMedia = combo(1, L"폴더에서 가져올 파일:", y,
                 {L"음악과 영상 둘 다", L"음악만", L"영상만"},
-                g_set.folderDropMedia, SID_FOLDER_MEDIA);
+                g_setDraft.folderDropMedia, SID_FOLDER_MEDIA);
             y += 44;
             note(1, L"영상 위치는 재생 중 5초마다 저장되고, 끝까지 본 "
                     L"파일은 처음부터 재생됩니다. 음악 파일은 이 설정과 "
@@ -18245,36 +18443,36 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             int y = 44;
             g_ctl.aspect = combo(2, L"화면 비율:", y,
                 {L"원본 비율", L"16:9", L"4:3", L"꽉 채우기 (늘리기)"},
-                g_set.aspectMode, SID_ASPECT);
+                g_setDraft.aspectMode, SID_ASPECT);
             y += 40;
             g_ctl.rotation = combo(2, L"회전:", y,
                 {L"0도", L"90도", L"180도", L"270도"},
-                g_set.rotation / 90, SID_ROTATION);
+                g_setDraft.rotation / 90, SID_ROTATION);
             y += 48;
-            g_ctl.bright = slider(2, L"밝기:", y, -100, 100, g_set.brightness,
+            g_ctl.bright = slider(2, L"밝기:", y, -100, 100, g_setDraft.brightness,
                                   SID_BRIGHT, g_ctl.brightVal);
             y += 40;
-            g_ctl.contrast = slider(2, L"대비:", y, -100, 100, g_set.contrast,
+            g_ctl.contrast = slider(2, L"대비:", y, -100, 100, g_setDraft.contrast,
                                     SID_CONTRAST, g_ctl.contrastVal);
             y += 40;
             g_ctl.saturation = slider(2, L"채도:", y, -100, 100,
-                                      g_set.saturation, SID_SATURATION,
+                                      g_setDraft.saturation, SID_SATURATION,
                                       g_ctl.saturationVal);
             y += 40;
-            g_ctl.gamma = slider(2, L"감마:", y, -100, 100, g_set.gamma,
+            g_ctl.gamma = slider(2, L"감마:", y, -100, 100, g_setDraft.gamma,
                                  SID_GAMMA, g_ctl.gammaVal);
             y += 40;
-            g_ctl.flipH = check(2, L"좌우 반전", y, g_set.flipH, SID_FLIP_H);
+            g_ctl.flipH = check(2, L"좌우 반전", y, g_setDraft.flipH, SID_FLIP_H);
             y += 30;
-            g_ctl.flipV = check(2, L"상하 반전", y, g_set.flipV, SID_FLIP_V);
+            g_ctl.flipV = check(2, L"상하 반전", y, g_setDraft.flipV, SID_FLIP_V);
             y += 30;
             g_ctl.deinterlace = check(2, L"디인터레이스 (방송/캠코더 영상)",
-                                      y, g_set.deinterlace, SID_DEINTERLACE);
+                                      y, g_setDraft.deinterlace, SID_DEINTERLACE);
             y += 36;
             g_ctl.tone = combo(2, L"HDR 톤매핑:", y,
                 {L"자동", L"끄기 (clip)", L"부드럽게 (mobius)",
                  L"영화처럼 (hable)", L"밝게 (reinhard)"},
-                g_set.toneMapping, SID_TONE);
+                g_setDraft.toneMapping, SID_TONE);
             y += 48;
             button(2, L"영상 설정 초기화", IX, y, 180, SID_VIDEO_RESET);
             y += 44;
@@ -18306,7 +18504,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                      i++) {
                     labels.push_back(g_settingsAudioDevices[i].label);
                     if (g_settingsAudioDevices[i].name ==
-                        g_set.audioDevice)
+                        g_setDraft.audioDevice)
                         sel = (int)i;
                 }
                 for (auto& l : labels) items.push_back(l.c_str());
@@ -18322,19 +18520,19 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             // on, and is not even launched while captions are off.
             g_ctl.loudnorm = check(3,
                 L"볼륨 정규화 (loudnorm) — 작은 소리도 자막이 듣게 맞춤",
-                y, g_set.loudnorm, SID_LOUDNORM);
+                y, g_setDraft.loudnorm, SID_LOUDNORM);
             y += 36;
             g_ctl.audioDelay = slider(3, L"오디오 지연:", y, -2000, 2000,
-                                      g_set.audioDelayMs, SID_AUDIO_DELAY,
+                                      g_setDraft.audioDelayMs, SID_AUDIO_DELAY,
                                       g_ctl.audioDelayVal);
             y += 44;
             g_ctl.eq = combo(3, L"이퀄라이저:", y,
                 {L"끄기", L"저음 강조", L"고음 강조", L"음성 선명", L"록"},
-                g_set.eqPreset, SID_EQ);
+                g_setDraft.eqPreset, SID_EQ);
             y += 40;
             g_ctl.channel = combo(3, L"채널:", y,
                 {L"원본 (스테레오)", L"모노로 합치기", L"좌우 바꾸기"},
-                g_set.channelMix, SID_CHANNEL);
+                g_setDraft.channelMix, SID_CHANNEL);
             y += 44;
             note(3, L"오디오 출력장치는 확인을 누르면 재생 중에도 "
                     L"바로 그 장치로 바뀝니다. 고른 장치가 사라지면 "
@@ -18353,54 +18551,54 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
         group(4);
         {
             int y = 44;
-            g_ctl.cc = check(4, L"내장 자막 켜기 (CC)", y, g_set.ccOn, SID_CC);
+            g_ctl.cc = check(4, L"내장 자막 켜기 (CC)", y, g_setDraft.ccOn, SID_CC);
             y += 28;
             g_ctl.subAuto = check(4,
                 L"같은 이름 자막 파일 자동 로드 (movie.smi)",
-                y, g_set.subAutoLoad, SID_SUB_AUTO);
+                y, g_setDraft.subAutoLoad, SID_SUB_AUTO);
             y += 32;
             g_ctl.subSize = slider(4, L"자막 글자 크기:", y, 20, 100,
-                                   g_set.subFontSize, SID_SUB_SIZE,
+                                   g_setDraft.subFontSize, SID_SUB_SIZE,
                                    g_ctl.subSizeVal);
             y += 36;
             g_ctl.subPos = slider(4, L"자막 위치 (100=아래):", y, 50, 110,
-                                  g_set.subPos, SID_SUB_POS, g_ctl.subPosVal);
+                                  g_setDraft.subPos, SID_SUB_POS, g_ctl.subPosVal);
             y += 36;
             std::vector<const wchar_t*> colors;
             for (auto& c : kSubColors) colors.push_back(c.label);
-            g_ctl.subColor = combo(4, L"자막 색:", y, colors, g_set.subColor,
+            g_ctl.subColor = combo(4, L"자막 색:", y, colors, g_setDraft.subColor,
                                    SID_SUB_COLOR);
             y += 36;
             // Range grows past ±5s only when the editor align set a
             // larger offset, so fine dragging stays usable (v2.0.27).
             int delayRange = 5000;
-            while (delayRange < std::abs(g_set.subDelayMs) &&
+            while (delayRange < std::abs(g_setDraft.subDelayMs) &&
                    delayRange < kSubDelayLimitMs)
                 delayRange += 5000;
             g_ctl.subDelay = slider(4, L"자막 지연 (+늦게):", y, -delayRange,
-                                    delayRange, g_set.subDelayMs,
+                                    delayRange, g_setDraft.subDelayMs,
                                     SID_SUB_DELAY, g_ctl.subDelayVal);
             y += 36;
             // Subtitle background box (v2.0.36, user request):
             // on/off, color and opacity, previewed live on the
             // playing video; saved on 확인/적용.
             g_ctl.subBackOn = check(4, L"자막 뒷배경 켜기", y,
-                                    g_set.subBackOn, SID_SUB_BACK_ON);
+                                    g_setDraft.subBackOn, SID_SUB_BACK_ON);
             y += 28;
             std::vector<const wchar_t*> backColors;
             for (auto& c : kSubBackColors) backColors.push_back(c.label);
             g_ctl.subBackColor = combo(4, L"뒷배경 색:", y, backColors,
-                                       g_set.subBackColor,
+                                       g_setDraft.subBackColor,
                                        SID_SUB_BACK_COLOR);
             y += 36;
             g_ctl.subBackOpacity = slider(4, L"뒷배경 불투명도:", y, 0, 100,
-                                          g_set.subBackOpacity,
+                                          g_setDraft.subBackOpacity,
                                           SID_SUB_BACK_OPACITY,
                                           g_ctl.subBackOpacityVal);
             y += 36;
             g_ctl.subFormat = combo(4, L"자막 파일 형식:", y,
                 {L"SMI (기본)", L"SRT"},
-                g_set.subFileFormat == "srt" ? 1 : 0, SID_SUB_FORMAT);
+                g_setDraft.subFileFormat == "srt" ? 1 : 0, SID_SUB_FORMAT);
             y += 36;
             {
                 std::vector<const wchar_t*> srcs;
@@ -18408,7 +18606,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 int srcSel = 0;
                 for (int i = 0; i < kLangCount; i++) {
                     srcs.push_back(kLangOptions[i].label);
-                    if (g_set.subTranslateSource ==
+                    if (g_setDraft.subTranslateSource ==
                         kLangOptions[i].targetCode)
                         srcSel = i + 1;
                 }
@@ -18418,7 +18616,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             y += 36;
             g_ctl.subTranslateBtn = button(
                 4,
-                (L"현재 자막 " + LangLabelForTarget(g_set.translateLang) +
+                (L"현재 자막 " + LangLabelForTarget(g_setDraft.translateLang) +
                  L"로 번역")
                     .c_str(),
                 IX, y, 260, SID_SUB_TRANSLATE);
@@ -18435,23 +18633,23 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
         {
             int y = 44;
             g_ctl.captionToggle = check(5, L"크롬 실시간 자막 켜기", y,
-                                        g_set.captionOn, SID_CAPTION_TOGGLE);
+                                        g_setDraft.captionOn, SID_CAPTION_TOGGLE);
             y += 26;
             g_ctl.translateToggle = check(5, L"실시간 번역 켜기", y,
-                                          g_set.translateOn,
+                                          g_setDraft.translateOn,
                                           SID_TRANSLATE_TOGGLE);
             y += 30;
             g_ctl.captionStartMode = combo(5, L"크롬 번역 시작 상태:", y,
                 {L"끄기", L"켜기", L"이전 상태 유지"},
-                g_set.captionStartMode, SID_CAPTION_START_MODE);
+                g_setDraft.captionStartMode, SID_CAPTION_START_MODE);
             y += 34;
             std::vector<const wchar_t*> langs;
             int capSel = 0, trSel = 0;
             for (int i = 0; i < kLangCount; i++) {
                 langs.push_back(kLangOptions[i].label);
-                if (g_set.captionLang == kLangOptions[i].captionCode)
+                if (g_setDraft.captionLang == kLangOptions[i].captionCode)
                     capSel = i;
-                if (g_set.translateLang == kLangOptions[i].targetCode)
+                if (g_setDraft.translateLang == kLangOptions[i].targetCode)
                     trSel = i;
             }
             g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, langs, capSel,
@@ -18486,7 +18684,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                     if (WhisperModelDownloaded(kWhisperModels[i]))
                         modelLabels[i] += L" · 다운로드됨";
                     models.push_back(modelLabels[i].c_str());
-                    if (g_set.whisperModel == kWhisperModels[i].id)
+                    if (g_setDraft.whisperModel == kWhisperModels[i].id)
                         modelSel = i;
                 }
                 g_ctl.whisperModel = combo(5, L"음성인식 모델:", y, models,
@@ -18503,9 +18701,9 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 int langSel = 0;
                 for (int i = 0; i < kLangCount; i++) {
                     wlangs.push_back(kLangOptions[i].label);
-                    if (WhisperLangCode(g_set.whisperLang) ==
+                    if (WhisperLangCode(g_setDraft.whisperLang) ==
                         WhisperLangCode(kLangOptions[i].targetCode) &&
-                        g_set.whisperLang != "auto")
+                        g_setDraft.whisperLang != "auto")
                         langSel = i + 1;
                 }
                 g_ctl.whisperLang = combo(5, L"추출 음성 언어:", y, wlangs,
@@ -18515,13 +18713,13 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             g_ctl.whisperDevice = combo(5, L"추출 장치:", y,
                 {L"자동 (GPU 있으면 GPU, 없으면 CPU)",
                  L"GPU (실패하면 CPU로 재시도)", L"CPU만"},
-                g_set.whisperDevice == "gpu" ? 1
-                    : (g_set.whisperDevice == "cpu" ? 2 : 0),
+                g_setDraft.whisperDevice == "gpu" ? 1
+                    : (g_setDraft.whisperDevice == "cpu" ? 2 : 0),
                 SID_WHISPER_DEVICE);
             y += 30;
             g_ctl.whisperAutoTr = check(
                 5, L"생성 후 번역 대상 언어로 자동 번역", y,
-                g_set.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
+                g_setDraft.whisperAutoTranslate, SID_WHISPER_AUTO_TR);
             y += 28;
             g_ctl.whisperBtn = button(5, L"영상 자막 추출…", IX, y, 320,
                                       SID_WHISPER_GENERATE);
@@ -18559,13 +18757,13 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                             IX + col * 176, y + row * 32, 166, 24,
                             (cat == 0 ? SID_ASSOC_VIDEO_BASE
                                       : SID_ASSOC_AUDIO_BASE) + i);
-                // Current registration state from the registry (legacy
-                // audio-under-Video entries also count as registered).
-                bool on = IsAssocDefault(exts[i], progId) ||
-                          IsAssocRegistered(exts[i], progId) ||
-                          (cat == 1 &&
-                           (IsAssocDefault(exts[i], kVideoProgId) ||
-                            IsAssocRegistered(exts[i], kVideoProgId)));
+                // Baseline state captured when the dialog opened
+                // (legacy audio-under-Video entries count as
+                // registered there). Building the tab later must
+                // not by itself look like a change (v2.0.53).
+                bool on = g_setAssocBaseValid
+                    ? (cat == 0 ? g_setAssocBaseV[i] : g_setAssocBaseA[i])
+                    : AssocExtCheckedNow(exts[i], progId);
                 SendMessageW(c, BM_SETCHECK,
                              on ? BST_CHECKED : BST_UNCHECKED, 0);
                 if (cat == 0) g_ctl.assocVideo[i] = c;
@@ -18584,13 +18782,13 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             for (int i = 0; i < kThemeCount; i++)
                 themeLabels.push_back(kThemes[i].label);
             g_ctl.theme = combo(8, L"테마 (스킨):", y, themeLabels,
-                                ThemeIndexFromName(g_set.theme), SID_THEME);
+                                ThemeIndexFromName(g_setDraft.theme), SID_THEME);
             y += 40;
             std::vector<const wchar_t*> iconLabels;
             for (int i = 0; i < kIconSetCount; i++)
                 iconLabels.push_back(kIconSets[i].label);
             g_ctl.iconSet = combo(8, L"아이콘 세트:", y, iconLabels,
-                                  IconSetIndexFromName(g_set.iconSet),
+                                  IconSetIndexFromName(g_setDraft.iconSet),
                                   SID_ICONSET);
             y += 40;
             note(8, L"테마(색상)와 아이콘 세트는 따로 고를 수 있습니다. "
@@ -18601,10 +18799,10 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             y += 64;
             g_ctl.barAutoHide = check(8,
                 L"전체화면에서 메뉴바 자동 숨김 (마우스를 움직이면 표시)",
-                y, g_set.barAutoHide, SID_BAR_AUTOHIDE);
+                y, g_setDraft.barAutoHide, SID_BAR_AUTOHIDE);
             y += 32;
             g_ctl.alwaysTop = check(8, L"창 항상 위에 표시", y,
-                                    g_set.alwaysOnTop, SID_ALWAYS_TOP);
+                                    g_setDraft.alwaysOnTop, SID_ALWAYS_TOP);
         }
         break;
     case 9:
@@ -18728,6 +18926,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_setDraft = g_set;
         InitHotkeyDraft();  // 단축키 tab draft (v2.0.28)
         g_clearRecentPending = false;
+        CaptureAssocBaseline();  // 적용 dirty/assoc gate (v2.0.53)
         g_ctl = SetCtls();
         g_setTabControls.clear();
         for (bool& c : g_setTabCreated) c = false;
@@ -18820,8 +19019,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                          (LPARAM)kSettingsTabs[i]);
         mk(-1, L"BUTTON", L"확인", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
            488, 516, 88, 36, SID_OK);
-        mk(-1, L"BUTTON", L"적용", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
-           584, 516, 88, 36, SID_APPLY);
+        g_setApplyBtn = mk(-1, L"BUTTON", L"적용",
+                           BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
+                           584, 516, 88, 36, SID_APPLY);
+        EnableWindow(g_setApplyBtn, FALSE);  // nothing changed yet
         mk(-1, L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP | WS_VISIBLE,
            680, 516, 88, 36, SID_CANCEL);
 
@@ -18830,6 +19031,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         mark("initial_tab");
         UpdateSliderLabels();
         ShowSettingsTab(g_setCurrentTab);
+        SnapshotSettingsControlBase();  // clean state (v2.0.53)
         SetTimer(hwnd, 1, 500, nullptr);
         RefreshSettingsUpdate();
         mark("finish_show_refresh");
@@ -18843,6 +19045,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if ((HWND)lp == g_ctl.subSize || (HWND)lp == g_ctl.subPos ||
             (HWND)lp == g_ctl.subBackOpacity)
             PreviewSubtitleStyle();
+        UpdateApplyButtonState();
         return 0;
     case WM_APP_CAPTION_DONE: {
         g_captionOpening = false;
@@ -18891,6 +19094,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                                    L"중복됩니다)");
                 }
             }
+            UpdateApplyButtonState();
             return 0;
         }
         break;
@@ -18992,6 +19196,11 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_set.subFileFormat =
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
+            // Saved immediately by this action: not pending 적용.
+            g_setDraft.subTranslateSource = g_set.subTranslateSource;
+            g_setDraft.subFileFormat = g_set.subFileFormat;
+            g_setControlBase.subTranslateSource = g_set.subTranslateSource;
+            g_setControlBase.subFileFormat = g_set.subFileFormat;
             StartSubtitleTranslation(hwnd);
         } else if (id == SID_WHISPER_GENERATE) {
             // Single entry (v2.0.26): save the whisper choices shown
@@ -19013,6 +19222,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_set.subFileFormat =
                 CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
+            // Saved immediately by this action: not pending 적용.
+            g_setDraft.whisperModel = g_set.whisperModel;
+            g_setDraft.whisperLang = g_set.whisperLang;
+            g_setDraft.whisperDevice = g_set.whisperDevice;
+            g_setDraft.whisperAutoTranslate = g_set.whisperAutoTranslate;
+            g_setDraft.subFileFormat = g_set.subFileFormat;
+            g_setControlBase.whisperModel = g_set.whisperModel;
+            g_setControlBase.whisperLang = g_set.whisperLang;
+            g_setControlBase.whisperDevice = g_set.whisperDevice;
+            g_setControlBase.whisperAutoTranslate =
+                g_set.whisperAutoTranslate;
+            g_setControlBase.subFileFormat = g_set.subFileFormat;
             OpenWhisperWindow(hwnd);
         } else if (id == SID_CAPTION) {
             OpenCaptionSettingsUi(hwnd);
@@ -19127,16 +19348,18 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_clearRecentPending = false;
             g_setDraft = g_set;  // cancel now reverts to applied
             InitHotkeyDraft();
+            CaptureAssocBaseline();  // applied state is the new base
             for (int i = 0; i < kVideoExtCount; i++)
-                SendMessageW(g_ctl.assocVideo[i], BM_SETCHECK,
-                             (IsAssocDefault(kVideoExts[i], kVideoProgId) ||
-                              IsAssocRegistered(kVideoExts[i], kVideoProgId))
-                                 ? BST_CHECKED : BST_UNCHECKED, 0);
+                if (g_ctl.assocVideo[i])
+                    SendMessageW(g_ctl.assocVideo[i], BM_SETCHECK,
+                                 g_setAssocBaseV[i] ? BST_CHECKED
+                                                    : BST_UNCHECKED, 0);
             for (int i = 0; i < kAudioExtCount; i++)
-                SendMessageW(g_ctl.assocAudio[i], BM_SETCHECK,
-                             (IsAssocDefault(kAudioExts[i], kAudioProgId) ||
-                              IsAssocRegistered(kAudioExts[i], kAudioProgId))
-                                 ? BST_CHECKED : BST_UNCHECKED, 0);
+                if (g_ctl.assocAudio[i])
+                    SendMessageW(g_ctl.assocAudio[i], BM_SETCHECK,
+                                 g_setAssocBaseA[i] ? BST_CHECKED
+                                                    : BST_UNCHECKED, 0);
+            SnapshotSettingsControlBase();  // 적용 done: clean again
             SetStatusNote(L"설정을 적용했습니다");
             // 적용 keeps the window open AND in front of the main
             // window (v2.0.37): applying must never bury it.
@@ -19155,6 +19378,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             ApplyMpvSettings();  // undo subtitle style preview
             DestroyWindow(hwnd);
         }
+        UpdateApplyButtonState();  // no-op after 확인/취소 destroy
         return 0;
     }
     case WM_CLOSE:
@@ -19167,6 +19391,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_hotkeyCapture = -1;
         g_settingsOpen = false;
         g_settingsWnd = nullptr;
+        g_setApplyBtn = nullptr;
+        g_setAssocBaseValid = false;
         g_setTabList = nullptr;
         g_setTabControls.clear();
         for (bool& c : g_setTabCreated) c = false;
@@ -20741,7 +20967,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.52", std::wstring(kAppVersion) == L"2.0.52",
+    all &= check("version is 2.0.53", std::wstring(kAppVersion) == L"2.0.53",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -24094,6 +24320,118 @@ static int RunSelfTest(const std::wstring& file) {
                      ab);
         g_main = prevMain;
         if (fakeMain) DestroyWindow(fakeMain);
+        g_set = Settings();
+        SaveSettings();
+        ApplyTheme(0);
+        ApplyIconSet(0);
+    }
+    // 적용 button dirty state + Explorer icon flicker gate
+    // (v2.0.53, user: "수정된게 없으면 적용버튼은 비활성상태여야
+    // 하고, 적용할께 있으면 활성화 되었다가, 적용누르면 다시
+    // 비활성화되어야지" + "윈도우탐색기의 아이콘이 깜빡여" /
+    // "해당창이면 이해하는데 다른창에서 눌러도 적용되면
+    // 안되지"): 적용 starts disabled, enables on a change,
+    // disables again when reverted or applied; applying a
+    // change from another tab (or no change at all) sends zero
+    // SHCNE_ASSOCCHANGED broadcasts, while an actual file
+    // association change sends exactly one (dry-run counted, so
+    // the user's real associations are never touched here).
+    {
+        g_set = Settings();
+        g_set.captionOn = false;   // no Chrome launch from apply
+        g_set.updateAuto = false;
+        SaveSettings();
+        int notify0 = g_shellAssocNotifyCount;
+        bool openDisabled = false, changeEnabled = false;
+        bool revertDisabled = false, applyDisabled = false;
+        bool otherTabNoNotify = false, okNoNotify = false;
+        HWND dlg = CreateSettingsWindow(nullptr, 1, true);  // 재생
+        if (dlg && g_setApplyBtn && g_ctl.skip) {
+            openDisabled = !IsWindowEnabled(g_setApplyBtn);
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);  // 30초
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_SKIP, CBN_SELCHANGE),
+                         (LPARAM)g_ctl.skip);
+            changeEnabled = IsWindowEnabled(g_setApplyBtn) != FALSE;
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 1, 0);  // back to 10초
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_SKIP, CBN_SELCHANGE),
+                         (LPARAM)g_ctl.skip);
+            revertDisabled = !IsWindowEnabled(g_setApplyBtn);
+            SendMessageW(g_ctl.skip, CB_SETCURSEL, 2, 0);
+            SendMessageW(dlg, WM_COMMAND,
+                         MAKEWPARAM(SID_SKIP, CBN_SELCHANGE),
+                         (LPARAM)g_ctl.skip);
+            SendMessageW(dlg, WM_COMMAND, SID_APPLY, 0);
+            applyDisabled = IsWindow(dlg) && g_settingsWnd == dlg &&
+                            !IsWindowEnabled(g_setApplyBtn) &&
+                            g_set.skipSec == 30;
+            otherTabNoNotify = g_shellAssocNotifyCount == notify0;
+            SendMessageW(dlg, WM_COMMAND, SID_OK, 0);  // no change 확인
+            okNoNotify = !g_settingsWnd &&
+                         g_shellAssocNotifyCount == notify0;
+        }
+        bool assocOpenDisabled = false, assocToggleEnabled = false;
+        bool assocRevertDisabled = false;
+        dlg = CreateSettingsWindow(nullptr, 6, true);  // 동영상 파일 연결
+        if (dlg && g_setApplyBtn && g_ctl.assocVideo[0]) {
+            assocOpenDisabled = !IsWindowEnabled(g_setApplyBtn);
+            bool was = CtlChecked(g_ctl.assocVideo[0]);
+            SendMessageW(g_ctl.assocVideo[0], BM_SETCHECK,
+                         was ? BST_UNCHECKED : BST_CHECKED, 0);
+            SendMessageW(dlg, WM_COMMAND, SID_ASSOC_VIDEO_BASE + 0,
+                         (LPARAM)g_ctl.assocVideo[0]);
+            assocToggleEnabled = IsWindowEnabled(g_setApplyBtn) != FALSE;
+            SendMessageW(g_ctl.assocVideo[0], BM_SETCHECK,
+                         was ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(dlg, WM_COMMAND, SID_ASSOC_VIDEO_BASE + 0,
+                         (LPARAM)g_ctl.assocVideo[0]);
+            assocRevertDisabled = !IsWindowEnabled(g_setApplyBtn);
+            SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+        }
+        bool assocChangeOne = false, assocSameZero = false;
+        bool registryUntouched = false;
+        {
+            bool curV[18] = {}, curA[10] = {};
+            ReadAssocState(curV, curA);
+            bool wantV[18] = {};
+            for (int i = 0; i < kVideoExtCount; i++) wantV[i] = curV[i];
+            wantV[0] = !curV[0];  // one real association change
+            g_assocApplyDryRun = true;
+            bool applied = ApplyFileAssocSelection(wantV, curA, curV, curA);
+            assocChangeOne = applied &&
+                             g_shellAssocNotifyCount == notify0 + 1;
+            bool again = ApplyFileAssocSelection(curV, curA, curV, curA);
+            assocSameZero = !again &&
+                            g_shellAssocNotifyCount == notify0 + 1;
+            g_assocApplyDryRun = false;
+            bool afterV[18] = {}, afterA[10] = {};
+            ReadAssocState(afterV, afterA);
+            registryUntouched = true;
+            for (int i = 0; i < kVideoExtCount; i++)
+                registryUntouched &= afterV[i] == curV[i];
+            for (int i = 0; i < kAudioExtCount; i++)
+                registryUntouched &= afterA[i] == curA[i];
+        }
+        char db2[256];
+        snprintf(db2, sizeof db2,
+                 "open=%d change=%d revert=%d apply=%d otherTabNotify0=%d "
+                 "okNotify0=%d assocOpen=%d assocToggle=%d assocRevert=%d "
+                 "assocChange1=%d assocSame0=%d regSame=%d",
+                 openDisabled ? 1 : 0, changeEnabled ? 1 : 0,
+                 revertDisabled ? 1 : 0, applyDisabled ? 1 : 0,
+                 otherTabNoNotify ? 1 : 0, okNoNotify ? 1 : 0,
+                 assocOpenDisabled ? 1 : 0, assocToggleEnabled ? 1 : 0,
+                 assocRevertDisabled ? 1 : 0, assocChangeOne ? 1 : 0,
+                 assocSameZero ? 1 : 0, registryUntouched ? 1 : 0);
+        all &= check("settings apply button dirty state + no shell "
+                     "notify for other tabs (v2.0.53)",
+                     openDisabled && changeEnabled && revertDisabled &&
+                         applyDisabled && otherTabNoNotify && okNoNotify &&
+                         assocOpenDisabled && assocToggleEnabled &&
+                         assocRevertDisabled && assocChangeOne &&
+                         assocSameZero && registryUntouched,
+                     db2);
         g_set = Settings();
         SaveSettings();
         ApplyTheme(0);
