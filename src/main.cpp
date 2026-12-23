@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.57";
+static const wchar_t* kAppVersion = L"2.0.58";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -1713,7 +1713,9 @@ struct Settings {
     int fileAssoc = -1;        // legacy: -1 never chosen, 0 none, 1 some registered
     // 일반
     int startMode = 0;         // 0 empty, 1 last file, 2 open-file dialog
-    bool recentOn = true;
+    bool recentOn = false;  // 최초 설치 기본 꺼짐 (v2.0.58 user):
+                            // 설정에서 켜야 최근 파일이 기록된다.
+                            // 이미 켜서 저장한 값은 그대로 유지.
     bool updateAuto = true;
     bool singleInstance = true;
     bool trayMinimize = false;  // 최소화 시 시스템 트레이 (기본 꺼짐)
@@ -1885,7 +1887,9 @@ static void LoadSettings() {
     g_set.ccOn = getB("ccOn", true);
     g_set.fileAssoc = getI("fileAssoc", -1);
     g_set.startMode = std::clamp(getI("startMode", 0), 0, 2);
-    g_set.recentOn = getB("recentOn", true);
+    // 키가 없으면(최초 설치/구버전 설정) 꺼짐이 기본 (v2.0.58).
+    // recentOn=1로 저장된 기존 사용자 설정은 그대로 켜짐 유지.
+    g_set.recentOn = getB("recentOn", false);
     g_set.updateAuto = getB("updateAuto", true);
     g_set.singleInstance = getB("singleInstance", true);
     g_set.trayMinimize = getB("trayMinimize", false);
@@ -3159,6 +3163,11 @@ static void SeedChromeProfile() {
 static std::atomic<DWORD> g_chromePid{0};
 static std::atomic<HWND> g_chromeHwnd{nullptr};
 static std::atomic<bool> g_captionSettingsOpen{false};
+// Settings window already enlarged for this open (v2.0.58): the
+// accessibility page must open big enough to actually edit, but
+// re-applying the mode must not fight a size the user then picks
+// by hand. Reset on every explicit open and when the tab closes.
+static std::atomic<HWND> g_captionSettingsSized{nullptr};
 // True once this process has launched the dedicated Chrome and has not
 // closed it since. Chrome is launched lazily (v2.0.30): only while
 // captions are on, or when the user explicitly opens the caption
@@ -3699,17 +3708,26 @@ static void MakeChromeGhost(HWND hwnd) {
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     };
     applyAttrs();
+    // A settings page that took over this window was maximized for
+    // editing (v2.0.58); restore before resizing so the ghost does
+    // not stay a screen-sized alpha-0 sheet. Alpha is already 0, so
+    // none of this is visible.
+    if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
     RECT rc;
     GetWindowRect(hwnd, &rc);
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    // Tiny/off-screen creation rect: move to the normal spot (alpha is
-    // already 0, so this is not visible). Otherwise keep the user's spot.
+    // Tiny/off-screen creation rect, or the enlarged settings rect:
+    // move to the normal ghost spot/size. Otherwise keep the spot.
     bool tiny = w < 200 || h < 150;
+    // The ghost has one standard size; anything else is the
+    // creation rect, a duplicate, or the enlarged/hand-sized
+    // settings rect coming back from editing (v2.0.58).
+    bool nonstandard = w != 560 || h != 420;
     bool offscreen = rc.right < 0 || rc.bottom < 0;
-    SetWindowPos(hwnd, HWND_TOPMOST,
-                 (tiny || offscreen) ? 80 : rc.left,
-                 (tiny || offscreen) ? 80 : rc.top,
-                 tiny ? 560 : w, tiny ? 420 : h,
+    bool reset = tiny || nonstandard || offscreen;
+    SetWindowPos(hwnd, HWND_TOPMOST, reset ? 80 : rc.left,
+                 reset ? 80 : rc.top, reset ? 560 : w,
+                 reset ? 420 : h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     // Chrome may reset the extended style when the window is shown;
@@ -3718,6 +3736,28 @@ static void MakeChromeGhost(HWND hwnd) {
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
+// Work area of the monitor the window is on (the player's monitor
+// when the settings window has no real rect yet, else primary).
+static RECT CaptionSettingsWorkRect(HWND hwnd) {
+    RECT work{};
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return work;
+    work.right = GetSystemMetrics(SM_CXSCREEN);
+    work.bottom = GetSystemMetrics(SM_CYSCREEN);
+    return work;
+}
+// Big enough to edit the accessibility page in: most of the work
+// area in both dimensions. The old 560x420 ghost size (inherited by
+// the settings window) left the page cramped/partly cut off, which
+// is the v2.0.58 user report.
+static bool CaptionSettingsRectLargeEnough(const RECT& rc,
+                                           const RECT& work) {
+    long long w = rc.right - rc.left, h = rc.bottom - rc.top;
+    long long ww = work.right - work.left, wh = work.bottom - work.top;
+    return ww > 0 && wh > 0 && w * 100 >= ww * 85 && h * 100 >= wh * 85;
+}
 static void MakeChromeNormal(HWND hwnd, bool foreground) {
     // Restore opacity before dropping the layered style, otherwise the
     // window would stay invisible in its normal state.
@@ -3725,16 +3765,33 @@ static void MakeChromeNormal(HWND hwnd, bool foreground) {
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     ex &= ~(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT);
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    // Enlarge once per explicit open (v2.0.58): maximize to the work
+    // area so every accessibility control is reachable. Later mode
+    // re-applies keep whatever size the user chose by hand.
+    bool first = g_captionSettingsSized.exchange(hwnd) != hwnd;
+    RECT work = CaptionSettingsWorkRect(hwnd);
     RECT rc;
     GetWindowRect(hwnd, &rc);
-    if (rc.right - rc.left < 200 || rc.bottom - rc.top < 150)
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 80, 80, 560, 420,
-                     SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    else
+    if (first && !CaptionSettingsRectLargeEnough(rc, work)) {
+        ShowWindow(hwnd, SW_MAXIMIZE);
+        GetWindowRect(hwnd, &rc);
+        if (!CaptionSettingsRectLargeEnough(rc, work)) {
+            // Chrome ignored the maximize: size to the work area
+            // directly so the page is still fully editable.
+            SetWindowPos(hwnd, HWND_NOTOPMOST, work.left, work.top,
+                         work.right - work.left, work.bottom - work.top,
+                         SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    } else if (!IsZoomed(hwnd)) {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    ShowWindow(hwnd, SW_RESTORE);
-    if (foreground) SetForegroundWindow(hwnd);
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                         SWP_FRAMECHANGED);
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    if (foreground) {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
 }
 // The Chrome window is always ghost-hidden; the only exception is the
 // caption settings page the user opens themselves, shown as a normal
@@ -17960,6 +18017,9 @@ static void OpenCaptionSettingsUi(HWND owner) {
     if (g_captionOpening.exchange(true)) return;
     // Show the Chrome window as a normal window so the user sees the
     // page; when the settings tab closes it returns to ghost-hidden.
+    // A fresh explicit open re-enlarges it to the work area even if
+    // the user shrank it last time (v2.0.58).
+    g_captionSettingsSized = nullptr;
     g_captionSettingsOpen = true;
     ApplyChromeWindowMode();
     if (g_setCaption) {
@@ -17970,13 +18030,35 @@ static void OpenCaptionSettingsUi(HWND owner) {
         bool ok = OpenCaptionSettings();
         if (owner) PostMessageW(owner, WM_APP_CAPTION_DONE, ok ? 1 : 0, 0);
         if (ok) {
-            ApplyChromeWindowMode();  // in case Chrome was relaunched
+            // The settings window can appear (and get its title) a
+            // beat after CDP reports the tab, and Chrome may reset
+            // its size while the page loads. Re-apply on the UI
+            // thread (foreground rights) until it is confirmed
+            // large, instead of the single shot that could leave
+            // the small ghost-sized window on screen (v2.0.58).
+            // MakeChromeNormal enlarges only once per open, so this
+            // never fights a size picked by hand afterwards.
+            for (int i = 0; i < 40 && g_running; i++) {
+                if (g_main)
+                    PostMessageW(g_main, WM_APP_REAPPLY_CHROME, 1, 0);
+                else
+                    ApplyChromeWindowMode();
+                HWND settings = FindChromeSettingsWindow();
+                RECT rc{};
+                if (settings && GetWindowRect(settings, &rc) &&
+                    CaptionSettingsRectLargeEnough(
+                        rc, CaptionSettingsWorkRect(settings)) &&
+                    g_captionSettingsSized.load() == settings)
+                    break;
+                Sleep(200);
+            }
             for (int i = 0; i < 300 && g_running; i++) {
                 Sleep(2000);
                 if (!CaptionSettingsTabOpen()) break;
             }
         }
         g_captionSettingsOpen = false;
+        g_captionSettingsSized = nullptr;
         if (g_main) PostMessageW(g_main, WM_APP_REAPPLY_CHROME, 0, 0);
     }).detach();
 }
@@ -20977,6 +21059,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RefreshSettingsUpdate();
         return 0;
     case WM_APP_REAPPLY_CHROME:
+        if (wp == 1) {
+            // Settings page opening (v2.0.58): show it large and in
+            // front from the UI thread. Never the close path below,
+            // even with captions off.
+            if (g_captionSettingsOpen) ApplyChromeWindowMode();
+            return 0;
+        }
         // Caption settings tab closed. Captions on: back to ghost.
         // Captions off: Chrome was only opened for the settings page,
         // so close it again instead of leaving a ghost running.
@@ -21318,8 +21407,60 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.57", std::wstring(kAppVersion) == L"2.0.57",
+    all &= check("version is 2.0.58", std::wstring(kAppVersion) == L"2.0.58",
                  WideToUtf8(kAppVersion));
+    // Recent-file recording defaults OFF on a fresh install
+    // (v2.0.58 user): no settings file, or a file without the
+    // recentOn key, records nothing. A saved recentOn=1 (existing
+    // user who turned it on) is kept, and turning it on in
+    // settings starts recording from then on. Temp file only.
+    {
+        auto writeTempSettings = [](const char* text) {
+            HANDLE f = CreateFileW(g_settingsPathOverride.c_str(),
+                                   GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
+            if (f == INVALID_HANDLE_VALUE) return false;
+            DWORD w = 0;
+            bool ok = WriteFile(f, text, (DWORD)strlen(text), &w,
+                                nullptr) && w == strlen(text);
+            CloseHandle(f);
+            return ok;
+        };
+        DeleteFileW(g_settingsPathOverride.c_str());
+        g_set = Settings();
+        LoadSettings();  // no file: fresh install
+        bool freshOff = !Settings().recentOn && !g_set.recentOn &&
+                        g_set.recent.empty();
+        AddRecentFile(L"D:\\tmp\\fresh.mkv");
+        freshOff = freshOff && g_set.recent.empty();
+        bool keylessOk = writeTempSettings(
+            "volume=0.5\nrecent1=D:\\tmp\\old.mkv\n");
+        g_set = Settings();
+        LoadSettings();  // key missing: still off, nothing added
+        AddRecentFile(L"D:\\tmp\\new.mkv");
+        keylessOk = keylessOk && !g_set.recentOn &&
+                    g_set.recent.size() == 1 &&
+                    g_set.recent[0] == L"D:\\tmp\\old.mkv";
+        all &= check("recent recording default off, no record (v2.0.58)",
+                     freshOff && keylessOk);
+        bool savedOnOk = writeTempSettings("recentOn=1\n");
+        g_set = Settings();
+        LoadSettings();  // existing saved on: kept, not migrated off
+        AddRecentFile(L"D:\\tmp\\kept.mkv");
+        savedOnOk = savedOnOk && g_set.recentOn &&
+                    g_set.recent.size() == 1 &&
+                    g_set.recent[0] == L"D:\\tmp\\kept.mkv";
+        g_set = Settings();
+        g_set.recentOn = true;  // user turns it on in settings
+        AddRecentFile(L"D:\\tmp\\turned-on.mkv");
+        savedOnOk = savedOnOk && g_set.recent.size() == 1 &&
+                    g_set.recent[0] == L"D:\\tmp\\turned-on.mkv";
+        all &= check("recent saved-on kept, records when on (v2.0.58)",
+                     savedOnOk);
+        DeleteFileW(g_settingsPathOverride.c_str());
+        g_set = Settings();
+    }
     // settings roundtrip on a temp file (user settings untouched)
     {
         g_set.volume = 0.42; g_set.skipSec = 30; g_set.captionOn = false;
@@ -22495,6 +22636,7 @@ static int RunSelfTest(const std::wstring& file) {
         }
         g_set = Settings();
         g_set.resumePos = true;  // 아래 기존 resume 로직 검사용
+        g_set.recentOn = true;   // 기본 꺼짐 (v2.0.58): 기록 로직 검사용
         AddRecentFile(L"D:\\tmp\\a.mkv");
         AddRecentFile(L"D:\\tmp\\b.mkv");
         AddRecentFile(L"D:\\tmp\\a.mkv");
@@ -24341,28 +24483,82 @@ static int RunSelfTest(const std::wstring& file) {
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 560, 420,
                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
             bool settingsOk = false;
+            bool largeOk = false;
+            std::string largeDetail;
             if (audio3 && settingsWin) {
                 DWORD keepPid = g_chromePid.load();
                 bool keepSettings = g_captionSettingsOpen.load();
+                HWND keepSized = g_captionSettingsSized.load();
                 g_chromePid = GetCurrentProcessId();
                 g_captionSettingsOpen = true;
-                GhostAllChromeWindows();
+                g_captionSettingsSized = nullptr;
+                // Explicit open: the 560x420 settings window must
+                // come up large (most of the work area), normal and
+                // editable, while the audio window stays ghost.
+                ApplyChromeWindowMode();
                 auto alphaOf = [](HWND h) {
                     COLORREF key = 0; BYTE a = 255; DWORD f = 0;
                     bool lay = GetLayeredWindowAttributes(h, &key, &a, &f) &&
                                (f & LWA_ALPHA);
                     return lay ? (int)a : -1;
                 };
+                RECT work = CaptionSettingsWorkRect(settingsWin);
+                RECT src{};
+                GetWindowRect(settingsWin, &src);
+                bool openedLarge =
+                    CaptionSettingsRectLargeEnough(src, work) &&
+                    !CaptionSettingsRectLargeEnough(
+                        RECT{80, 80, 640, 500}, RECT{0, 0, 1920, 1040}) &&
+                    CaptionSettingsRectLargeEnough(
+                        RECT{0, 0, 1920, 1040}, RECT{0, 0, 1920, 1040});
                 settingsOk = alphaOf(audio3) == 0 &&
                              alphaOf(settingsWin) != 0 &&
                              FindChromeSettingsWindow() == settingsWin;
+                // A size the user then picks by hand is not fought
+                // by a mode re-apply.
+                ShowWindow(settingsWin, SW_RESTORE);
+                SetWindowPos(settingsWin, nullptr, 60, 60, 700, 500,
+                             SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                ApplyChromeWindowMode();
+                RECT shrunk{};
+                GetWindowRect(settingsWin, &shrunk);
+                bool handSizeKept = shrunk.right - shrunk.left == 700 &&
+                                    shrunk.bottom - shrunk.top == 500;
+                // Tab closes after taking over the window: back to
+                // ghost at the normal ghost size, not a screen-sized
+                // alpha-0 sheet, and the bubble rule is untouched.
+                ShowWindow(settingsWin, SW_MAXIMIZE);
+                SetWindowTextW(settingsWin, L"EasyPlayer 음성");
+                g_captionSettingsOpen = false;
+                g_captionSettingsSized = nullptr;
+                ApplyChromeWindowMode();
+                RECT grc{};
+                GetWindowRect(settingsWin, &grc);
+                bool ghostBack = alphaOf(settingsWin) == 0 &&
+                                 grc.right - grc.left == 560 &&
+                                 grc.bottom - grc.top == 420 &&
+                                 alphaOf(audio3) == 0;
+                largeOk = openedLarge && handSizeKept && ghostBack;
+                char b[224];
+                snprintf(b, sizeof b,
+                         "settings=%ld,%ld %ldx%ld work=%ldx%ld "
+                         "large=%d hand=%d ghostBack=%d alpha=%d",
+                         src.left, src.top, src.right - src.left,
+                         src.bottom - src.top, work.right - work.left,
+                         work.bottom - work.top, openedLarge ? 1 : 0,
+                         handSizeKept ? 1 : 0, ghostBack ? 1 : 0,
+                         alphaOf(settingsWin));
+                largeDetail = b;
                 g_chromePid = keepPid;
                 g_captionSettingsOpen = keepSettings;
+                g_captionSettingsSized = keepSized;
             }
             if (audio3) DestroyWindow(audio3);
             if (settingsWin) DestroyWindow(settingsWin);
             all &= check("settings open: audio ghost, settings normal (v2.0.38)",
                          settingsOk);
+            all &= check("caption settings opens large, ghost on close (v2.0.58)",
+                         largeOk, largeDetail);
         }
     }
     // settings dialog: tab switch keeps values, cancel discards,
