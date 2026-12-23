@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.55";
+static const wchar_t* kAppVersion = L"2.0.56";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -841,7 +841,7 @@ enum BarIcon {
     ICON_FWD, ICON_SPEED, ICON_AUDIO, ICON_CC, ICON_TRANSLATE,
     ICON_PLAYLIST, ICON_SPEAKER, ICON_MUTED, ICON_UPDATE, ICON_FULL,
     ICON_SETTINGS, ICON_REPEAT, ICON_REPEAT_ONE,
-    ICON_SAVE, ICON_TRASH
+    ICON_SAVE, ICON_TRASH, ICON_SUB_PREV, ICON_SUB_NEXT
 };
 struct SvgIconElement {
     int type;           // 0 = path, 1 = rect, 2 = circle
@@ -951,6 +951,12 @@ static const SvgIconElement kLucide_trash[] = {
     {0, "M3 6h18", 0, 0, 0, 0, 0, 0},
     {0, "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kLucide_chevron_left[] = {
+    {0, "m15 18-6-6 6-6", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kLucide_chevron_right[] = {
+    {0, "m9 18 6-6-6-6", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsLucide[] = {
     {"folder-open", kLucide_folder_open, (int)(sizeof(kLucide_folder_open) / sizeof(kLucide_folder_open[0]))},
     {"play", kLucide_play, (int)(sizeof(kLucide_play) / sizeof(kLucide_play[0]))},
@@ -971,6 +977,8 @@ static const SvgIconGlyph kIconsLucide[] = {
     {"repeat-1", kLucide_repeat_1, (int)(sizeof(kLucide_repeat_1) / sizeof(kLucide_repeat_1[0]))},
     {"save", kLucide_save, (int)(sizeof(kLucide_save) / sizeof(kLucide_save[0]))},
     {"trash", kLucide_trash, (int)(sizeof(kLucide_trash) / sizeof(kLucide_trash[0]))},
+    {"chevron-left", kLucide_chevron_left, (int)(sizeof(kLucide_chevron_left) / sizeof(kLucide_chevron_left[0]))},
+    {"chevron-right", kLucide_chevron_right, (int)(sizeof(kLucide_chevron_right) / sizeof(kLucide_chevron_right[0]))},
 };
 static const SvgIconElement kTabler_folder_open[] = {
     {0, "M5 19l2.757 -7.351a1 1 0 0 1 .936 -.649h12.307a1 1 0 0 1 .986 1.164l-.996 5.211a2 2 0 0 1 -1.964 1.625h-14.026a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v2", 0, 0, 0, 0, 0, 0},
@@ -1072,6 +1080,12 @@ static const SvgIconElement kTabler_trash[] = {
     {0, "M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2 -2l1 -12", 0, 0, 0, 0, 0, 0},
     {0, "M9 7v-3a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v3", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kTabler_chevron_left[] = {
+    {0, "M15 6l-6 6l6 6", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kTabler_chevron_right[] = {
+    {0, "M9 6l6 6l-6 6", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsTabler[] = {
     {"folder-open", kTabler_folder_open, (int)(sizeof(kTabler_folder_open) / sizeof(kTabler_folder_open[0]))},
     {"player-play", kTabler_player_play, (int)(sizeof(kTabler_player_play) / sizeof(kTabler_player_play[0]))},
@@ -1092,6 +1106,8 @@ static const SvgIconGlyph kIconsTabler[] = {
     {"repeat-once", kTabler_repeat_once, (int)(sizeof(kTabler_repeat_once) / sizeof(kTabler_repeat_once[0]))},
     {"device-floppy", kTabler_device_floppy, (int)(sizeof(kTabler_device_floppy) / sizeof(kTabler_device_floppy[0]))},
     {"trash", kTabler_trash, (int)(sizeof(kTabler_trash) / sizeof(kTabler_trash[0]))},
+    {"chevron-left", kTabler_chevron_left, (int)(sizeof(kTabler_chevron_left) / sizeof(kTabler_chevron_left[0]))},
+    {"chevron-right", kTabler_chevron_right, (int)(sizeof(kTabler_chevron_right) / sizeof(kTabler_chevron_right[0]))},
 };
 static const SvgIconElement kFluent_folder_open[] = {
     {0, "M3.50014 6.25C3.50014 5.2835 4.28364 4.5 5.25014 4.5H8.12882C8.32773 4.5 8.5185 4.57902 8.65915 4.71967L10.7198 6.78033C10.8605 6.92098 11.0512 7 11.2501 7H16.7501C17.7166 7 18.5001 7.7835 18.5001 8.75C18.5001 8.83602 18.5146 8.91866 18.5413 8.99561L8.71867 8.99561C7.37893 8.99561 6.14095 9.71035 5.47108 10.8706L3.50014 14.2844V6.25ZM2.00036 17.7883C2.02089 19.5656 3.468 21 5.25014 21H11.0001C11.0292 21 11.058 20.9983 11.0862 20.9951H16.2812C17.6209 20.9951 18.8589 20.2804 19.5288 19.1201L22.5596 13.8706C23.7748 11.7657 22.3337 9.14964 19.9567 9.00214C19.9848 8.92334 20.0001 8.83846 20.0001 8.75C20.0001 6.95507 18.5451 5.5 16.7501 5.5H11.5608L9.71981 3.65901C9.29786 3.23705 8.72556 3 8.12882 3H5.25014C3.45522 3 2.00014 4.45507 2.00014 6.25V17.71C1.9999 17.7362 1.99997 17.7623 2.00036 17.7883ZM8.71867 10.4956L19.745 10.4956C21.0921 10.4956 21.9341 11.9539 21.2605 13.1206L18.2297 18.3701C17.8278 19.0663 17.085 19.4951 16.2812 19.4951H5.25485C3.9077 19.4951 3.06573 18.0368 3.7393 16.8701L6.77011 11.6206C7.17204 10.9245 7.91482 10.4956 8.71867 10.4956Z", 0, 0, 0, 0, 0, 0},
@@ -1150,6 +1166,12 @@ static const SvgIconElement kFluent_save[] = {
 static const SvgIconElement kFluent_delete[] = {
     {0, "M10 5H14C14 3.89543 13.1046 3 12 3C10.8954 3 10 3.89543 10 5ZM8.5 5C8.5 3.067 10.067 1.5 12 1.5C13.933 1.5 15.5 3.067 15.5 5H21.25C21.6642 5 22 5.33579 22 5.75C22 6.16421 21.6642 6.5 21.25 6.5H19.9309L18.7589 18.6112C18.5729 20.5334 16.9575 22 15.0263 22H8.97369C7.04254 22 5.42715 20.5334 5.24113 18.6112L4.06908 6.5H2.75C2.33579 6.5 2 6.16421 2 5.75C2 5.33579 2.33579 5 2.75 5H8.5ZM10.5 9.75C10.5 9.33579 10.1642 9 9.75 9C9.33579 9 9 9.33579 9 9.75V17.25C9 17.6642 9.33579 18 9.75 18C10.1642 18 10.5 17.6642 10.5 17.25V9.75ZM14.25 9C14.6642 9 15 9.33579 15 9.75V17.25C15 17.6642 14.6642 18 14.25 18C13.8358 18 13.5 17.6642 13.5 17.25V9.75C13.5 9.33579 13.8358 9 14.25 9ZM6.73416 18.4667C6.84577 19.62 7.815 20.5 8.97369 20.5H15.0263C16.185 20.5 17.1542 19.62 17.2658 18.4667L18.4239 6.5H5.57608L6.73416 18.4667Z", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kFluent_chevron_left[] = {
+    {0, "M15.5303 4.21967C15.8232 4.51256 15.8232 4.98744 15.5303 5.28033L8.81066 12L15.5303 18.7197C15.8232 19.0126 15.8232 19.4874 15.5303 19.7803C15.2374 20.0732 14.7626 20.0732 14.4697 19.7803L7.21967 12.5303C6.92678 12.2374 6.92678 11.7626 7.21967 11.4697L14.4697 4.21967C14.7626 3.92678 15.2374 3.92678 15.5303 4.21967Z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kFluent_chevron_right[] = {
+    {0, "M8.46967 4.21967C8.17678 4.51256 8.17678 4.98744 8.46967 5.28033L15.1893 12L8.46967 18.7197C8.17678 19.0126 8.17678 19.4874 8.46967 19.7803C8.76256 20.0732 9.23744 20.0732 9.53033 19.7803L16.7803 12.5303C17.0732 12.2374 17.0732 11.7626 16.7803 11.4697L9.53033 4.21967C9.23744 3.92678 8.76256 3.92678 8.46967 4.21967Z", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsFluent[] = {
     {"folder_open", kFluent_folder_open, (int)(sizeof(kFluent_folder_open) / sizeof(kFluent_folder_open[0]))},
     {"play", kFluent_play, (int)(sizeof(kFluent_play) / sizeof(kFluent_play[0]))},
@@ -1170,6 +1192,8 @@ static const SvgIconGlyph kIconsFluent[] = {
     {"arrow_repeat_1", kFluent_arrow_repeat_1, (int)(sizeof(kFluent_arrow_repeat_1) / sizeof(kFluent_arrow_repeat_1[0]))},
     {"save", kFluent_save, (int)(sizeof(kFluent_save) / sizeof(kFluent_save[0]))},
     {"delete", kFluent_delete, (int)(sizeof(kFluent_delete) / sizeof(kFluent_delete[0]))},
+    {"chevron_left", kFluent_chevron_left, (int)(sizeof(kFluent_chevron_left) / sizeof(kFluent_chevron_left[0]))},
+    {"chevron_right", kFluent_chevron_right, (int)(sizeof(kFluent_chevron_right) / sizeof(kFluent_chevron_right[0]))},
 };
 static const SvgIconElement kPhosphor_folder_open[] = {
     {0, "M245,110.64A16,16,0,0,0,232,104H216V88a16,16,0,0,0-16-16H130.67L102.94,51.2a16.14,16.14,0,0,0-9.6-3.2H40A16,16,0,0,0,24,64V208h0a8,8,0,0,0,8,8H211.1a8,8,0,0,0,7.59-5.47l28.49-85.47A16.05,16.05,0,0,0,245,110.64ZM93.34,64,123.2,86.4A8,8,0,0,0,128,88h72v16H69.77a16,16,0,0,0-15.18,10.94L40,158.7V64Zm112,136H43.1l26.67-80H232Z", 0, 0, 0, 0, 0, 0},
@@ -1228,6 +1252,12 @@ static const SvgIconElement kPhosphor_floppy_disk[] = {
 static const SvgIconElement kPhosphor_trash[] = {
     {0, "M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z", 0, 0, 0, 0, 0, 0},
 };
+static const SvgIconElement kPhosphor_caret_left[] = {
+    {0, "M165.66,202.34a8,8,0,0,1-11.32,11.32l-80-80a8,8,0,0,1,0-11.32l80-80a8,8,0,0,1,11.32,11.32L91.31,128Z", 0, 0, 0, 0, 0, 0},
+};
+static const SvgIconElement kPhosphor_caret_right[] = {
+    {0, "M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z", 0, 0, 0, 0, 0, 0},
+};
 static const SvgIconGlyph kIconsPhosphor[] = {
     {"folder-open", kPhosphor_folder_open, (int)(sizeof(kPhosphor_folder_open) / sizeof(kPhosphor_folder_open[0]))},
     {"play", kPhosphor_play, (int)(sizeof(kPhosphor_play) / sizeof(kPhosphor_play[0]))},
@@ -1248,6 +1278,8 @@ static const SvgIconGlyph kIconsPhosphor[] = {
     {"repeat-once", kPhosphor_repeat_once, (int)(sizeof(kPhosphor_repeat_once) / sizeof(kPhosphor_repeat_once[0]))},
     {"floppy-disk", kPhosphor_floppy_disk, (int)(sizeof(kPhosphor_floppy_disk) / sizeof(kPhosphor_floppy_disk[0]))},
     {"trash", kPhosphor_trash, (int)(sizeof(kPhosphor_trash) / sizeof(kPhosphor_trash[0]))},
+    {"caret-left", kPhosphor_caret_left, (int)(sizeof(kPhosphor_caret_left) / sizeof(kPhosphor_caret_left[0]))},
+    {"caret-right", kPhosphor_caret_right, (int)(sizeof(kPhosphor_caret_right) / sizeof(kPhosphor_caret_right[0]))},
 };
 
 // Icon set registry: color theme (kThemes) and icon set are
@@ -6941,10 +6973,17 @@ static void DeleteCurrentFileBookmarks() {
     SetStatusNote(L"현재 파일 북마크 " +
                   std::to_wstring(before - v.size()) + L"개 삭제");
 }
+// 앞자막/뒤자막 이동 가능 여부 (v2.0.56): 파일이 있고 내장/외부
+// 자막이 켜져 실제로 선택돼 있을 때만. 메인 바 버튼의 활성/비활성과
+// Shift+←/→가 같은 판정을 쓴다.
+static bool SubtitleNavAvailable() {
+    if (!HasFileState() || !g_set.ccOn) return false;
+    std::string sid = g_mpv.GetString("sid");
+    return !sid.empty() && sid != "no";
+}
 static void SubSeekLine(int dir) {
     if (!HasFileState()) return;
-    if (!g_set.ccOn || g_mpv.GetString("sid") == "no" ||
-        g_mpv.GetString("sid").empty()) {
+    if (!SubtitleNavAvailable()) {
         SetStatusNote(L"내장 자막이 켜져 있을 때만 대사 이동이 됩니다 (CC 버튼)");
         return;
     }
@@ -8690,7 +8729,7 @@ static void SyncTick() {
 enum {
     ID_OPEN = 1001, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
     ID_PLAYLIST, ID_MUTE, ID_UPDATE, ID_FULL, ID_SETTINGS, ID_CAPTION_TOGGLE,
-    ID_REPEAT,
+    ID_REPEAT, ID_SUB_PREV, ID_SUB_NEXT,
     ID_SEEK, ID_VOL, ID_STATUS, ID_TIME, ID_MUSIC,
     ID_MENU_PLAY = 2001, ID_MENU_BACK, ID_MENU_FWD, ID_MENU_PLAYLIST,
     ID_MENU_FULL, ID_MENU_SETTINGS, ID_MENU_CAPTION, ID_MENU_CAPTION_TOGGLE,
@@ -8740,6 +8779,7 @@ static const int kSubDelaySteps[] = {-1000, -500, -100, 0, 100, 500,
 static HWND g_btnPlay = nullptr, g_btnSpeed = nullptr, g_btnCc = nullptr;
 static HWND g_btnMute = nullptr, g_btnUpdate = nullptr, g_btnCaption = nullptr;
 static HWND g_btnRepeat = nullptr;  // 반복 모드 순환 (v2.0.46)
+static HWND g_btnSubPrev = nullptr, g_btnSubNext = nullptr;  // 앞/뒤자막 (v2.0.56)
 static HWND g_seek = nullptr, g_vol = nullptr, g_time = nullptr;
 static HWND g_musicLabel = nullptr;  // 음악 파일명/메타데이터 표시 (영상 영역 하단)
 static HWND g_tooltip = nullptr;
@@ -8922,7 +8962,8 @@ static void ApplyTheme(int index) {
     if (g_main) {
         RedrawWindow(g_main, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
-        int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
+        int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SUB_PREV,
+                     ID_SUB_NEXT, ID_SPEED, ID_AUDIO,
                      ID_CC, ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                      ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS,
                      ID_SEEK, ID_VOL, ID_TIME, ID_MUSIC};
@@ -8948,7 +8989,8 @@ static void ApplyTheme(int index) {
 static void ApplyIconSet(int index);
 static void InvalidateBarButtons() {
     if (!g_main) return;
-    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO,
+    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SUB_PREV,
+                 ID_SUB_NEXT, ID_SPEED, ID_AUDIO,
                  ID_CC, ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                  ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS};
     for (int id : ids) {
@@ -9673,7 +9715,8 @@ static void Layout() {
     bool upd = UpdateButtonVisible();
     int pad = S(12), gap = S(6), btnW = S(38), playW = S(44);
     int muteW = S(34), volW = S(88), midGap = S(16);
-    auto leftW = [&] { return btnW * 3 + playW + gap * 3; };
+    // Left group: open, play, back, fwd, 앞자막, 뒤자막 (v2.0.56).
+    auto leftW = [&] { return btnW * 5 + playW + gap * 5; };
     auto rightW = [&] {
         return btnW * 8 + muteW + volW + gap * 9;
     };
@@ -9697,8 +9740,13 @@ static void Layout() {
         deficit = totalW() - w;
     }
     if (deficit > 0) {
-        // 11-12 btnW buttons + play + mute share the shrink.
-        int per = std::min(S(4), (deficit + 12) / 13);
+        // 13-14 btnW buttons + play + mute share the shrink
+        // (v2.0.56: two subtitle-nav buttons joined the left
+        // group, so the cap rose from 4 to 8 -- at the 660px
+        // narrow width with the update button shown that is
+        // what keeps settings inside instead of clipped).
+        int units = 15 + (upd ? 1 : 0);
+        int per = std::min(S(8), (deficit + units - 1) / units);
         btnW -= per;
         playW -= per;
         muteW -= per;
@@ -9712,6 +9760,8 @@ static void Layout() {
     btn(g_btnPlay, playW);
     btn(GetDlgItem(g_main, ID_BACK), btnW);
     btn(GetDlgItem(g_main, ID_FWD), btnW);
+    btn(g_btnSubPrev, btnW);   // 앞자막으로 이동 (v2.0.56)
+    btn(g_btnSubNext, btnW);   // 뒤자막으로 이동
     g_barDividerX[0] = -1;
     // Update button in the empty middle-left space (hidden
     // when no update; its slot collapses so the no-update bar
@@ -9846,7 +9896,8 @@ static void Layout() {
         SetWindowPos(c, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     };
-    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SPEED, ID_AUDIO, ID_CC,
+    int ids[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SUB_PREV,
+                 ID_SUB_NEXT, ID_SPEED, ID_AUDIO, ID_CC,
                  ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL,
                  ID_SETTINGS, ID_SEEK, ID_VOL, ID_TIME};
     setVis(g_barBg, BarShown());
@@ -19652,6 +19703,15 @@ static void RefreshUi() {
     }
     if (g_btnMute) SetTextIfChanged(g_btnMute, g_set.muted ? L"🔇" : L"🔊");
     {
+        // 앞/뒤자막 버튼 (v2.0.56): 자막이 없거나 꺼져 있으면 회색
+        // 비활성. 상태가 바뀔 때만 EnableWindow (깜빡임 방지);
+        // RefreshUi가 500ms마다 도니 파일 교체/자막 로드도 반영된다.
+        bool nav = SubtitleNavAvailable();
+        for (HWND b : {g_btnSubPrev, g_btnSubNext})
+            if (b && IsWindowEnabled(b) != (nav ? TRUE : FALSE))
+                EnableWindow(b, nav ? TRUE : FALSE);
+    }
+    {
         // Toggle accent colors follow state; repaint the bar only
         // when a toggle actually flipped (was: every 500ms).
         static int lastSig = -1;
@@ -20351,6 +20411,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnPlay = mkBtn(ID_PLAY, L"▶", L"재생/일시정지 (Space)");
         mkBtn(ID_BACK, L"뒤로 스킵", L"뒤로 스킵 (←)");
         mkBtn(ID_FWD, L"앞으로 스킵", L"앞으로 스킵 (→)");
+        // 앞/뒤자막 이동 (v2.0.56, user): Shift+←/→와 같은 동작.
+        // 자막이 없으면 비활성으로 시작하고 RefreshUi가 켜고 끈다.
+        g_btnSubPrev = mkBtn(ID_SUB_PREV, L"앞자막",
+                             L"앞자막으로 이동 (Shift+←)");
+        g_btnSubNext = mkBtn(ID_SUB_NEXT, L"뒤자막",
+                             L"뒤자막으로 이동 (Shift+→)");
+        EnableWindow(g_btnSubPrev, FALSE);
+        EnableWindow(g_btnSubNext, FALSE);
         g_btnSpeed = mkBtn(ID_SPEED, L"1.0x", L"재생 속도", false);
         mkBtn(ID_AUDIO, L"오디오 트랙", L"오디오 트랙");
         g_btnCc = mkBtn(ID_CC, L"CC", L"내장 자막 (CC)", false);
@@ -20419,7 +20487,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH,
                                  L"Segoe UI Symbol");
         // Re-font bar controls (icon buttons keep the icon font).
-        int iconIds[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_AUDIO,
+        int iconIds[] = {ID_OPEN, ID_PLAY, ID_BACK, ID_FWD, ID_SUB_PREV,
+                         ID_SUB_NEXT, ID_AUDIO,
                          ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_UPDATE,
                          ID_FULL, ID_SETTINGS};
         for (int id : iconIds) {
@@ -20683,6 +20752,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case ID_BACK: icon = ICON_BACK; break;
         case ID_FWD: icon = ICON_FWD; break;
+        case ID_SUB_PREV: icon = ICON_SUB_PREV; break;
+        case ID_SUB_NEXT: icon = ICON_SUB_NEXT; break;
         case ID_SPEED: icon = ICON_SPEED; break;
         case ID_AUDIO: icon = ICON_AUDIO; break;
         case ID_CC: icon = ICON_CC; break;
@@ -20854,6 +20925,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_PLAY: TogglePlay(); break;
         case ID_BACK: SeekRel(-g_set.skipSec); break;
         case ID_FWD: SeekRel(g_set.skipSec); break;
+        case ID_SUB_PREV: SubSeekLine(-1); break;
+        case ID_SUB_NEXT: SubSeekLine(1); break;
         case ID_SPEED: ShowButtonMenu(g_btnSpeed, BuildSpeedMenu()); return 0;
         case ID_AUDIO: ShowButtonMenu(GetDlgItem(hwnd, ID_AUDIO), BuildAudioMenu()); return 0;
         case ID_CC: ShowButtonMenu(g_btnCc, BuildSubMenu()); return 0;
@@ -21086,7 +21159,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.55", std::wstring(kAppVersion) == L"2.0.55",
+    all &= check("version is 2.0.56", std::wstring(kAppVersion) == L"2.0.56",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -26470,7 +26543,8 @@ static int RunSelfTest(const std::wstring& file) {
         HWND prevBarBg = g_barBg;
         HWND prevBtns[] = {g_btnPlay, g_btnSpeed, g_btnCc, g_btnMute,
                            g_btnUpdate, g_btnCaption, g_seek, g_vol,
-                           nullptr, g_time, g_musicLabel, g_tooltip};
+                           nullptr, g_time, g_musicLabel, g_tooltip,
+                           g_btnSubPrev, g_btnSubNext};
         int prevDpi = g_dpi;
         bool prevFs = g_fullscreen, prevBar = g_barVisible;
         bool prevMini = g_miniMode, prevMiniBar = g_miniBarShown;
@@ -27113,7 +27187,8 @@ static int RunSelfTest(const std::wstring& file) {
                 HWND barBtns[] = {
                     GetDlgItem(main2, ID_OPEN), g_btnPlay,
                     GetDlgItem(main2, ID_BACK),
-                    GetDlgItem(main2, ID_FWD), g_btnSpeed,
+                    GetDlgItem(main2, ID_FWD), g_btnSubPrev,
+                    g_btnSubNext, g_btnSpeed,
                     GetDlgItem(main2, ID_AUDIO), g_btnCc,
                     GetDlgItem(main2, ID_PLAYLIST), g_btnRepeat,
                     g_btnMute, g_vol, g_btnCaption,
@@ -27171,7 +27246,7 @@ static int RunSelfTest(const std::wstring& file) {
                     RECT updR = rectOf(g_btnUpdate);
                     RECT setR = rectOf(
                         GetDlgItem(main2, ID_SETTINGS));
-                    RECT fwdR = rectOf(GetDlgItem(main2, ID_FWD));
+                    RECT fwdR = rectOf(g_btnSubNext);
                     RECT speedR = rectOf(g_btnSpeed);
                     bool vis = g_btnUpdate &&
                         (GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) &
@@ -27209,16 +27284,18 @@ static int RunSelfTest(const std::wstring& file) {
                                 unmoved = false;
                         }
                     } else if (wantClient == 720) {
-                        int keepIdx[] = {0, 1, 2, 3, 11, 12, 13};
-                        for (int i : keepIdx) {
-                            RECT r = rectOf(barBtns[i]);
-                            if (r.left != before[i].left ||
-                                r.right != before[i].right)
-                                unmoved = false;
-                        }
+                        // v2.0.56: two subtitle-nav buttons joined
+                        // the left group, so at 720 with the
+                        // update button the bar compresses
+                        // (button widths) instead of clipping:
+                        // the left group start and the settings
+                        // right edge stay anchored.
+                        if (rectOf(barBtns[0]).left != before[0].left)
+                            unmoved = false;
                     }
-                    bool setSame = setR.left == setBefore.left &&
-                                   setR.right == setBefore.right;
+                    bool setSame = setR.right == setBefore.right &&
+                                   (wantClient < 1000 ||
+                                    setR.left == setBefore.left);
                     {
                         std::lock_guard<std::mutex> lk(g_updateMutex);
                         g_update.state = "";
@@ -27276,6 +27353,164 @@ static int RunSelfTest(const std::wstring& file) {
                 all &= check("update button in empty space, "
                              "settings never clipped (v2.0.55)",
                              updOk, updDetail);
+            }
+            // Subtitle prev/next buttons (v2.0.56, user:
+            // "자막 이동 버튼 생성해줘, 자막이 없으면 비활성화" /
+            // "앞자막 뒤자막으로 이동하는거지"): disabled with
+            // no file / CC off, enabled once a subtitle is
+            // loaded, and clicking actually seeks to the
+            // prev/next cue start. Glyphs ink in all 4 sets.
+            {
+                bool navOk = g_btnSubPrev && g_btnSubNext;
+                std::string navDetail;
+                auto nnote = [&](const char* what, bool ok) {
+                    navOk = navOk && ok;
+                    navDetail += what;
+                    navDetail += ok ? "=1 " : "=0 ";
+                };
+                bool prevCc = g_set.ccOn;
+                bool prevPaused = g_mpv.GetFlag("pause", false);
+                bool savedHas;
+                std::wstring savedFile;
+                {
+                    std::lock_guard<std::mutex> lk(g_st.mu);
+                    savedHas = g_st.hasFile;
+                    savedFile = g_st.file;
+                    g_st.hasFile = false;
+                }
+                RefreshUi();
+                nnote("noFileDisabled",
+                      !IsWindowEnabled(g_btnSubPrev) &&
+                          !IsWindowEnabled(g_btnSubNext));
+                {
+                    std::lock_guard<std::mutex> lk(g_st.mu);
+                    g_st.hasFile = savedHas;
+                    g_st.file = savedFile;
+                }
+                g_set.ccOn = false;
+                RefreshUi();
+                nnote("ccOffDisabled",
+                      !IsWindowEnabled(g_btnSubPrev) &&
+                          !IsWindowEnabled(g_btnSubNext));
+                // External SRT, cues every 2s.
+                std::wstring srtNav =
+                    L"D:\\tmp\\easyplayer_selftest_nav.srt";
+                {
+                    HANDLE f = CreateFileW(
+                        srtNav.c_str(), GENERIC_WRITE, 0, nullptr,
+                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+                    std::string body;
+                    for (int i = 0; i < 30; i++) {
+                        char cue[128];
+                        snprintf(cue, sizeof cue,
+                                 "%d\n00:%02d:%02d,000 --> "
+                                 "00:%02d:%02d,500\nnav cue %d\n\n",
+                                 i + 1, (i * 2) / 60, (i * 2) % 60,
+                                 (i * 2 + 1) / 60, (i * 2 + 1) % 60,
+                                 i);
+                        body += cue;
+                    }
+                    DWORD wr = 0;
+                    if (f != INVALID_HANDLE_VALUE) {
+                        WriteFile(f, body.data(),
+                                  (DWORD)body.size(), &wr,
+                                  nullptr);
+                        CloseHandle(f);
+                    }
+                }
+                g_set.ccOn = true;
+                g_mpv.Cmd({"sub-add", WideToUtf8(srtNav),
+                           "select"});
+                g_externalSubAdded = true;
+                g_mpv.SetProp("pause", "yes");
+                SeekTo(2.2);
+                for (int i = 0; i < 25; i++) {
+                    Sleep(200);
+                    RefreshUi();
+                    if (IsWindowEnabled(g_btnSubNext) &&
+                        std::fabs(g_mpv.GetDouble("time-pos", 0) -
+                                  2.2) < 0.6)
+                        break;
+                }
+                nnote("subLoadedEnabled",
+                      IsWindowEnabled(g_btnSubPrev) &&
+                          IsWindowEnabled(g_btnSubNext));
+                double pos0 = g_mpv.GetDouble("time-pos", 0);
+                SendMessageW(main2, WM_COMMAND, ID_SUB_NEXT, 0);
+                double posNext = pos0;
+                for (int i = 0; i < 25; i++) {
+                    Sleep(200);
+                    posNext = g_mpv.GetDouble("time-pos", 0);
+                    if (posNext > 3.4) break;
+                }
+                nnote("nextSeeks", posNext > 3.4 && posNext < 5.4);
+                SendMessageW(main2, WM_COMMAND, ID_SUB_PREV, 0);
+                double posPrev = posNext;
+                for (int i = 0; i < 25; i++) {
+                    Sleep(200);
+                    posPrev = g_mpv.GetDouble("time-pos", 0);
+                    if (posPrev < posNext - 0.8) break;
+                }
+                nnote("prevSeeks",
+                      posPrev < posNext - 0.8 && posPrev > 0.4);
+                char nb[128];
+                snprintf(nb, sizeof nb,
+                         "pos0=%.2f next=%.2f prev=%.2f ",
+                         pos0, posNext, posPrev);
+                navDetail += nb;
+                // Glyph ink in every icon set.
+                {
+                    const int W = 38, H = 36;
+                    BITMAPINFO bi{};
+                    bi.bmiHeader.biSize =
+                        sizeof(BITMAPINFOHEADER);
+                    bi.bmiHeader.biWidth = W;
+                    bi.bmiHeader.biHeight = -H;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    void* bits = nullptr;
+                    HDC dc = CreateCompatibleDC(nullptr);
+                    HBITMAP bmp = CreateDIBSection(
+                        dc, &bi, DIB_RGB_COLORS, &bits, nullptr,
+                        0);
+                    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+                    int savedSet = g_iconSetIndex;
+                    bool glyphOk = true;
+                    for (int set = 0; set < kIconSetCount;
+                         set++) {
+                        g_iconSetIndex = set;
+                        for (BarIcon ic :
+                             {ICON_SUB_PREV, ICON_SUB_NEXT}) {
+                            RECT r{0, 0, W, H};
+                            HBRUSH bg = CreateSolidBrush(
+                                RGB(0, 0, 0));
+                            FillRect(dc, &r, bg);
+                            DeleteObject(bg);
+                            DrawBarIcon(dc, r, ic,
+                                        RGB(255, 255, 255), 96,
+                                        RGB(0, 0, 0));
+                            int ink = 0;
+                            unsigned char* px =
+                                (unsigned char*)bits;
+                            for (int i = 0; i < W * H; i++)
+                                if (px[i * 4] > 40) ink++;
+                            if (ink < 10) glyphOk = false;
+                        }
+                    }
+                    g_iconSetIndex = savedSet;
+                    SelectObject(dc, oldBmp);
+                    DeleteObject(bmp);
+                    DeleteDC(dc);
+                    nnote("glyphs4sets", glyphOk);
+                }
+                g_set.ccOn = prevCc;
+                if (!prevPaused) g_mpv.SetProp("pause", "no");
+                DeleteFileW(srtNav.c_str());
+                RefreshUi();
+                all &= check("subtitle prev/next buttons, "
+                             "disabled without subs (v2.0.56)",
+                             navOk, navDetail);
             }
             // File tags (v2.0.51): CP949 ID3 (encoding byte 0)
             // reads as Korean, mojibake from mpv/ffmpeg repairs,
@@ -27562,6 +27797,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_seek = prevBtns[6]; g_vol = prevBtns[7];
         g_time = prevBtns[9];
         g_musicLabel = prevBtns[10]; g_tooltip = prevBtns[11];
+        g_btnSubPrev = prevBtns[12]; g_btnSubNext = prevBtns[13];
         g_dpi = prevDpi;
         g_fullscreen = prevFs;
         g_barVisible = prevBar;
