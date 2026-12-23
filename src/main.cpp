@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.54";
+static const wchar_t* kAppVersion = L"2.0.55";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -9657,48 +9657,90 @@ static void Layout() {
     if (g_seek) mv(g_seek, S(12), S(2), std::max(S(50), w - S(164)), S(28));
     if (g_time) mv(g_time, w - S(144), S(6), S(132), S(20));
     const int by = S(34), bh = S(36);
-    int x = S(12);
-    auto btn = [&](HWND c, int cw) {
-        mv(c, x, by, S(cw), bh);
-        x += S(cw) + S(6);
+    // v2.0.55 (user: "업데이트 버튼이 기존 버튼을 밀어내서
+    // 설정버튼이 짤리자나 왼쪽에 빈공간 많은데"): the update
+    // button used to join the right group, widening it by 44px;
+    // in the 720px music window the group's start was clamped
+    // and the settings button fell off the right edge. Now the
+    // update button sits in the empty space right after the
+    // left group, the right group keeps its width and stays
+    // anchored to the right edge (settings always fully
+    // inside), and no existing button moves when it appears.
+    // Only when the window is too narrow for everything does
+    // the bar compress -- middle gap, then the volume slider,
+    // then button gaps, then button widths -- instead of
+    // pushing anything out of the window.
+    bool upd = UpdateButtonVisible();
+    int pad = S(12), gap = S(6), btnW = S(38), playW = S(44);
+    int muteW = S(34), volW = S(88), midGap = S(16);
+    auto leftW = [&] { return btnW * 3 + playW + gap * 3; };
+    auto rightW = [&] {
+        return btnW * 8 + muteW + volW + gap * 9;
     };
-    btn(GetDlgItem(g_main, ID_OPEN), 38);
-    btn(g_btnPlay, 44);
-    btn(GetDlgItem(g_main, ID_BACK), 38);
-    btn(GetDlgItem(g_main, ID_FWD), 38);
+    auto totalW = [&] {
+        return pad + leftW() + (upd ? gap + btnW : 0) + midGap +
+               rightW() + pad;
+    };
+    int deficit = totalW() - w;
+    if (deficit > 0) {
+        int cut = std::min(deficit, S(8));
+        midGap -= cut;
+        deficit -= cut;
+    }
+    if (deficit > 0) {
+        int cut = std::min(deficit, S(32));
+        volW -= cut;
+        deficit -= cut;
+    }
+    if (deficit > 0) {
+        gap = S(4);
+        deficit = totalW() - w;
+    }
+    if (deficit > 0) {
+        // 11-12 btnW buttons + play + mute share the shrink.
+        int per = std::min(S(4), (deficit + 12) / 13);
+        btnW -= per;
+        playW -= per;
+        muteW -= per;
+    }
+    int x = pad;
+    auto btn = [&](HWND c, int cw) {
+        mv(c, x, by, cw, bh);
+        x += cw + gap;
+    };
+    btn(GetDlgItem(g_main, ID_OPEN), btnW);
+    btn(g_btnPlay, playW);
+    btn(GetDlgItem(g_main, ID_BACK), btnW);
+    btn(GetDlgItem(g_main, ID_FWD), btnW);
     g_barDividerX[0] = -1;
+    // Update button in the empty middle-left space (hidden
+    // when no update; its slot collapses so the no-update bar
+    // is exactly the old layout).
+    if (g_btnUpdate) mv(g_btnUpdate, x, by, btnW, bh);
     // right group, anchored to the right edge:
     // speed, audio, CC (embedded subs), playlist, repeat, mute,
-    // volume(88px),
-    // update?, chrome caption toggle, fullscreen, settings.
+    // volume(88px), chrome caption toggle, fullscreen, settings.
     // v2.0.39 (user: remove the state text on menu buttons): every
     // button is icon-only at the same 38px width; on/off and the
     // speed value live in the accent color + tooltip, not in text
     // drawn on the button.
-    bool upd = UpdateButtonVisible();
-    int rightW = S(38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 38 + 6 + 34 + 6 + 88 + 6 +
-                   (upd ? 38 + 6 : 0) + 38 + 6 + 38 + 6 + 38);
-    int rx = std::max(x + S(16), w - S(12) - rightW);
+    int rx = w - pad - rightW();
     auto rbtn = [&](HWND c, int cw) {
-        mv(c, rx, by, S(cw), bh);
-        rx += S(cw) + S(6);
+        mv(c, rx, by, cw, bh);
+        rx += cw + gap;
     };
-    rbtn(g_btnSpeed, 38);
-    rbtn(GetDlgItem(g_main, ID_AUDIO), 38);
-    rbtn(g_btnCc, 38);
-    rbtn(GetDlgItem(g_main, ID_PLAYLIST), 38);
-    rbtn(g_btnRepeat, 38);  // 반복없음/전체/한개 순환 (v2.0.46)
-    g_barDividerX[1] = rx - S(3);
-    rbtn(g_btnMute, 34);
-    if (g_vol) mv(g_vol, rx, by + S(4), S(88), S(28));
-    rx += S(88) + S(6);
-    if (g_btnUpdate) {
-        mv(g_btnUpdate, rx, by, S(38), bh);
-        if (upd) rx += S(38) + S(6);
-    }
-    rbtn(g_btnCaption, 38);
-    rbtn(GetDlgItem(g_main, ID_FULL), 38);
-    rbtn(GetDlgItem(g_main, ID_SETTINGS), 38);
+    rbtn(g_btnSpeed, btnW);
+    rbtn(GetDlgItem(g_main, ID_AUDIO), btnW);
+    rbtn(g_btnCc, btnW);
+    rbtn(GetDlgItem(g_main, ID_PLAYLIST), btnW);
+    rbtn(g_btnRepeat, btnW);  // 반복없음/전체/한개 순환 (v2.0.46)
+    g_barDividerX[1] = rx - gap / 2;
+    rbtn(g_btnMute, muteW);
+    if (g_vol) mv(g_vol, rx, by + S(4), volW, S(28));
+    rx += volW + gap;
+    rbtn(g_btnCaption, btnW);
+    rbtn(GetDlgItem(g_main, ID_FULL), btnW);
+    rbtn(GetDlgItem(g_main, ID_SETTINGS), btnW);
     if (g_musicLabel)
         moves.push_back({g_musicLabel, S(40),
                          std::max(0, (videoH - S(52)) / 2),
@@ -21044,7 +21086,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.54", std::wstring(kAppVersion) == L"2.0.54",
+    all &= check("version is 2.0.55", std::wstring(kAppVersion) == L"2.0.55",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -27043,6 +27085,197 @@ static int RunSelfTest(const std::wstring& file) {
                 all &= check("main window wheel uniform "
                              "(v2.0.51)",
                              wheelOk, wheelDetail);
+            }
+            // Update-button placement (v2.0.55, user:
+            // "업데이트 버튼이 기존 버튼을 밀어내서 설정버튼이
+            // 짤리자나 왼쪽에 빈공간 많은데"): the update
+            // button appears in the empty space after the left
+            // group; existing buttons do not move and the
+            // settings button stays fully inside at wide,
+            // music (720 client) and narrow widths, with no
+            // overlaps. Without an update the layout is the
+            // old one exactly.
+            {
+                std::string prevUpdState;
+                {
+                    std::lock_guard<std::mutex> lk(g_updateMutex);
+                    prevUpdState = g_update.state;
+                    g_update.state = "";
+                }
+                RECT prevRect{};
+                GetWindowRect(main2, &prevRect);
+                RECT prevClient{};
+                GetClientRect(main2, &prevClient);
+                int frameW = (prevRect.right - prevRect.left) -
+                             (int)prevClient.right;
+                int frameH = (prevRect.bottom - prevRect.top) -
+                             (int)prevClient.bottom;
+                HWND barBtns[] = {
+                    GetDlgItem(main2, ID_OPEN), g_btnPlay,
+                    GetDlgItem(main2, ID_BACK),
+                    GetDlgItem(main2, ID_FWD), g_btnSpeed,
+                    GetDlgItem(main2, ID_AUDIO), g_btnCc,
+                    GetDlgItem(main2, ID_PLAYLIST), g_btnRepeat,
+                    g_btnMute, g_vol, g_btnCaption,
+                    GetDlgItem(main2, ID_FULL),
+                    GetDlgItem(main2, ID_SETTINGS)};
+                auto rectOf = [&](HWND c) {
+                    RECT r{};
+                    GetWindowRect(c, &r);
+                    MapWindowPoints(HWND_DESKTOP, main2,
+                                    (POINT*)&r, 2);
+                    return r;
+                };
+                bool updOk = true;
+                std::string updDetail;
+                // Music min-track (676) instead of the video
+                // 900 minimum, so narrow widths really resize.
+                bool prevMusicWin = g_musicWinActive;
+                g_musicWinActive = true;
+                Layout();  // apply cleared update state
+                for (int wantClient : {1000, 720, 676, 660}) {
+                    int cw = DpiScale(wantClient, g_dpi);
+                    SetWindowPos(main2, nullptr, 50, 50,
+                                 cw + frameW,
+                                 DpiScale(400, g_dpi) + frameH,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    // Correct once for the real frame so the
+                    // client width is the one named.
+                    RECT cc0{};
+                    GetClientRect(main2, &cc0);
+                    if ((int)cc0.right != cw) {
+                        RECT wr0{};
+                        GetWindowRect(main2, &wr0);
+                        SetWindowPos(
+                            main2, nullptr, 50, 50,
+                            (wr0.right - wr0.left) +
+                                (cw - (int)cc0.right),
+                            wr0.bottom - wr0.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                    Layout();
+                    RECT client{};
+                    GetClientRect(main2, &client);
+                    std::vector<RECT> before;
+                    for (HWND c : barBtns) before.push_back(rectOf(c));
+                    RECT setBefore = before.back();
+                    bool hiddenBefore =
+                        g_btnUpdate &&
+                        !(GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) &
+                          WS_VISIBLE);
+                    {
+                        std::lock_guard<std::mutex> lk(g_updateMutex);
+                        g_update.state = "available";
+                    }
+                    Layout();
+                    RECT updR = rectOf(g_btnUpdate);
+                    RECT setR = rectOf(
+                        GetDlgItem(main2, ID_SETTINGS));
+                    RECT fwdR = rectOf(GetDlgItem(main2, ID_FWD));
+                    RECT speedR = rectOf(g_btnSpeed);
+                    bool vis = g_btnUpdate &&
+                        (GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) &
+                         WS_VISIBLE);
+                    bool inside =
+                        setR.right <= client.right &&
+                        setR.left >= 0 && updR.left >= 0 &&
+                        updR.right <= client.right;
+                    bool inEmpty = updR.left >= fwdR.right &&
+                                   updR.right <= speedR.left;
+                    // No overlaps among visible bar controls.
+                    std::vector<RECT> allR;
+                    for (HWND c : barBtns) allR.push_back(rectOf(c));
+                    allR.push_back(updR);
+                    bool noOverlap = true;
+                    for (size_t i = 0; i < allR.size(); i++)
+                        for (size_t j = i + 1; j < allR.size(); j++) {
+                            RECT in{};
+                            if (IntersectRect(&in, &allR[i],
+                                              &allR[j]) &&
+                                in.right - in.left > 0 &&
+                                in.bottom - in.top > 0)
+                                noOverlap = false;
+                        }
+                    // Wide: nothing else moves at all. Music
+                    // 720: left group + caption/full/settings
+                    // (right of the volume slider) unmoved;
+                    // only the slider may compress.
+                    bool unmoved = true;
+                    if (wantClient >= 1000) {
+                        for (size_t i = 0; i < before.size(); i++) {
+                            RECT r = rectOf(barBtns[i]);
+                            if (r.left != before[i].left ||
+                                r.right != before[i].right)
+                                unmoved = false;
+                        }
+                    } else if (wantClient == 720) {
+                        int keepIdx[] = {0, 1, 2, 3, 11, 12, 13};
+                        for (int i : keepIdx) {
+                            RECT r = rectOf(barBtns[i]);
+                            if (r.left != before[i].left ||
+                                r.right != before[i].right)
+                                unmoved = false;
+                        }
+                    }
+                    bool setSame = setR.left == setBefore.left &&
+                                   setR.right == setBefore.right;
+                    {
+                        std::lock_guard<std::mutex> lk(g_updateMutex);
+                        g_update.state = "";
+                    }
+                    Layout();
+                    bool restored = true;
+                    for (size_t i = 0; i < before.size(); i++) {
+                        RECT r = rectOf(barBtns[i]);
+                        if (r.left != before[i].left ||
+                            r.right != before[i].right)
+                            restored = false;
+                    }
+                    bool hiddenAfter =
+                        g_btnUpdate &&
+                        !(GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) &
+                          WS_VISIBLE);
+                    bool widthOk =
+                        std::abs((int)client.right - cw) <=
+                        DpiScale(20, g_dpi);
+                    // At 660 compression differs with/without
+                    // the update button, so settings may move
+                    // there; it must still stay fully inside.
+                    bool ok = widthOk && hiddenBefore && vis && inside &&
+                              inEmpty && noOverlap && unmoved &&
+                              (wantClient < 720 || setSame) &&
+                              restored && hiddenAfter;
+                    updOk = updOk && ok;
+                    char ub[256];
+                    snprintf(ub, sizeof ub,
+                             "w=%d client=%ld upd=%ld..%ld "
+                             "set=%ld..%ld inside=%d empty=%d "
+                             "overlap=%d unmoved=%d restored=%d "
+                             "hid=%d/%d vis=%d setSame=%d width=%d; ",
+                             wantClient, client.right, updR.left,
+                             updR.right, setR.left, setR.right,
+                             inside ? 1 : 0, inEmpty ? 1 : 0,
+                             noOverlap ? 0 : 1, unmoved ? 1 : 0,
+                             restored ? 1 : 0,
+                             hiddenBefore ? 1 : 0,
+                             hiddenAfter ? 1 : 0, vis ? 1 : 0,
+                             setSame ? 1 : 0, widthOk ? 1 : 0);
+                    updDetail += ub;
+                }
+                g_musicWinActive = prevMusicWin;
+                SetWindowPos(main2, nullptr, prevRect.left,
+                             prevRect.top,
+                             prevRect.right - prevRect.left,
+                             prevRect.bottom - prevRect.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                {
+                    std::lock_guard<std::mutex> lk(g_updateMutex);
+                    g_update.state = prevUpdState;
+                }
+                Layout();
+                all &= check("update button in empty space, "
+                             "settings never clipped (v2.0.55)",
+                             updOk, updDetail);
             }
             // File tags (v2.0.51): CP949 ID3 (encoding byte 0)
             // reads as Korean, mojibake from mpv/ffmpeg repairs,
