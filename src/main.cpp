@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.53";
+static const wchar_t* kAppVersion = L"2.0.54";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5331,19 +5331,27 @@ static void RefreshRegisteredApplication() {
                        L"\\App Paths\\EasyPlayer.exe");
     }
 }
-// Current checked state of one extension in the registry
-// (legacy audio-under-Video entries count as checked for audio).
-static bool AssocExtCheckedNow(const wchar_t* ext, const wchar_t* progId) {
-    return IsAssocDefault(ext, progId) || IsAssocRegistered(ext, progId) ||
-           (progId == kAudioProgId &&
-            (IsAssocDefault(ext, kVideoProgId) ||
-             IsAssocRegistered(ext, kVideoProgId)));
+// Current checked state of one extension (v2.0.54, user:
+// "연결파일 부분은 이전 세팅 기억하고 있는거 아니야? 컴퓨터에서
+// 현재 설정 확인하고 보여주는거 아니자나?"). A check means
+// Windows really opens the extension with EasyPlayer right now:
+// UserChoice ProgId is ours and its Hash verifies. Mere
+// registration (OpenWithProgids / Capabilities, i.e. appearing
+// in the "연결 프로그램" list) does NOT count -- the old code
+// OR-ed IsAssocRegistered in, so after the user picked another
+// default in Windows settings the box stayed checked from the
+// leftover registration, and check+apply then did nothing
+// because the extension already counted as "checked".
+// Legacy audio-under-Video defaults still count for audio.
+static bool AssocExtDefaultNow(const wchar_t* ext, const wchar_t* progId) {
+    return IsAssocDefault(ext, progId) ||
+           (progId == kAudioProgId && IsAssocDefault(ext, kVideoProgId));
 }
 static void ReadAssocState(bool* videoChecked, bool* audioChecked) {
     for (int i = 0; i < kVideoExtCount; i++)
-        videoChecked[i] = AssocExtCheckedNow(kVideoExts[i], kVideoProgId);
+        videoChecked[i] = AssocExtDefaultNow(kVideoExts[i], kVideoProgId);
     for (int i = 0; i < kAudioExtCount; i++)
-        audioChecked[i] = AssocExtCheckedNow(kAudioExts[i], kAudioProgId);
+        audioChecked[i] = AssocExtDefaultNow(kAudioExts[i], kAudioProgId);
 }
 // Shell association-change notifications sent by the settings
 // apply path (selftest instrumentation, v2.0.53). Every
@@ -5406,7 +5414,8 @@ static void RegisterAssocCapabilities(const bool* videoChecked,
 // lose only EasyPlayer's own entries. Returns how many checked.
 static int ApplyAssocCategory(const wchar_t* const* exts, int count,
                               const bool* checked, const wchar_t* progId,
-                              const wchar_t* friendly) {
+                              const wchar_t* friendly,
+                              const bool* base = nullptr) {
     int registered = 0;
     for (int i = 0; i < count; i++) if (checked[i]) registered++;
     // Only extensions whose state actually changes are written
@@ -5417,7 +5426,23 @@ static int ApplyAssocCategory(const wchar_t* const* exts, int count,
     int changed = 0;
     bool progIdWritten = false;
     for (int i = 0; i < count; i++) {
-        if (checked[i] == AssocExtCheckedNow(exts[i], progId)) continue;
+        if (base) {
+            // Settings 확인/적용 (v2.0.54): only extensions the
+            // user actually toggled in the dialog are written.
+            // Untouched ones keep whatever Windows currently has,
+            // even if it changed outside while the dialog was
+            // open -- applying must never revert an external
+            // change the user did not touch here.
+            if (checked[i] == base[i]) continue;
+            if (checked[i] == AssocExtDefaultNow(exts[i], progId))
+                continue;  // already the desired default state
+        } else if (!checked[i] &&
+                   !AssocExtDefaultNow(exts[i], progId) &&
+                   !IsAssocRegistered(exts[i], progId) &&
+                   !(progId == kAudioProgId &&
+                     IsAssocRegistered(exts[i], kVideoProgId))) {
+            continue;  // unregister: nothing of ours to remove
+        }
         changed++;
         if (checked[i] && !progIdWritten) {
             progIdWritten = true;
@@ -5519,9 +5544,11 @@ static bool ApplyFileAssocSelection(const bool* videoChecked,
     g_shellAssocNotifyCount++;
     if (g_assocApplyDryRun) return true;  // selftest: count only
     int v = ApplyAssocCategory(kVideoExts, kVideoExtCount, videoChecked,
-                               kVideoProgId, L"EasyPlayer 동영상");
+                               kVideoProgId, L"EasyPlayer 동영상",
+                               baseVideo);
     int a = ApplyAssocCategory(kAudioExts, kAudioExtCount, audioChecked,
-                               kAudioProgId, L"EasyPlayer 음악");
+                               kAudioProgId, L"EasyPlayer 음악",
+                               baseAudio);
     if (v + a == 0)
         RegDeleteTreeW(HKEY_CURRENT_USER,
                        L"Software\\Classes\\Applications\\EasyPlayer.exe");
@@ -17626,9 +17653,19 @@ static Settings g_setControlBase;
 static bool g_setAssocBaseV[18] = {};
 static bool g_setAssocBaseA[10] = {};
 static bool g_setAssocBaseValid = false;
+// Whether the user toggled association checkboxes since the
+// baseline was captured (v2.0.54). An untouched category is
+// re-read from the registry every time its tab is shown, so a
+// default changed outside (Explorer / Windows settings) shows
+// up as-is; an edited category keeps the user's selection.
+static bool g_setAssocEditedV = false;
+static bool g_setAssocEditedA = false;
+static bool g_setApplyBaseReady = false;
 static void CaptureAssocBaseline() {
     ReadAssocState(g_setAssocBaseV, g_setAssocBaseA);
     g_setAssocBaseValid = true;
+    g_setAssocEditedV = false;
+    g_setAssocEditedA = false;
 }
 struct SetCtls {
     HWND startMode = nullptr, recentOn = nullptr, recentInfo = nullptr;
@@ -17780,10 +17817,34 @@ static void DrawSettingsTabItem(HDC dc, const RECT& rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 static void CreateSettingsTab(HWND hwnd, int tab);  // fwd (below)
+static void UpdateApplyButtonState();               // fwd (below)
+// Re-read one association category from the registry (v2.0.54):
+// the checkbox shows the computer's current default, not a
+// remembered registration. Skipped while the user has pending
+// toggles in that category, so their selection is not clobbered.
+static void RefreshAssocCategory(int cat) {
+    if (cat == 0 ? g_setAssocEditedV : g_setAssocEditedA) return;
+    const wchar_t* const* exts = cat == 0 ? kVideoExts : kAudioExts;
+    int count = cat == 0 ? kVideoExtCount : kAudioExtCount;
+    const wchar_t* progId = cat == 0 ? kVideoProgId : kAudioProgId;
+    bool* base = cat == 0 ? g_setAssocBaseV : g_setAssocBaseA;
+    HWND* boxes = cat == 0 ? g_ctl.assocVideo : g_ctl.assocAudio;
+    for (int i = 0; i < count; i++) {
+        base[i] = AssocExtDefaultNow(exts[i], progId);
+        if (boxes[i])
+            SendMessageW(boxes[i], BM_SETCHECK,
+                         base[i] ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    g_setAssocBaseValid = true;
+}
 static void ShowSettingsTab(int tab) {
     g_setCurrentTab = tab;
     if (g_settingsWnd && IsWindow(g_settingsWnd))
         CreateSettingsTab(g_settingsWnd, tab);  // lazy (v2.0.40)
+    if (tab == 6 || tab == 7) {
+        RefreshAssocCategory(tab - 6);
+        if (g_setApplyBaseReady) UpdateApplyButtonState();
+    }
     for (auto& c : g_setTabControls) {
         bool want = c.second == tab;
         bool shown =
@@ -17947,14 +18008,14 @@ static void CollectSettingsDraft(Settings& d, bool* videoChecked,
                 ? CtlChecked(g_ctl.assocVideo[i])
                 : (g_setAssocBaseValid
                        ? g_setAssocBaseV[i]
-                       : AssocExtCheckedNow(kVideoExts[i], kVideoProgId));
+                       : AssocExtDefaultNow(kVideoExts[i], kVideoProgId));
     for (int i = 0; i < kAudioExtCount; i++)
         audioChecked[i] =
             g_ctl.assocAudio[i]
                 ? CtlChecked(g_ctl.assocAudio[i])
                 : (g_setAssocBaseValid
                        ? g_setAssocBaseA[i]
-                       : AssocExtCheckedNow(kAudioExts[i], kAudioProgId));
+                       : AssocExtDefaultNow(kAudioExts[i], kAudioProgId));
 }
 // 확인: apply the collected draft everywhere it takes effect.
 static void ApplySettingsDraft(const Settings& draft,
@@ -18733,14 +18794,17 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             group(tab);
             int y = 44;
             note(tab, cat == 0
-                ? L"체크하고 확인/적용을 누른 확장자는 EasyPlayer가 "
-                  L"기본 프로그램으로 연결됩니다 (Windows 11 방식: "
-                  L"Capabilities 등록 + UserChoice 해시). 체크를 풀고 "
-                  L"확인/적용하면 연결이 해제됩니다."
-                : L"체크하고 확인/적용을 누른 확장자는 EasyPlayer가 "
-                  L"기본 프로그램으로 연결됩니다 (Windows 11 방식: "
-                  L"Capabilities 등록 + UserChoice 해시). 음악 파일은 "
-                  L"재생 화면에 파일명과 곡 정보가 표시됩니다.", y, 56);
+                ? L"체크 표시는 지금 컴퓨터에서 EasyPlayer가 기본 "
+                  L"프로그램인 확장자입니다 (탭을 열 때마다 현재 "
+                  L"설정을 다시 읽습니다). 체크하고 확인/적용하면 "
+                  L"기본 프로그램이 되고, 체크를 풀고 확인/적용하면 "
+                  L"기본 프로그램에서 해제됩니다."
+                : L"체크 표시는 지금 컴퓨터에서 EasyPlayer가 기본 "
+                  L"프로그램인 확장자입니다 (탭을 열 때마다 현재 "
+                  L"설정을 다시 읽습니다). 체크하고 확인/적용하면 "
+                  L"기본 프로그램이 되고, 체크를 풀고 확인/적용하면 "
+                  L"기본 프로그램에서 해제됩니다. 음악 파일은 재생 "
+                  L"화면에 파일명과 곡 정보가 표시됩니다.", y, 56);
             y += 64;
             button(tab, L"전체 선택", IX, y, 130,
                    cat == 0 ? SID_ASSOC_VIDEO_ALL : SID_ASSOC_AUDIO_ALL);
@@ -18757,13 +18821,13 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                             IX + col * 176, y + row * 32, 166, 24,
                             (cat == 0 ? SID_ASSOC_VIDEO_BASE
                                       : SID_ASSOC_AUDIO_BASE) + i);
-                // Baseline state captured when the dialog opened
-                // (legacy audio-under-Video entries count as
-                // registered there). Building the tab later must
-                // not by itself look like a change (v2.0.53).
+                // Baseline = actual current default state, read
+                // at dialog open and re-read on every tab visit
+                // while untouched (v2.0.54). Building the tab
+                // later must not by itself look like a change.
                 bool on = g_setAssocBaseValid
                     ? (cat == 0 ? g_setAssocBaseV[i] : g_setAssocBaseA[i])
-                    : AssocExtCheckedNow(exts[i], progId);
+                    : AssocExtDefaultNow(exts[i], progId);
                 SendMessageW(c, BM_SETCHECK,
                              on ? BST_CHECKED : BST_UNCHECKED, 0);
                 if (cat == 0) g_ctl.assocVideo[i] = c;
@@ -18923,6 +18987,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             tMark = now;
         };
         g_settingsWnd = hwnd;
+        g_setApplyBaseReady = false;
         g_setDraft = g_set;
         InitHotkeyDraft();  // 단축키 tab draft (v2.0.28)
         g_clearRecentPending = false;
@@ -19032,6 +19097,8 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         UpdateSliderLabels();
         ShowSettingsTab(g_setCurrentTab);
         SnapshotSettingsControlBase();  // clean state (v2.0.53)
+        g_setApplyBaseReady = true;
+        UpdateApplyButtonState();
         SetTimer(hwnd, 1, 500, nullptr);
         RefreshSettingsUpdate();
         mark("finish_show_refresh");
@@ -19181,9 +19248,17 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                             ? g_ctl.assocVideo : g_ctl.assocAudio;
             int count = (arr == g_ctl.assocVideo) ? kVideoExtCount
                                                   : kAudioExtCount;
+            if (arr == g_ctl.assocVideo) g_setAssocEditedV = true;
+            else g_setAssocEditedA = true;
             for (int i = 0; i < count; i++)
                 SendMessageW(arr[i], BM_SETCHECK,
                              on ? BST_CHECKED : BST_UNCHECKED, 0);
+        } else if (id >= SID_ASSOC_VIDEO_BASE &&
+                   id < SID_ASSOC_VIDEO_BASE + kVideoExtCount) {
+            g_setAssocEditedV = true;
+        } else if (id >= SID_ASSOC_AUDIO_BASE &&
+                   id < SID_ASSOC_AUDIO_BASE + kAudioExtCount) {
+            g_setAssocEditedA = true;
         } else if (id == SID_SUB_TRANSLATE) {
             // Action button: use the source language shown now and save
             // it, then translate with this dialog as the modal owner.
@@ -19323,12 +19398,13 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             // extensions checked right now are written first so
             // the app shows up there; defaults (UserChoice) are
             // only changed by 확인/적용 or by the user on that page.
+            Settings draft;
             bool videoChecked[18] = {};
             bool audioChecked[10] = {};
-            for (int i = 0; i < kVideoExtCount; i++)
-                videoChecked[i] = CtlChecked(g_ctl.assocVideo[i]);
-            for (int i = 0; i < kAudioExtCount; i++)
-                audioChecked[i] = CtlChecked(g_ctl.assocAudio[i]);
+            // Collect (not raw CtlChecked): the other category's
+            // tab may never have been built, and its extensions
+            // must not lose their Capabilities entries here.
+            CollectSettingsDraft(draft, videoChecked, audioChecked);
             RegisterAssocCapabilities(videoChecked, audioChecked);
             HINSTANCE r = ShellExecuteW(
                 hwnd, L"open",
@@ -19393,6 +19469,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_settingsWnd = nullptr;
         g_setApplyBtn = nullptr;
         g_setAssocBaseValid = false;
+        g_setApplyBaseReady = false;
         g_setTabList = nullptr;
         g_setTabControls.clear();
         for (bool& c : g_setTabCreated) c = false;
@@ -20967,7 +21044,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.53", std::wstring(kAppVersion) == L"2.0.53",
+    all &= check("version is 2.0.54", std::wstring(kAppVersion) == L"2.0.54",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -22228,8 +22305,22 @@ static int RunSelfTest(const std::wstring& file) {
                               L".eptestvideo", capVal) &&
                           capVal == L"EasyPlayer.Test" &&
                           keyExists(L"Software\\RegisteredApplications");
+        // v2.0.54: another program becomes the default outside
+        // (registration remains). The check must read unchecked
+        // (actual default, not remembered registration), and
+        // checking + applying must reclaim the default.
+        SetUserChoice(L".eptestvideo", L"EasyPlayer.OtherTest");
+        bool externalUnchecked =
+            IsAssocRegistered(L".eptestvideo", L"EasyPlayer.Test") &&
+            !AssocExtDefaultNow(L".eptestvideo", L"EasyPlayer.Test");
+        bool baseOff[] = {false, false};
+        ApplyAssocCategory(exts, 2, on, L"EasyPlayer.Test",
+                           L"EasyPlayer 테스트", baseOff);
+        bool reclaimed = IsAssocDefault(L".eptestvideo",
+                                        L"EasyPlayer.Test");
+        bool baseOn[] = {true, true};
         ApplyAssocCategory(exts, 2, off, L"EasyPlayer.Test",
-                           L"EasyPlayer 테스트");
+                           L"EasyPlayer 테스트", baseOn);
         std::wstring capValAfter;
         bool removed = !IsAssocRegistered(L".eptestvideo",
                                           L"EasyPlayer.Test") &&
@@ -22258,9 +22349,12 @@ static int RunSelfTest(const std::wstring& file) {
             RegDeleteTreeW(HKEY_CURRENT_USER,
                            L"Software\\Classes\\Applications\\EasyPlayer.exe");
         all &= check("file assoc Win11 default register/unregister (temp ext)",
-                     registered && removed &&
-                     readUserChoice() == userChoiceBefore,
-                     "userChoice=" + WideToUtf8(userChoiceBefore));
+                     registered && externalUnchecked && reclaimed &&
+                     removed && readUserChoice() == userChoiceBefore,
+                     "userChoice=" + WideToUtf8(userChoiceBefore) +
+                         " externalUnchecked=" +
+                         (externalUnchecked ? "1" : "0") +
+                         " reclaimed=" + (reclaimed ? "1" : "0"));
     }
 
     // subtitle menu expansion units (v2.0.13): delay-baked save,
@@ -24413,24 +24507,56 @@ static int RunSelfTest(const std::wstring& file) {
             for (int i = 0; i < kAudioExtCount; i++)
                 registryUntouched &= afterA[i] == curA[i];
         }
+        // v2.0.54: association tab re-reads the current default
+        // on every visit while untouched (stale baseline here
+        // simulates a default changed outside the dialog), and
+        // keeps the user's pending selection once edited.
+        bool assocRefresh = false, assocEditedKept = false;
+        dlg = CreateSettingsWindow(nullptr, 6, true);
+        if (dlg && g_ctl.assocVideo[0] && g_setApplyBtn) {
+            bool actual = AssocExtDefaultNow(kVideoExts[0],
+                                             kVideoProgId);
+            g_setAssocBaseV[0] = !actual;  // stale/external change
+            SendMessageW(g_ctl.assocVideo[0], BM_SETCHECK,
+                         !actual ? BST_CHECKED : BST_UNCHECKED, 0);
+            ShowSettingsTab(1);
+            ShowSettingsTab(6);  // revisit: re-read registry
+            assocRefresh = g_setAssocBaseV[0] == actual &&
+                           CtlChecked(g_ctl.assocVideo[0]) == actual &&
+                           !IsWindowEnabled(g_setApplyBtn);
+            // Edit it, then leave and return: selection kept.
+            SendMessageW(g_ctl.assocVideo[0], BM_SETCHECK,
+                         actual ? BST_UNCHECKED : BST_CHECKED, 0);
+            SendMessageW(dlg, WM_COMMAND, SID_ASSOC_VIDEO_BASE + 0,
+                         (LPARAM)g_ctl.assocVideo[0]);
+            ShowSettingsTab(1);
+            ShowSettingsTab(6);
+            assocEditedKept =
+                CtlChecked(g_ctl.assocVideo[0]) == !actual &&
+                IsWindowEnabled(g_setApplyBtn) != FALSE;
+            SendMessageW(dlg, WM_COMMAND, SID_CANCEL, 0);
+        }
         char db2[256];
         snprintf(db2, sizeof db2,
                  "open=%d change=%d revert=%d apply=%d otherTabNotify0=%d "
                  "okNotify0=%d assocOpen=%d assocToggle=%d assocRevert=%d "
-                 "assocChange1=%d assocSame0=%d regSame=%d",
+                 "assocChange1=%d assocSame0=%d regSame=%d "
+                 "assocRefresh=%d assocEditedKept=%d",
                  openDisabled ? 1 : 0, changeEnabled ? 1 : 0,
                  revertDisabled ? 1 : 0, applyDisabled ? 1 : 0,
                  otherTabNoNotify ? 1 : 0, okNoNotify ? 1 : 0,
                  assocOpenDisabled ? 1 : 0, assocToggleEnabled ? 1 : 0,
                  assocRevertDisabled ? 1 : 0, assocChangeOne ? 1 : 0,
-                 assocSameZero ? 1 : 0, registryUntouched ? 1 : 0);
+                 assocSameZero ? 1 : 0, registryUntouched ? 1 : 0,
+                 assocRefresh ? 1 : 0, assocEditedKept ? 1 : 0);
         all &= check("settings apply button dirty state + no shell "
                      "notify for other tabs (v2.0.53)",
                      openDisabled && changeEnabled && revertDisabled &&
                          applyDisabled && otherTabNoNotify && okNoNotify &&
                          assocOpenDisabled && assocToggleEnabled &&
                          assocRevertDisabled && assocChangeOne &&
-                         assocSameZero && registryUntouched,
+                         assocSameZero && registryUntouched &&
+                         assocRefresh && assocEditedKept,
                      db2);
         g_set = Settings();
         SaveSettings();
