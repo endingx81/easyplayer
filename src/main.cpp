@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.56";
+static const wchar_t* kAppVersion = L"2.0.57";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -1822,6 +1822,27 @@ static std::wstring SettingsPath() {
     return g_settingsPathOverride.empty() ? AppDataDir() + L"\\settings.ini"
                                           : g_settingsPathOverride;
 }
+// Write via a temp file + replace so a crash/power loss mid-save
+// cannot truncate the only copy (settings/playlist state are
+// saved on almost every action, v2.0.57 review).
+static bool WriteFileAtomic(const std::wstring& path,
+                            const std::string& data) {
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &w,
+                        nullptr) && w == data.size();
+    CloseHandle(f);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
 static void LoadSettings() {
     HANDLE f = CreateFileW(SettingsPath().c_str(), GENERIC_READ, FILE_SHARE_READ,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2113,13 +2134,7 @@ static void SaveSettings() {
         s += p + "Path=" + WideToUtf8(g_set.bookmarks[i].path) + "\n";
         num((p + "Time").c_str(), g_set.bookmarks[i].pos);
     }
-    HANDLE f = CreateFileW(SettingsPath().c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        DWORD w = 0;
-        WriteFile(f, s.data(), (DWORD)s.size(), &w, nullptr);
-        CloseHandle(f);
-    }
+    WriteFileAtomic(SettingsPath(), s);
 }
 
 // Caption/translate language choices. captionCode is Chrome's
@@ -2475,15 +2490,16 @@ static std::vector<PlNode> PrunePlaylistNodes(
         }
         kept.push_back(n);
     }
-    // A folder survives only if a file follows before its subtree
-    // ends; scan backwards tracking the shallowest file depth seen.
+    // A folder survives only if the next surviving node is deeper
+    // (inside its subtree). Tracking "any following file depth"
+    // kept an emptied folder alive whenever a sibling folder after
+    // it still had files, leaving an undeletable ghost row that
+    // was saved to the playlist state (v2.0.57 review).
     std::vector<PlNode> out;
-    int fileDepth = -1;  // depth of nearest following file, -1 none
     for (size_t i = kept.size(); i-- > 0;) {
         if (!kept[i].isFolder) {
-            fileDepth = kept[i].depth;
             out.push_back(kept[i]);
-        } else if (fileDepth > kept[i].depth) {
+        } else if (!out.empty() && out.back().depth > kept[i].depth) {
             out.push_back(kept[i]);
         }
     }
@@ -2904,7 +2920,10 @@ static void HandleConn(SOCKET s) {
     } else if (route == "/open" && method == "POST") {
         // Single instance: a second launch forwards its files here.
         auto* files = new std::vector<std::wstring>(JsonStringArray(body));
-        if (g_main && !files->empty()) {
+        if (g_main) {
+            // Empty = second launch with no file: bring the window
+            // front only. It used to fall into the selftest branch
+            // and wipe the playing playlist (v2.0.57 review).
             PostMessageW(g_main, WM_APP_OPEN_FILES, 0, (LPARAM)files);
         } else {
             // selftest: record directly
@@ -4050,6 +4069,11 @@ static void StartCaptionBubbleGuard() {
     if (g_bubbleGuardStarted.exchange(true)) return;
     std::thread([]() {
         while (g_running) {
+            // Captions off all session: no Chrome, no bubble, and
+            // no 150ms whole-desktop window enumeration forever
+            // (v2.0.57 review). Once launched, the guard runs as
+            // before even if Chrome later dies.
+            if (!g_chromeLaunched.load()) { Sleep(150); continue; }
             ApplyCaptionBubbleVisibility(false);
             // Any duplicate/reset audio window is re-ghosted within
             // 150ms, so a Chrome window can never sit visible.
@@ -6064,6 +6088,18 @@ static std::vector<AudioDevice> ListAudioDevices() {
 // fallback state is visible instead of silently showing another
 // device as selected.
 static std::vector<AudioDevice> ListAudioDevicesForUi() {
+    // Enumeration measured ~5ms (mpv node + COM default-endpoint
+    // query) and dominated context-menu build time; menus/settings
+    // reopening within 3s reuse the list. ApplyAudioDevice (the
+    // hot-plug path) always enumerates fresh (v2.0.57 review).
+    static std::vector<AudioDevice> cache;
+    static long long cacheMs = -100000;
+    static std::string cacheKey;
+    std::string key = g_set.audioDevice + "|" +
+                      WideToUtf8(g_set.audioDeviceLabel);
+    if (!cache.empty() && key == cacheKey &&
+        NowMs() - cacheMs < 3000)
+        return cache;
     std::vector<AudioDevice> list = ListAudioDevices();
     if (g_set.audioDevice != "auto") {
         bool present = false;
@@ -6079,6 +6115,9 @@ static std::vector<AudioDevice> ListAudioDevicesForUi() {
             list.push_back(d);
         }
     }
+    cache = list;
+    cacheMs = NowMs();
+    cacheKey = key;
     return list;
 }
 static std::string g_appliedAudioDevice;  // effective mpv value
@@ -6088,6 +6127,12 @@ static bool g_audioFallbackNoted = false;
 // device is missing and playback fell back to the system default.
 static bool ApplyAudioDevice() {
     if (!g_mpv.h) return g_set.audioDevice == "auto";
+    // System-default already in effect: enumerating every device
+    // (mpv node + COM endpoint query) on each file load / delay
+    // keypress buys nothing (v2.0.57 review).
+    if (g_set.audioDevice == "auto" &&
+        g_appliedAudioDevice == "auto" && !g_audioDeviceMissing)
+        return true;
     std::vector<AudioDevice> list = ListAudioDevices();
     bool present = g_set.audioDevice == "auto";
     for (auto& d : list)
@@ -6138,6 +6183,14 @@ static void SelectAudioDevice(const AudioDevice& d) {
 static std::wstring FindSameNameSubtitle(const std::wstring& mediaPath) {
     static const wchar_t* exts[] = {L".srt", L".vtt", L".ass", L".ssa", L".smi"};
     std::wstring dir = DirName(mediaPath);
+    // Exact stem.smi/.srt outscore every suffix variant (102/101
+    // vs 92 max), so when one exists the whole-folder scan below
+    // can only confirm it. Big folders paid a full directory scan
+    // with per-entry allocations on every track change (v2.0.57).
+    for (const wchar_t* e : {L".smi", L".srt"}) {
+        std::wstring cand = dir + L"\\" + StemName(mediaPath) + e;
+        if (FileExists(cand)) return cand;
+    }
     std::wstring stem = LowerW(StemName(mediaPath));
     std::wstring pattern = dir + L"\\*";
     WIN32_FIND_DATAW fd;
@@ -6180,7 +6233,9 @@ static std::wstring FindSameNameSubtitle(const std::wstring& mediaPath) {
     return best;
 }
 
+static long long g_tracksRefreshMs = -100000;
 static void RefreshTracks() {
+    g_tracksRefreshMs = NowMs();
     g_tracks.clear();
     int count = atoi(g_mpv.GetString("track-list/count").c_str());
     for (int i = 0; i < count; i++) {
@@ -6205,6 +6260,13 @@ static void RefreshTracks() {
             g_st.audioFfIndex = t.ffIndex;
         }
     }
+}
+// Menu builders asked for the track list up to three times per
+// right-click (video/subtitle/secondary submenus), each re-reading
+// 9 mpv string properties per track. Within one menu build the
+// list cannot change, so reuse a just-refreshed list (v2.0.57).
+static void RefreshTracksForMenu() {
+    if (NowMs() - g_tracksRefreshMs > 250) RefreshTracks();
 }
 static std::wstring TrackLabel(const Track& t) {
     std::wstring label = L"#" + std::to_wstring(t.id);
@@ -6998,7 +7060,13 @@ static int SetSubDelayMs(int ms) {
     g_set.subDelayMs =
         std::clamp(ms, -kSubDelayLimitMs, kSubDelayLimitMs);
     SaveSettings();
-    ApplyMpvSettings();
+    // Only sub-delay changed; re-applying every mpv setting (incl.
+    // audio-device enumeration) per Z/X press was waste (v2.0.57).
+    if (g_mpv.h) {
+        char b[64];
+        snprintf(b, sizeof b, "%.3f", g_set.subDelayMs / 1000.0);
+        g_mpv.SetProp("sub-delay", b);
+    }
     return g_set.subDelayMs;
 }
 static void AdjustSubDelay(int deltaMs) {
@@ -7010,7 +7078,11 @@ static void AdjustSubDelay(int deltaMs) {
 static void AdjustAudioDelay(int deltaMs) {
     g_set.audioDelayMs = std::clamp(g_set.audioDelayMs + deltaMs, -2000, 2000);
     SaveSettings();
-    ApplyMpvSettings();
+    if (g_mpv.h) {
+        char b[64];
+        snprintf(b, sizeof b, "%.3f", g_set.audioDelayMs / 1000.0);
+        g_mpv.SetProp("audio-delay", b);
+    }
     // Chrome offset only applies on load/seek, so resync at the
     // current position right away.
     if (HasFileState()) SeekTo(g_mpv.GetDouble("time-pos", 0));
@@ -8623,6 +8695,15 @@ static void SyncTick() {
             g_pendingChromeStartPos = -1;
             g_lastCorrectionMs = now;
         } else if (now - g_pendingStartMs > 12000) {
+            // Chrome never started (no audio track / page did not
+            // attach): still honor the resume/bookmark start
+            // position instead of restarting from 0 (v2.0.57).
+            double startPos = g_pendingChromeStartPos.load();
+            if (startPos > 0) {
+                char b[64];
+                snprintf(b, sizeof b, "%.3f", startPos);
+                g_mpv.Cmd({"seek", b, "absolute"});
+            }
             g_mpv.SetProp("pause", "no");
             g_pendingStart = false;
             g_pendingChromeStartPos = -1;
@@ -10424,7 +10505,22 @@ static std::wstring FfmpegPath() {
     return FileExists(p) ? p : std::wstring(L"ffmpeg.exe");
 }
 static std::wstring QuoteArg(const std::wstring& a) {
-    return L"\"" + a + L"\"";
+    // Windows command-line quoting: escape embedded quotes and
+    // double backslash runs before a quote / at the end. Tag
+    // values and URLs can contain quotes; wrapping alone let them
+    // split the ffmpeg command line (v2.0.57 review).
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t ch : a) {
+        if (ch == L'\\') { backslashes++; continue; }
+        if (ch == L'"') out.append(backslashes * 2 + 1, L'\\');
+        else out.append(backslashes, L'\\');
+        backslashes = 0;
+        out += ch;
+    }
+    out.append(backslashes * 2, L'\\');
+    out += L'"';
+    return out;
 }
 // Run ffmpeg hidden, wait (with timeout), return exit code or -1.
 // stderrText optionally receives captured stderr (stream listing).
@@ -13856,6 +13952,7 @@ struct SubEditUi {
     HFONT font = nullptr;
     int current = -1;
     bool saved = false;
+    int fileGen = -1;  // g_fileGen when the editor opened (v2.0.57)
     bool delayBaked = false;
     long long savedDelayMs = 0;
     std::wstring savedPath;
@@ -14131,6 +14228,10 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
         // Modeless editor (v2.0.18): apply a saved subtitle here,
         // where the old modal loop used to do it after closing.
         bool saved = ui && ui->saved;
+        // File changed while the editor was open: the save stands,
+        // but applying the old file's subtitle to the new video
+        // (and resetting its delay) must not happen (v2.0.57).
+        bool sameFile = ui && ui->fileGen == g_fileGen;
         std::wstring savedPath = saved ? ui->savedPath : L"";
         bool delayBaked = saved && ui->delayBaked;
         long long savedDelayMs = saved ? ui->savedDelayMs : 0;
@@ -14138,8 +14239,10 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
         if (ui && ui->font) DeleteObject(ui->font);
         g_subEditUi = nullptr;
         g_subEditUiPtr.reset();
-        if (saved) {
+        if (saved && sameFile) {
             ApplySavedSubtitle(savedPath, delayBaked);
+            TellSubtitleSaved(g_main, savedPath, savedDelayMs, cueCount);
+        } else if (saved) {
             TellSubtitleSaved(g_main, savedPath, savedDelayMs, cueCount);
         }
         return 0;
@@ -14179,6 +14282,7 @@ static void OpenSubtitleEditor(HWND owner) {
     auto uiPtr = std::make_shared<SubEditUi>();
     SubEditUi& ui = *uiPtr;
     ui.cues = cues;
+    ui.fileGen = g_fileGen;
     ui.sourcePath = sourcePath;
     ui.mediaPath = mediaPath;
     ui.langHint = langHint;
@@ -14931,7 +15035,7 @@ static HMENU BuildSpeedMenu() {
     return m;
 }
 static HMENU BuildAudioMenu() {
-    RefreshTracks();
+    RefreshTracksForMenu();
     HMENU m = CreatePopupMenu();
     int idx = 0;
     for (auto& t : g_tracks) {
@@ -15023,7 +15127,7 @@ static void AppendSubtitleTools(HMENU m) {
 }
 // CC button menu (main bar): embedded subtitle on/off + tracks + file.
 static HMENU BuildSubMenu() {
-    RefreshTracks();
+    RefreshTracksForMenu();
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_set.ccOn ? MF_CHECKED : 0),
                 ID_MENU_CC_TOGGLE, L"내장 자막 켜기");
@@ -15458,7 +15562,7 @@ static HMENU BuildVideoMenu() {
         AppendMenuW(ws, MF_STRING, ID_MENU_WINSIZE_FIT, L"화면에 맞춤");
         AppendMenuW(m, MF_POPUP, (UINT_PTR)ws, L"창 크기");
     }
-    RefreshTracks();
+    RefreshTracksForMenu();
     bool hasVideo = false;
     for (auto& t : g_tracks) if (t.type == "video") hasVideo = true;
     {
@@ -15534,7 +15638,7 @@ static HMENU BuildSoundMenu() {
     return m;
 }
 static HMENU BuildSubTrackMenu() {
-    RefreshTracks();
+    RefreshTracksForMenu();
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (!g_set.ccOn ? MF_CHECKED : 0),
                 ID_MENU_SUB_OFF, L"끄기");
@@ -15583,7 +15687,7 @@ static HMENU BuildCaptionMenu() {
                 ID_MENU_SUB_NEXT, L"다음 대사\tShift+→");
     {
         // 이중 자막: 보조 트랙을 주 자막과 함께 표시 (mpv secondary-sid)
-        RefreshTracks();
+        RefreshTracksForMenu();
         HMENU sec = CreatePopupMenu();
         std::string curSec = g_mpv.GetString("secondary-sid");
         AppendMenuW(sec, MF_STRING |
@@ -16085,7 +16189,8 @@ static void PlaylistDurationWorker() {
         // Repaint on the UI thread; the window is only hidden (not
         // destroyed) while the player runs, and IsWindow guards exit.
         if (g_playlistWnd && IsWindow(g_playlistWnd))
-            PostMessageW(g_playlistWnd, WM_APP_PLAYLIST_DUR, 0, 0);
+            PostMessageW(g_playlistWnd, WM_APP_PLAYLIST_DUR, 0,
+                         (LPARAM)new std::wstring(path));
     }
 }
 // Queue every not-yet-probed playlist file for background probing.
@@ -16326,17 +16431,16 @@ static void SavePlaylistState() {
         s += n.isFolder ? "D " : "F ";
         s += std::to_string(n.depth) + " " + WideToUtf8(n.path) + "\n";
     }
-    HANDLE h = CreateFileW(PlaylistStatePath().c_str(), GENERIC_WRITE,
-                           0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, s.data(), (DWORD)s.size(), &w, nullptr);
-    CloseHandle(h);
+    WriteFileAtomic(PlaylistStatePath(), s);
 }
 static void RefreshPlaylistUiSel(int selIndex, int selNode) {
     if (!PlaylistNodesConsistent()) RebuildPlaylistNodesFlat();
     g_plVisible = VisiblePlaylistNodes(g_plNodes);
+    // Persist order/index even when the list window was never
+    // opened this session; the save used to sit after the
+    // no-list early return, so restart restored a stale list
+    // (v2.0.57 review).
+    SavePlaylistState();
     if (!g_playlistList) return;
     // Row signature: label + folder file count per visible row.
     std::vector<std::wstring> sig;
@@ -16411,7 +16515,6 @@ static void RefreshPlaylistUiSel(int selIndex, int selNode) {
     }
     g_plLastPlayFile = g_playIndex;
     g_playlistRefreshing = false;
-    SavePlaylistState();  // order survives restart (v2.0.48)
     QueuePlaylistDurations();  // no-op while the list is hidden
 }
 static void RefreshPlaylistUi(int selIndex) {
@@ -16741,12 +16844,11 @@ static PlaylistMove ComputePlaylistMove(
     // Prune folders left with no file under them (same rule as
     // PrunePlaylistNodes, keeping the moved/playing flags).
     std::vector<Item> kept;
-    int fileDepth = -1;
     for (size_t i = all.size(); i-- > 0;) {
         if (!all[i].node.isFolder) {
-            fileDepth = all[i].node.depth;
             kept.push_back(all[i]);
-        } else if (fileDepth > all[i].node.depth) {
+        } else if (!kept.empty() &&
+                   kept.back().node.depth > all[i].node.depth) {
             kept.push_back(all[i]);
         }
     }
@@ -17511,11 +17613,22 @@ static LRESULT CALLBACK PlaylistProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         break;
-    case WM_APP_PLAYLIST_DUR:
-        // A background probe landed; repaint the rows (times fill in
-        // progressively). No LB rebuild, so selection/scroll stay put.
-        if (g_playlistList) InvalidateRect(g_playlistList, nullptr, FALSE);
+    case WM_APP_PLAYLIST_DUR: {
+        // A background probe landed; repaint only that file's row
+        // (1000 probes used to invalidate the whole list 1000
+        // times, v2.0.57 review). No LB rebuild, so
+        // selection/scroll stay put.
+        auto* probed = (std::wstring*)lp;
+        if (g_playlistList && probed) {
+            for (size_t i = 0; i < g_playlist.size(); i++)
+                if (g_playlist[i] == *probed) {
+                    InvalidatePlaylistFileRows((int)i);
+                    break;
+                }
+        }
+        delete probed;
         return 0;
+    }
     case WM_GETMINMAXINFO: {
         // Keep the name + time column usable when shrunk by hand.
         auto* mmi = (MINMAXINFO*)lp;
@@ -18149,6 +18262,24 @@ static void ApplySettingsDraft(const Settings& draft,
     KEEP_LIVE(subBackOn);
     KEEP_LIVE(subBackColor);
     KEEP_LIVE(subBackOpacity);
+    // Menu-changeable fields missing here were reverted to the
+    // open-time snapshot by 확인 (v2.0.57 review).
+    KEEP_LIVE(aspectMode);
+    KEEP_LIVE(rotation);
+    KEEP_LIVE(brightness);
+    KEEP_LIVE(contrast);
+    KEEP_LIVE(saturation);
+    KEEP_LIVE(gamma);
+    KEEP_LIVE(toneMapping);
+    KEEP_LIVE(eqPreset);
+    KEEP_LIVE(channelMix);
+    KEEP_LIVE(audioDelayMs);
+    KEEP_LIVE(loudnorm);
+    KEEP_LIVE(subAutoLoad);
+    KEEP_LIVE(subFontSize);
+    KEEP_LIVE(subPos);
+    KEEP_LIVE(subColor);
+    KEEP_LIVE(mouseGesture);
 #undef KEEP_LIVE
     if (d.captionOn != old.captionOn) d.captionPrevOn = d.captionOn;
     d.lastFile = old.lastFile;
@@ -18545,13 +18676,22 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 g_setDraft.skipSec == 5 ? 0 : (g_setDraft.skipSec == 30 ? 2 : 1), SID_SKIP);
             y += 40;
             std::vector<const wchar_t*> rates;
-            int rateSel = 2;
+            int rateSel = -1;
             static wchar_t rateLabels[8][16];
             for (int i = 0; i < kRateCount; i++) {
                 swprintf(rateLabels[i], 16, L"%.2gx", kRates[i]);
                 rates.push_back(rateLabels[i]);
                 if (std::fabs(g_setDraft.defaultRate - kRates[i]) < 0.001)
                     rateSel = i;
+            }
+            if (rateSel < 0) {
+                // Fine rate from [/] keys (e.g. 1.30x) is not in the
+                // combo list; show it as its own entry instead of
+                // silently resetting to 1.0x on 확인 (v2.0.57).
+                swprintf(rateLabels[kRateCount], 16, L"%.2gx",
+                         g_setDraft.defaultRate);
+                rates.push_back(rateLabels[kRateCount]);
+                rateSel = kRateCount;
             }
             g_ctl.rate = combo(1, L"기본 배속:", y, rates, rateSel, SID_RATE);
             y += 40;
@@ -18798,7 +18938,7 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 g_setDraft.captionStartMode, SID_CAPTION_START_MODE);
             y += 34;
             std::vector<const wchar_t*> langs;
-            int capSel = 0, trSel = 0;
+            int capSel = -1, trSel = -1;
             for (int i = 0; i < kLangCount; i++) {
                 langs.push_back(kLangOptions[i].label);
                 if (g_setDraft.captionLang == kLangOptions[i].captionCode)
@@ -18806,10 +18946,25 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
                 if (g_setDraft.translateLang == kLangOptions[i].targetCode)
                     trSel = i;
             }
-            g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, langs, capSel,
+            // A language adopted from the Chrome profile may not be
+            // in the list; keep it as a custom entry rather than
+            // resetting to Korean on 확인 (v2.0.57).
+            static std::wstring capCustom, trCustom;
+            std::vector<const wchar_t*> capLangs = langs, trLangs = langs;
+            if (capSel < 0) {
+                capCustom = Utf8ToWide(g_setDraft.captionLang);
+                capLangs.push_back(capCustom.c_str());
+                capSel = kLangCount;
+            }
+            if (trSel < 0) {
+                trCustom = Utf8ToWide(g_setDraft.translateLang);
+                trLangs.push_back(trCustom.c_str());
+                trSel = kLangCount;
+            }
+            g_ctl.captionLang = combo(5, L"크롬 자막 말하는 언어:", y, capLangs, capSel,
                                       SID_CAPTION_LANG);
             y += 30;
-            g_ctl.translateLang = combo(5, L"크롬 자막 번역 대상:", y, langs,
+            g_ctl.translateLang = combo(5, L"크롬 자막 번역 대상:", y, trLangs,
                                         trSel, SID_TRANSLATE_LANG);
             y += 30;
             g_setCaption = button(5, L"크롬 자막 설정 열기", IX, y, 220,
@@ -20832,6 +20987,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* files = (std::vector<std::wstring>*)lp;
         if (files && !files->empty()) {
             LoadFiles(*files);  // brings the window front (v2.0.49)
+        } else {
+            BringMainToFront();  // relaunch with no file (v2.0.57)
         }
         delete files;
         return 0;
@@ -21143,6 +21300,8 @@ static std::string HttpRequest(const std::string& req, size_t maxRead, bool read
     return out;
 }
 
+static bool IsExactSwitchArg(int argc, LPWSTR* argv,
+                             const wchar_t* name);
 static int RunSelfTest(const std::wstring& file) {
     g_selfTest = true;
     // All settings writes during the test go to a temp file.
@@ -21159,7 +21318,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.56", std::wstring(kAppVersion) == L"2.0.56",
+    all &= check("version is 2.0.57", std::wstring(kAppVersion) == L"2.0.57",
                  WideToUtf8(kAppVersion));
     // settings roundtrip on a temp file (user settings untouched)
     {
@@ -27810,6 +27969,65 @@ static int RunSelfTest(const std::wstring& file) {
                      "immediately (v2.0.32)",
                      resizeOk, resizeDetail);
     }
+    // v2.0.57 review fixes: exact installer switches, QuoteArg
+    // escaping, empty-folder pruning, playlist state without the
+    // list window, atomic settings save.
+    {
+        wchar_t a0[] = L"EasyPlayer.exe";
+        wchar_t aReg[] = L"--register";
+        wchar_t aFile[] = L"D:\\movie--register.mp4";
+        wchar_t aUnreg[] = L"--unregister";
+        LPWSTR argvReg[] = {a0, aReg};
+        LPWSTR argvFile[] = {a0, aFile};
+        LPWSTR argvUnreg[] = {a0, aUnreg};
+        bool argOk =
+            IsExactSwitchArg(2, argvReg, L"--register") &&
+            !IsExactSwitchArg(2, argvFile, L"--register") &&
+            IsExactSwitchArg(2, argvUnreg, L"--unregister") &&
+            !IsExactSwitchArg(2, argvUnreg, L"--register") &&
+            !IsExactSwitchArg(3, argvReg, L"--register");
+        bool quoteOk =
+            QuoteArg(L"plain") == L"\"plain\"" &&
+            QuoteArg(L"a\"b") == L"\"a\\\"b\"" &&
+            QuoteArg(L"C:\\dir\\") == L"\"C:\\dir\\\\\"" &&
+            QuoteArg(L"x\" -y evil") == L"\"x\\\" -y evil\"";
+        // Folder A emptied, sibling B keeps its file: A must prune.
+        std::vector<PlNode> nodes = {
+            {true, L"A", 0, -1}, {true, L"B", 0, -1},
+            {false, L"B\\f.mkv", 1, 0}};
+        auto pruned = PrunePlaylistNodes(nodes, {0});
+        bool pruneOk = pruned.size() == 2 && pruned[0].path == L"B" &&
+                       !pruned[1].isFolder;
+        // Playlist state persists without the list window ever
+        // being created (g_playlistList is null in selftest here
+        // only if no earlier stage created it; force the state).
+        std::vector<std::wstring> keepList = g_playlist;
+        int keepIndex = g_playIndex;
+        HWND keepListWnd = g_playlistList;
+        g_playlist = {L"D:\\tmp\\ep57_a.mkv", L"D:\\tmp\\ep57_b.mkv"};
+        g_playIndex = 1;
+        RebuildPlaylistNodesFlat();
+        g_playlistList = nullptr;
+        DeleteFileW(g_playlistStatePathOverride.c_str());
+        RefreshPlaylistUi();
+        bool stateOk = FileExists(g_playlistStatePathOverride);
+        g_playlistList = keepListWnd;
+        g_playlist = keepList;
+        g_playIndex = keepIndex;
+        RebuildPlaylistNodesFlat();
+        SaveSettings();
+        bool atomicOk =
+            FileExists(g_settingsPathOverride) &&
+            !FileExists(g_settingsPathOverride + L".tmp");
+        all &= check("review fixes exact switch/quote/prune/"
+                     "playlist-state/atomic save (v2.0.57)",
+                     argOk && quoteOk && pruneOk && stateOk && atomicOk,
+                     std::string("arg=") + (argOk ? "1" : "0") +
+                         " quote=" + (quoteOk ? "1" : "0") +
+                         " prune=" + (pruneOk ? "1" : "0") +
+                         " state=" + (stateOk ? "1" : "0") +
+                         " atomic=" + (atomicOk ? "1" : "0"));
+    }
     // update check against a fake local manifest
     {
         wchar_t url[256];
@@ -28232,6 +28450,31 @@ static int RunBench(const std::wstring& file) {
         line(b);
     }
     {
+        long long a = NowMs();
+        for (int i = 0; i < 100; i++) RefreshTracks();
+        snprintf(b, sizeof b, "refresh_tracks_avg_us=%lld",
+                 (NowMs() - a) * 1000 / 100);
+        line(b);
+        a = NowMs();
+        for (int i = 0; i < 100; i++) (void)ListAudioDevices();
+        snprintf(b, sizeof b, "list_audio_devices_avg_us=%lld",
+                 (NowMs() - a) * 1000 / 100);
+        line(b);
+        a = NowMs();
+        for (int i = 0; i < 100; i++) ApplyMpvSettings();
+        snprintf(b, sizeof b, "apply_mpv_settings_avg_us=%lld",
+                 (NowMs() - a) * 1000 / 100);
+        line(b);
+        if (!file.empty()) {
+            a = NowMs();
+            for (int i = 0; i < 100; i++)
+                (void)FindSameNameSubtitle(file);
+            snprintf(b, sizeof b, "find_same_name_subtitle_avg_us=%lld",
+                     (NowMs() - a) * 1000 / 100);
+            line(b);
+        }
+    }
+    {
         // Settings window open: create (all tabs) + show/paint,
         // first vs repeat, with the WM_CREATE section breakdown.
         INITCOMMONCONTROLSEX icc{sizeof(icc),
@@ -28369,13 +28612,24 @@ static int RunBench(const std::wstring& file) {
 }
 
 // ---------- entry ----------
+// Installer switches match one exact argument only. Substring
+// matching on the whole command line made a file named e.g.
+// "movie--register.mp4" exit without playing (and "--unregister"
+// contains "--register", so unregister never ran) (v2.0.57).
+static bool IsExactSwitchArg(int argc, LPWSTR* argv,
+                             const wchar_t* name) {
+    return argc == 2 && argv && argv[1] &&
+           std::wstring(argv[1]) == name;
+}
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
-    std::wstring cmd = cmdLine ? cmdLine : L"";
+    (void)cmdLine;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     // easyinstall calls "<exe> --register" during install. File
     // association must NOT be registered then (user decision): no-op.
-    if (cmd.find(L"--register") != std::wstring::npos) return 0;
+    if (IsExactSwitchArg(argc, argv, L"--register")) return 0;
     LoadSettings();
-    if (cmd.find(L"--unregister") != std::wstring::npos) {
+    if (IsExactSwitchArg(argc, argv, L"--unregister")) {
         UnregisterFileAssoc();
         g_set.fileAssoc = -1;
         SaveSettings();
@@ -28383,8 +28637,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     }
     GdiPlusGuard gdiPlus;
     (void)gdiPlus;
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::vector<std::wstring> files;
     bool selftest = false;
     std::wstring selftestFile;

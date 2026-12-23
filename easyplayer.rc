@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ai-open.kr"
             VALUE "FileDescription", "EasyPlayer - native video + Chrome live caption translation"
-            VALUE "FileVersion", "2.0.56.0"
+            VALUE "FileVersion", "2.0.57.0"
             VALUE "InternalName", "EasyPlayer"
             VALUE "OriginalFilename", "EasyPlayer.exe"
             VALUE "ProductName", "EasyPlayer"
-            VALUE "ProductVersion", "2.0.56"
+            VALUE "ProductVersion", "2.0.57"
         END
     END
     BLOCK "VarFileInfo"
