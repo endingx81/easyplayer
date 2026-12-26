@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.59";
+static const wchar_t* kAppVersion = L"2.0.60";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5930,6 +5930,18 @@ std::atomic<bool> g_pendingStart{false};
 static long long g_pendingStartMs = 0;
 static long long g_lastCorrectionMs = 0;
 static long long g_lastSeekMs = 0;
+// Seek-bar drag preview (v2.0.60, user: "재생바를 드래그하면, 화면도
+// 이동해야하는데, 드래그를 끝내야 이동하네?" / "드래그중 모든
+// 프래임을 이동시키는건 아니지?"): while dragging, preview-seek
+// the video at most once per kSeekPreviewIntervalMs -- never on
+// every mouse move / frame. Chrome audio sync is only sent on
+// release (final position), so the caption stream is not
+// reload-seeked repeatedly during the drag.
+static const long long kSeekPreviewIntervalMs = 120;
+static bool g_seekDragActive = false;
+static long long g_lastPreviewSeekMs = 0;
+static double g_lastPreviewPos = -1;
+static int g_previewSeekCount = 0;  // selftest instrumentation
 // After a caption language/translate pref change, the audio page is
 // reloaded so recognition restarts in the new language (the caption
 // toggle itself never reloads anything). Due time (ms), 0 = none.
@@ -5942,7 +5954,7 @@ static void RefreshPlaylistUi(int selIndex = -2);  // fwd (-2 = playing row)
 static void ClearPlaylist();  // fwd (v2.0.48 목록 지우기)
 static void AdjustWindowForMedia(bool music);  // fwd (v2.0.39)
 static void RefreshUi();          // fwd
-static void SeekTo(double pos);   // fwd
+static void SeekTo(double pos, bool chromeSync = true);   // fwd
 static void SetStatusNote(const std::wstring& note);  // fwd (menus)
 
 // pos is the video (mpv) position. The Chrome audio starts earlier by
@@ -6920,21 +6932,21 @@ static void TogglePlay() {
         BroadcastCmd("{\"cmd\":\"pause\"}");
     }
 }
-static void SeekTo(double pos) {
+static void SeekTo(double pos, bool chromeSync) {
     if (pos < 0) pos = 0;
     double dur = g_mpv.GetDouble("duration", 0);
     if (dur > 0 && pos > dur) pos = dur;
     char b[64];
     snprintf(b, sizeof b, "%.3f", pos);
     g_mpv.Cmd({"seek", b, "absolute"});
-    {
+    if (chromeSync) {
         char j[128];
         snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}",
                  ChromePosFor(pos));
         BroadcastCmd(j);
+        g_lastCorrectionMs = NowMs();
     }
     g_lastSeekMs = NowMs();
-    g_lastCorrectionMs = NowMs();
     g_eofHandled = false;
 }
 static void SeekRel(double delta) {
@@ -8710,6 +8722,11 @@ static void SyncTick() {
         connected = g_st.chromeConnected; reportMs = g_st.chromeReportMs;
     }
     long long now = NowMs();
+
+    // While the seek bar is being dragged the video preview-seeks
+    // (throttled, mpv only); Chrome correction/A-B/EOF must not
+    // fight the drag. Release sends the final position to Chrome.
+    if (g_seekDragActive) return;
 
     if (g_pendingSubApply) {
         RefreshTracks();
@@ -20658,6 +20675,27 @@ static void AddTooltip(HWND ctl, const wchar_t* text) {
     AddTooltipFor(g_main, ctl, text);
 }
 
+// Throttled drag preview seek (v2.0.60): at most one mpv seek per
+// kSeekPreviewIntervalMs (120ms) while dragging, however many
+// mouse-move messages arrive; a 60ms timer on the main window
+// covers the trailing edge when the pointer stops mid-drag.
+// Chrome is not notified until release.
+static const UINT_PTR kSeekPreviewTimerId = 77;
+static void PreviewSeekTick() {
+    if (!g_seekDragActive || !g_seek) return;
+    long long now = NowMs();
+    if (now - g_lastPreviewSeekMs < kSeekPreviewIntervalMs) return;
+    double dur = g_mpv.GetDouble("duration", 0);
+    if (dur <= 0) return;
+    long p = (long)SendMessageW(g_seek, TBM_GETPOS, 0, 0);
+    double target = dur * (double)p / 1000.0;
+    if (std::fabs(target - g_lastPreviewPos) < 0.01) return;
+    g_lastPreviewSeekMs = now;
+    g_lastPreviewPos = target;
+    g_previewSeekCount++;
+    SeekTo(target, false);  // video only; Chrome syncs on release
+}
+
 // Seek/volume slider subclass (v2.0.25; ghost fix + hover v2.0.27).
 // Interaction (click/drag/keyboard) still goes to the stock
 // trackbar; painting is ours (DrawSliderBar). The stock control
@@ -20756,8 +20794,10 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (g_sliderDrag == hwnd && (wp & MK_LBUTTON)) {
-            // Drag follows the pointer exactly (seek lands on
-            // release; volume applies live via TB_THUMBTRACK).
+            // Drag follows the pointer exactly. Seek preview-seeks
+            // throttled (120ms, v2.0.60) so the picture follows
+            // during the drag without seeking on every move;
+            // volume applies live via TB_THUMBTRACK.
             applyAtX(GET_X_LPARAM(lp), TB_THUMBTRACK);
             return 0;
         }
@@ -20773,7 +20813,17 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
         // (TB_THUMBPOSITION); volume applies live (TB_THUMBTRACK).
         SetFocus(hwnd);
         g_sliderDrag = hwnd;
-        if (hwnd == g_seek) g_seekDragging = true;
+        if (hwnd == g_seek) {
+            g_seekDragging = true;
+            g_seekDragActive = true;
+            // The press itself seeks at once (below); preview
+            // seeks during the drag start after one interval.
+            g_lastPreviewSeekMs = NowMs();
+            g_lastPreviewPos = -1;
+            g_previewSeekCount = 0;
+            if (HWND parent = GetParent(hwnd))
+                SetTimer(parent, kSeekPreviewTimerId, 60, nullptr);
+        }
         SetCapture(hwnd);
         applyAtX(GET_X_LPARAM(lp),
                  hwnd == g_seek ? TB_THUMBPOSITION : TB_THUMBTRACK);
@@ -20781,7 +20831,13 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
     case WM_LBUTTONUP:
         if (g_sliderDrag == hwnd) {
             g_sliderDrag = nullptr;
-            if (hwnd == g_seek) g_seekDragging = false;
+            if (hwnd == g_seek) {
+                g_seekDragging = false;
+                g_seekDragActive = false;
+                if (HWND parent = GetParent(hwnd))
+                    KillTimer(parent, kSeekPreviewTimerId);
+            }
+            // Release confirms the final position (+ Chrome sync).
             applyAtX(GET_X_LPARAM(lp), TB_ENDTRACK);
             if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
@@ -20790,7 +20846,12 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
     case WM_CAPTURECHANGED:
         if (g_sliderDrag == hwnd && (HWND)lp != hwnd) {
             g_sliderDrag = nullptr;
-            if (hwnd == g_seek) g_seekDragging = false;
+            if (hwnd == g_seek) {
+                g_seekDragging = false;
+                g_seekDragActive = false;
+                if (HWND parent = GetParent(hwnd))
+                    KillTimer(parent, kSeekPreviewTimerId);
+            }
             HWND parent = GetParent(hwnd);
             long pos = (long)SendMessageW(hwnd, TBM_GETPOS, 0, 0);
             if (parent)
@@ -21088,6 +21149,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER: {
+        if (wp == kSeekPreviewTimerId) {
+            PreviewSeekTick();  // trailing edge of a drag (v2.0.60)
+            return 0;
+        }
         SyncTick();
         // Throttled housekeeping (v2.0.19): enumerating video child
         // windows and re-checking ghost attributes every 500ms was
@@ -21417,7 +21482,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND ctl = (HWND)lp;
         if (ctl == g_seek) {
             int code = LOWORD(wp);
-            if (code == TB_THUMBTRACK) g_seekDragging = true;
+            if (code == TB_THUMBTRACK) {
+                g_seekDragging = true;
+                g_seekDragActive = true;
+                PreviewSeekTick();  // throttled to 120ms (v2.0.60)
+            }
             if (code == TB_ENDTRACK || code == TB_THUMBPOSITION) {
                 g_seekDragging = false;
                 double dur = g_mpv.GetDouble("duration", 0);
@@ -21678,7 +21747,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.59", std::wstring(kAppVersion) == L"2.0.59",
+    all &= check("version is 2.0.60", std::wstring(kAppVersion) == L"2.0.60",
                  WideToUtf8(kAppVersion));
     // Recent-file recording defaults OFF on a fresh install
     // (v2.0.58 user): no settings file, or a file without the
@@ -27810,6 +27879,112 @@ static int RunSelfTest(const std::wstring& file) {
                 all &= check("main window wheel uniform "
                              "(v2.0.51)",
                              wheelOk, wheelDetail);
+            }
+            // Seek-bar drag preview (v2.0.60, user: "재생바를
+            // 드래그하면, 화면도 이동해야하는데, 드래그를 끝내야
+            // 이동하네?" / "드래그중 모든 프래임을 이동시키는건
+            // 아니지?"): dragging preview-seeks the video
+            // throttled to one seek per 120ms (not every mouse
+            // move), the picture is already at the drag position
+            // BEFORE release (playing and paused), release
+            // confirms the final position, click seek unchanged.
+            {
+                double dur = g_mpv.GetDouble("duration", 0);
+                RECT src{}, sch{}, sth{};
+                GetClientRect(g_seek, &src);
+                SendMessageW(g_seek, TBM_GETCHANNELRECT, 0,
+                             (LPARAM)&sch);
+                SendMessageW(g_seek, TBM_GETTHUMBRECT, 0,
+                             (LPARAM)&sth);
+                int tL = 0, tR = 0;
+                SliderTravel(src, sch, sth, g_dpi, tL, tR);
+                auto xAt = [&](double frac) {
+                    return tL + (int)llround(frac * (tR - tL));
+                };
+                auto pump = [&](int ms) {
+                    long long dl = NowMs() + ms;
+                    MSG m;
+                    while (NowMs() < dl) {
+                        while (PeekMessageW(&m, nullptr, 0, 0,
+                                            PM_REMOVE)) {
+                            TranslateMessage(&m);
+                            DispatchMessageW(&m);
+                        }
+                        Sleep(5);
+                    }
+                };
+                bool dragOk = dur > 5 && tR > tL;
+                std::string dragDetail;
+                if (dragOk) {
+                    g_mpv.SetProp("pause", "no");
+                    SeekTo(dur * 0.10);
+                    pump(500);
+                    // Press at 30%, then 30 rapid moves to 60%:
+                    // throttled, so at most a couple preview seeks.
+                    SendMessageW(g_seek, WM_LBUTTONDOWN, MK_LBUTTON,
+                                 MAKELPARAM(xAt(0.30), 5));
+                    for (int i = 1; i <= 30; i++)
+                        SendMessageW(g_seek, WM_MOUSEMOVE, MK_LBUTTON,
+                                     MAKELPARAM(xAt(0.30 + 0.01 * i),
+                                                5));
+                    int rapidCount = g_previewSeekCount;
+                    // Hold still past one interval: trailing timer
+                    // preview-seeks to 60% before release.
+                    pump(400);
+                    double posBeforeUp =
+                        g_mpv.GetDouble("time-pos", 0);
+                    int countBeforeUp = g_previewSeekCount;
+                    SendMessageW(g_seek, WM_LBUTTONUP, 0,
+                                 MAKELPARAM(xAt(0.70), 5));
+                    pump(500);
+                    double posFinal = g_mpv.GetDouble("time-pos", 0);
+                    bool playOk = rapidCount <= 2 &&
+                        countBeforeUp >= 1 && countBeforeUp <= 4 &&
+                        posBeforeUp > dur * 0.50 &&
+                        posBeforeUp < dur * 0.72 &&
+                        posFinal > dur * 0.62 &&
+                        posFinal < dur * 0.82;
+                    // Paused drag also updates the picture.
+                    g_mpv.SetProp("pause", "yes");
+                    SeekTo(dur * 0.10);
+                    pump(400);
+                    SendMessageW(g_seek, WM_LBUTTONDOWN, MK_LBUTTON,
+                                 MAKELPARAM(xAt(0.20), 5));
+                    SendMessageW(g_seek, WM_MOUSEMOVE, MK_LBUTTON,
+                                 MAKELPARAM(xAt(0.40), 5));
+                    pump(400);
+                    double posPausedBeforeUp =
+                        g_mpv.GetDouble("time-pos", 0);
+                    SendMessageW(g_seek, WM_LBUTTONUP, 0,
+                                 MAKELPARAM(xAt(0.40), 5));
+                    pump(400);
+                    bool pauseOk = posPausedBeforeUp > dur * 0.32 &&
+                                   posPausedBeforeUp < dur * 0.50;
+                    // Plain click seek accuracy unchanged.
+                    g_mpv.SetProp("pause", "no");
+                    SendMessageW(g_seek, WM_LBUTTONDOWN, MK_LBUTTON,
+                                 MAKELPARAM(xAt(0.25), 5));
+                    SendMessageW(g_seek, WM_LBUTTONUP, 0,
+                                 MAKELPARAM(xAt(0.25), 5));
+                    pump(500);
+                    double posClick = g_mpv.GetDouble("time-pos", 0);
+                    bool clickOk = posClick > dur * 0.18 &&
+                                   posClick < dur * 0.35;
+                    dragOk = playOk && pauseOk && clickOk;
+                    char db[256];
+                    snprintf(db, sizeof db,
+                             "dur=%.1f rapid=%d count=%d "
+                             "beforeUp=%.2f final=%.2f "
+                             "pausedBeforeUp=%.2f click=%.2f",
+                             dur, rapidCount, countBeforeUp,
+                             posBeforeUp, posFinal,
+                             posPausedBeforeUp, posClick);
+                    dragDetail = db;
+                }
+                all &= check("seek drag preview throttled 120ms, "
+                             "picture follows before release "
+                             "(v2.0.60)",
+                             dragOk, dragDetail);
             }
             // Update-button placement (v2.0.55, user:
             // "업데이트 버튼이 기존 버튼을 밀어내서 설정버튼이
