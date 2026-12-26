@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.60";
+static const wchar_t* kAppVersion = L"2.0.61";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5932,16 +5932,37 @@ static long long g_lastCorrectionMs = 0;
 static long long g_lastSeekMs = 0;
 // Seek-bar drag preview (v2.0.60, user: "재생바를 드래그하면, 화면도
 // 이동해야하는데, 드래그를 끝내야 이동하네?" / "드래그중 모든
-// 프래임을 이동시키는건 아니지?"): while dragging, preview-seek
-// the video at most once per kSeekPreviewIntervalMs -- never on
-// every mouse move / frame. Chrome audio sync is only sent on
-// release (final position), so the caption stream is not
-// reload-seeked repeatedly during the drag.
-static const long long kSeekPreviewIntervalMs = 120;
+// 프래임을 이동시키는건 아니지?"; v2.0.61 user: "적용안된거
+// 같은데?"): while dragging, preview-seek the video so the
+// picture follows -- never on every mouse move / frame. v2.0.60
+// issued a keyframe seek every 120ms whether or not the previous
+// seek had presented a frame; on a real (large, long-GOP) file a
+// seek takes longer than that, so mpv kept restarting seeks and
+// no frame was ever shown until release. Now a preview seek is
+// issued only after the previous seek completes (mpv "seeking"
+// flag clears = frame presented); while one is in flight only
+// the latest target is kept and issued the moment it completes.
+// The first preview after the press goes out with no interval
+// delay, and preview seeks are exact (not keyframe-only) so a
+// small drag still changes the picture. Issue rate is capped at
+// about 3/s (user 2026-12-26: "1초에 3번이라도 되는게 중요해" --
+// the picture actually changing matters, not the rate); on a
+// slow-seeking file completion gating is the slower limit.
+// Chrome audio sync is
+// only sent on release (final position), so the caption stream
+// is not reload-seeked repeatedly during the drag.
+static const long long kSeekPreviewMinIntervalMs = 300;
 static bool g_seekDragActive = false;
 static long long g_lastPreviewSeekMs = 0;
-static double g_lastPreviewPos = -1;
-static int g_previewSeekCount = 0;  // selftest instrumentation
+static double g_lastPreviewPos = -1;    // last issued preview target
+static double g_previewPendingPos = -1; // latest target awaiting completion
+static bool g_previewSeekInFlight = false;
+static bool g_previewSeekSeenSeeking = false;
+static bool g_previewCountCompletion = false;
+static long long g_previewSeekIssuedMs = 0;
+static int g_previewSeekCount = 0;      // selftest instrumentation
+static int g_previewPresentedCount = 0; // completed preview seeks
+static long long g_previewMaxSeekMs = 0; // slowest seek completion
 // After a caption language/translate pref change, the audio page is
 // reloaded so recognition restarts in the new language (the caption
 // toggle itself never reloads anything). Due time (ms), 0 = none.
@@ -5954,7 +5975,8 @@ static void RefreshPlaylistUi(int selIndex = -2);  // fwd (-2 = playing row)
 static void ClearPlaylist();  // fwd (v2.0.48 목록 지우기)
 static void AdjustWindowForMedia(bool music);  // fwd (v2.0.39)
 static void RefreshUi();          // fwd
-static void SeekTo(double pos, bool chromeSync = true);   // fwd
+static void SeekTo(double pos, bool chromeSync = true,
+                   bool exact = false);  // fwd
 static void SetStatusNote(const std::wstring& note);  // fwd (menus)
 
 // pos is the video (mpv) position. The Chrome audio starts earlier by
@@ -6932,13 +6954,17 @@ static void TogglePlay() {
         BroadcastCmd("{\"cmd\":\"pause\"}");
     }
 }
-static void SeekTo(double pos, bool chromeSync) {
+static void SeekTo(double pos, bool chromeSync, bool exact) {
     if (pos < 0) pos = 0;
     double dur = g_mpv.GetDouble("duration", 0);
     if (dur > 0 && pos > dur) pos = dur;
     char b[64];
     snprintf(b, sizeof b, "%.3f", pos);
-    g_mpv.Cmd({"seek", b, "absolute"});
+    // exact = land on the requested frame, not the nearest
+    // keyframe (seek-bar press/drag/release; a keyframe-only
+    // preview does not change the picture on small drags and
+    // release would jump back to the keyframe, v2.0.61).
+    g_mpv.Cmd({"seek", b, exact ? "absolute+exact" : "absolute"});
     if (chromeSync) {
         char j[128];
         snprintf(j, sizeof j, "{\"cmd\":\"seek\",\"pos\":%.3f}",
@@ -20675,25 +20701,70 @@ static void AddTooltip(HWND ctl, const wchar_t* text) {
     AddTooltipFor(g_main, ctl, text);
 }
 
-// Throttled drag preview seek (v2.0.60): at most one mpv seek per
-// kSeekPreviewIntervalMs (120ms) while dragging, however many
-// mouse-move messages arrive; a 60ms timer on the main window
-// covers the trailing edge when the pointer stops mid-drag.
-// Chrome is not notified until release.
+// Completion-gated drag preview seek (v2.0.61): the next preview
+// seek is issued only after the previous seek has completed
+// (mpv "seeking" flag cleared = the frame was presented), so a
+// slow seek on a large file is never restarted before it can
+// show anything. While a seek is in flight, mouse moves only
+// update the pending target; on completion the latest target is
+// issued at once. A 25ms timer polls completion and covers the
+// trailing edge when the pointer stops mid-drag. Chrome is not
+// notified until release.
 static const UINT_PTR kSeekPreviewTimerId = 77;
+static double SeekBarTargetPos() {
+    double dur = g_mpv.GetDouble("duration", 0);
+    if (dur <= 0 || !g_seek) return -1;
+    long p = (long)SendMessageW(g_seek, TBM_GETPOS, 0, 0);
+    return dur * (double)p / 1000.0;
+}
 static void PreviewSeekTick() {
     if (!g_seekDragActive || !g_seek) return;
     long long now = NowMs();
-    if (now - g_lastPreviewSeekMs < kSeekPreviewIntervalMs) return;
-    double dur = g_mpv.GetDouble("duration", 0);
-    if (dur <= 0) return;
-    long p = (long)SendMessageW(g_seek, TBM_GETPOS, 0, 0);
-    double target = dur * (double)p / 1000.0;
-    if (std::fabs(target - g_lastPreviewPos) < 0.01) return;
+    if (g_previewSeekInFlight) {
+        if (g_mpv.GetFlag("seeking", false))
+            g_previewSeekSeenSeeking = true;
+        long long waited = now - g_previewSeekIssuedMs;
+        // "seeking" may not have flipped true yet in the first
+        // moments after issuing; only trust a false reading once
+        // it was seen true, or after a grace period (a seek that
+        // fast really is done). A stuck seek times out so the
+        // drag can never wedge.
+        bool done = (g_previewSeekSeenSeeking &&
+                     !g_mpv.GetFlag("seeking", false)) ||
+                    (!g_previewSeekSeenSeeking && waited >= 50) ||
+                    waited >= 2000;
+        if (!done) {
+            g_previewPendingPos = SeekBarTargetPos();
+            return;
+        }
+        g_previewSeekInFlight = false;
+        if (g_previewCountCompletion) {
+            g_previewPresentedCount++;
+            if (waited > g_previewMaxSeekMs)
+                g_previewMaxSeekMs = waited;
+        }
+        g_previewCountCompletion = false;
+    }
+    double target = SeekBarTargetPos();
+    if (target < 0) return;
+    if (std::fabs(target - g_lastPreviewPos) < 0.01) {
+        g_previewPendingPos = -1;
+        return;
+    }
+    if (g_lastPreviewSeekMs != 0 &&
+        now - g_lastPreviewSeekMs < kSeekPreviewMinIntervalMs) {
+        g_previewPendingPos = target;  // timer issues it shortly
+        return;
+    }
     g_lastPreviewSeekMs = now;
     g_lastPreviewPos = target;
+    g_previewPendingPos = -1;
+    g_previewSeekInFlight = true;
+    g_previewSeekSeenSeeking = false;
+    g_previewCountCompletion = true;
+    g_previewSeekIssuedMs = now;
     g_previewSeekCount++;
-    SeekTo(target, false);  // video only; Chrome syncs on release
+    SeekTo(target, false, true);  // exact, video only
 }
 
 // Seek/volume slider subclass (v2.0.25; ghost fix + hover v2.0.27).
@@ -20795,7 +20866,7 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         if (g_sliderDrag == hwnd && (wp & MK_LBUTTON)) {
             // Drag follows the pointer exactly. Seek preview-seeks
-            // throttled (120ms, v2.0.60) so the picture follows
+            // completion-gated (v2.0.61) so the picture follows
             // during the drag without seeking on every move;
             // volume applies live via TB_THUMBTRACK.
             applyAtX(GET_X_LPARAM(lp), TB_THUMBTRACK);
@@ -20816,13 +20887,20 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
         if (hwnd == g_seek) {
             g_seekDragging = true;
             g_seekDragActive = true;
-            // The press itself seeks at once (below); preview
-            // seeks during the drag start after one interval.
-            g_lastPreviewSeekMs = NowMs();
+            // The press itself seeks at once (below, exact); the
+            // first drag preview goes out as soon as that seek
+            // completes -- no interval delay (v2.0.61).
+            g_lastPreviewSeekMs = 0;
             g_lastPreviewPos = -1;
+            g_previewPendingPos = -1;
+            g_previewSeekInFlight = false;
+            g_previewSeekSeenSeeking = false;
+            g_previewCountCompletion = false;
             g_previewSeekCount = 0;
+            g_previewPresentedCount = 0;
+            g_previewMaxSeekMs = 0;
             if (HWND parent = GetParent(hwnd))
-                SetTimer(parent, kSeekPreviewTimerId, 60, nullptr);
+                SetTimer(parent, kSeekPreviewTimerId, 25, nullptr);
         }
         SetCapture(hwnd);
         applyAtX(GET_X_LPARAM(lp),
@@ -20834,6 +20912,8 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
             if (hwnd == g_seek) {
                 g_seekDragging = false;
                 g_seekDragActive = false;
+                g_previewPendingPos = -1;
+                g_previewSeekInFlight = false;
                 if (HWND parent = GetParent(hwnd))
                     KillTimer(parent, kSeekPreviewTimerId);
             }
@@ -20849,6 +20929,8 @@ static LRESULT CALLBACK SliderProc(HWND hwnd, UINT msg, WPARAM wp,
             if (hwnd == g_seek) {
                 g_seekDragging = false;
                 g_seekDragActive = false;
+                g_previewPendingPos = -1;
+                g_previewSeekInFlight = false;
                 if (HWND parent = GetParent(hwnd))
                     KillTimer(parent, kSeekPreviewTimerId);
             }
@@ -21150,7 +21232,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         if (wp == kSeekPreviewTimerId) {
-            PreviewSeekTick();  // trailing edge of a drag (v2.0.60)
+            PreviewSeekTick();  // completion poll / trailing edge
             return 0;
         }
         SyncTick();
@@ -21485,13 +21567,30 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == TB_THUMBTRACK) {
                 g_seekDragging = true;
                 g_seekDragActive = true;
-                PreviewSeekTick();  // throttled to 120ms (v2.0.60)
+                PreviewSeekTick();  // completion-gated (v2.0.61)
             }
             if (code == TB_ENDTRACK || code == TB_THUMBPOSITION) {
                 g_seekDragging = false;
                 double dur = g_mpv.GetDouble("duration", 0);
                 LRESULT p = SendMessageW(g_seek, TBM_GETPOS, 0, 0);
-                if (dur > 0) SeekTo(dur * (double)p / 1000.0);
+                if (dur > 0) {
+                    double target = dur * (double)p / 1000.0;
+                    // Press/release land exactly where the bar
+                    // points (and where the preview showed), not
+                    // on the nearest keyframe (v2.0.61). Chrome
+                    // syncs here, once, at the final position.
+                    SeekTo(target, true, true);
+                    if (code == TB_THUMBPOSITION &&
+                        g_seekDragActive) {
+                        // The press seek is the in-flight seek the
+                        // first drag preview waits on.
+                        g_lastPreviewPos = target;
+                        g_previewSeekInFlight = true;
+                        g_previewSeekSeenSeeking = false;
+                        g_previewCountCompletion = false;
+                        g_previewSeekIssuedMs = NowMs();
+                    }
+                }
                 SetFocus(hwnd);
             }
         } else if (ctl == g_vol) {
@@ -21747,7 +21846,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.60", std::wstring(kAppVersion) == L"2.0.60",
+    all &= check("version is 2.0.61", std::wstring(kAppVersion) == L"2.0.61",
                  WideToUtf8(kAppVersion));
     // Recent-file recording defaults OFF on a fresh install
     // (v2.0.58 user): no settings file, or a file without the
@@ -27880,14 +27979,20 @@ static int RunSelfTest(const std::wstring& file) {
                              "(v2.0.51)",
                              wheelOk, wheelDetail);
             }
-            // Seek-bar drag preview (v2.0.60, user: "재생바를
-            // 드래그하면, 화면도 이동해야하는데, 드래그를 끝내야
-            // 이동하네?" / "드래그중 모든 프래임을 이동시키는건
-            // 아니지?"): dragging preview-seeks the video
-            // throttled to one seek per 120ms (not every mouse
-            // move), the picture is already at the drag position
-            // BEFORE release (playing and paused), release
-            // confirms the final position, click seek unchanged.
+            // Seek-bar drag preview (v2.0.60 user: "재생바를
+            // 드래그하면, 화면도 이동해야하는데, 드래그를
+            // 끝내야 이동하네?" / "드래그중 모든 프래임을
+            // 이동시키는건 아니지?"; v2.0.61 user: "적용안된거
+            // 같은데?" -- the fixed 120ms keyframe seeks never
+            // presented a frame on a large file): preview seeks
+            // are completion-gated (next only after the previous
+            // frame is presented, latest target kept meanwhile),
+            // exact, first preview immediate after the press
+            // seek. The picture is at the drag position BEFORE
+            // release (playing and paused), a continuous drag on
+            // a long file presents several distinct positions
+            // before release, release confirms the final
+            // position, click seek lands exactly.
             {
                 double dur = g_mpv.GetDouble("duration", 0);
                 RECT src{}, sch{}, sth{};
@@ -27919,8 +28024,10 @@ static int RunSelfTest(const std::wstring& file) {
                     g_mpv.SetProp("pause", "no");
                     SeekTo(dur * 0.10);
                     pump(500);
-                    // Press at 30%, then 30 rapid moves to 60%:
-                    // throttled, so at most a couple preview seeks.
+                    // Press at 30%, then 30 rapid moves to 60%
+                    // with no time passing: the press seek is
+                    // still in flight, so no preview seek may be
+                    // issued yet (only the pending target moves).
                     SendMessageW(g_seek, WM_LBUTTONDOWN, MK_LBUTTON,
                                  MAKELPARAM(xAt(0.30), 5));
                     for (int i = 1; i <= 30; i++)
@@ -27928,18 +28035,28 @@ static int RunSelfTest(const std::wstring& file) {
                                      MAKELPARAM(xAt(0.30 + 0.01 * i),
                                                 5));
                     int rapidCount = g_previewSeekCount;
-                    // Hold still past one interval: trailing timer
-                    // preview-seeks to 60% before release.
-                    pump(400);
+                    // Hold still: as soon as the press seek
+                    // completes, the pending 60% preview is issued
+                    // and presented before release. Exact seeks on
+                    // a long-GOP file can take a while to present,
+                    // so wait for the completion itself.
+                    for (int i = 0; i < 40 &&
+                         g_previewPresentedCount < 1; i++)
+                        pump(100);
                     double posBeforeUp =
                         g_mpv.GetDouble("time-pos", 0);
                     int countBeforeUp = g_previewSeekCount;
+                    int presentedBeforeUp = g_previewPresentedCount;
                     SendMessageW(g_seek, WM_LBUTTONUP, 0,
                                  MAKELPARAM(xAt(0.70), 5));
                     pump(500);
                     double posFinal = g_mpv.GetDouble("time-pos", 0);
-                    bool playOk = rapidCount <= 2 &&
+                    // On a fast file the press seek may complete
+                    // during the rapid moves, letting one preview
+                    // out -- that is the gate working, not flooding.
+                    bool playOk = rapidCount <= 1 &&
                         countBeforeUp >= 1 && countBeforeUp <= 4 &&
+                        presentedBeforeUp >= 1 &&
                         posBeforeUp > dur * 0.50 &&
                         posBeforeUp < dur * 0.72 &&
                         posFinal > dur * 0.62 &&
@@ -27952,7 +28069,12 @@ static int RunSelfTest(const std::wstring& file) {
                                  MAKELPARAM(xAt(0.20), 5));
                     SendMessageW(g_seek, WM_MOUSEMOVE, MK_LBUTTON,
                                  MAKELPARAM(xAt(0.40), 5));
-                    pump(400);
+                    for (int i = 0; i < 40; i++) {
+                        pump(100);
+                        if (g_mpv.GetDouble("time-pos", 0) >
+                            dur * 0.32)
+                            break;
+                    }
                     double posPausedBeforeUp =
                         g_mpv.GetDouble("time-pos", 0);
                     SendMessageW(g_seek, WM_LBUTTONUP, 0,
@@ -27960,30 +28082,83 @@ static int RunSelfTest(const std::wstring& file) {
                     pump(400);
                     bool pauseOk = posPausedBeforeUp > dur * 0.32 &&
                                    posPausedBeforeUp < dur * 0.50;
-                    // Plain click seek accuracy unchanged.
+                    // Continuous drag (the v2.0.61 failure mode):
+                    // keep moving for ~1.8s on a long file and
+                    // count distinct positions actually presented
+                    // (seeking flag clear, time-pos moved) BEFORE
+                    // release. Skipped on short samples.
+                    bool contOk = true;
+                    int presentedSamples = 0;
+                    double contLastPos = 0;
+                    if (dur > 120) {
+                        g_mpv.SetProp("pause", "no");
+                        SeekTo(dur * 0.05);
+                        pump(600);
+                        SendMessageW(g_seek, WM_LBUTTONDOWN,
+                                     MK_LBUTTON,
+                                     MAKELPARAM(xAt(0.10), 5));
+                        double lastSampled = -1e9;
+                        for (int i = 1; i <= 60; i++) {
+                            SendMessageW(
+                                g_seek, WM_MOUSEMOVE, MK_LBUTTON,
+                                MAKELPARAM(
+                                    xAt(0.10 + 0.01 * i), 5));
+                            pump(30);
+                            if (!g_mpv.GetFlag("seeking", false)) {
+                                double tp = g_mpv.GetDouble(
+                                    "time-pos", 0);
+                                if (std::fabs(tp - lastSampled) >
+                                    dur * 0.01) {
+                                    presentedSamples++;
+                                    lastSampled = tp;
+                                    contLastPos = tp;
+                                }
+                            }
+                        }
+                        int presentedCount = g_previewPresentedCount;
+                        long long maxSeekMs = g_previewMaxSeekMs;
+                        SendMessageW(g_seek, WM_LBUTTONUP, 0,
+                                     MAKELPARAM(xAt(0.70), 5));
+                        pump(600);
+                        contOk = presentedSamples >= 3 &&
+                                 presentedCount >= 3 &&
+                                 contLastPos > dur * 0.45;
+                        char cb[224];
+                        snprintf(cb, sizeof cb,
+                                 " contSamples=%d contPresented=%d "
+                                 "contLast=%.2f maxSeekMs=%lld "
+                                 "hwdec=%s",
+                                 presentedSamples, presentedCount,
+                                 contLastPos, maxSeekMs,
+                                 g_mpv.GetString("hwdec-current")
+                                     .c_str());
+                        dragDetail += cb;
+                    }
+                    // Plain click seek lands exactly (v2.0.61).
                     g_mpv.SetProp("pause", "no");
                     SendMessageW(g_seek, WM_LBUTTONDOWN, MK_LBUTTON,
                                  MAKELPARAM(xAt(0.25), 5));
                     SendMessageW(g_seek, WM_LBUTTONUP, 0,
                                  MAKELPARAM(xAt(0.25), 5));
-                    pump(500);
+                    pump(600);
                     double posClick = g_mpv.GetDouble("time-pos", 0);
-                    bool clickOk = posClick > dur * 0.18 &&
-                                   posClick < dur * 0.35;
-                    dragOk = playOk && pauseOk && clickOk;
-                    char db[256];
+                    bool clickOk =
+                        std::fabs(posClick - dur * 0.25) <
+                        std::max(1.5, dur * 0.01);
+                    dragOk = playOk && pauseOk && contOk && clickOk;
+                    char db[320];
                     snprintf(db, sizeof db,
-                             "dur=%.1f rapid=%d count=%d "
+                             "dur=%.1f rapid=%d count=%d presented=%d "
                              "beforeUp=%.2f final=%.2f "
                              "pausedBeforeUp=%.2f click=%.2f",
                              dur, rapidCount, countBeforeUp,
-                             posBeforeUp, posFinal,
+                             presentedBeforeUp, posBeforeUp, posFinal,
                              posPausedBeforeUp, posClick);
-                    dragDetail = db;
+                    dragDetail = std::string(db) + dragDetail;
                 }
-                all &= check("seek drag preview throttled 120ms, "
-                             "picture follows before release "
-                             "(v2.0.60)",
+                all &= check("seek drag preview completion-gated, "
+                             "frames presented during drag "
+                             "(v2.0.61)",
                              dragOk, dragDetail);
             }
             // Update-button placement (v2.0.55, user:
