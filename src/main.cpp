@@ -70,7 +70,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.58";
+static const wchar_t* kAppVersion = L"2.0.59";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -1780,8 +1780,9 @@ struct Settings {
     bool captionPrevOn = false;
     std::string captionLang = "ko-KR";   // live_caption_language
     std::string translateLang = "ko";    // live_translate_target_language
-    // 음성인식 자막 생성 (whisper.cpp 로컬 엔진, stage 5)
-    std::string whisperModel = "small";  // kWhisperModels id (default small)
+    // 음성인식 자막 생성 (Cohere Transcribe 2 기본 + whisper large-v2,
+    // v2.0.59 개편)
+    std::string whisperModel = "cohere-2b";  // kWhisperModels id
     std::string whisperLang = "auto";    // "auto" or whisper code (ko/en/ja/...)
     std::string whisperDevice = "auto";  // "auto" (GPU if present) / "gpu" / "cpu"
     bool whisperAutoTranslate = false;   // translate generated subs at once
@@ -1949,12 +1950,12 @@ static void LoadSettings() {
     g_settingsHadCaptionLang = kv.count("captionLang") > 0;
     g_set.captionLang = getS("captionLang", "ko-KR");
     g_set.translateLang = getS("translateLang", "ko");
-    g_set.whisperModel = getS("whisperModel", "small");
-    if (g_set.whisperModel != "tiny" && g_set.whisperModel != "base" &&
-        g_set.whisperModel != "small" && g_set.whisperModel != "medium" &&
-        g_set.whisperModel != "large-v3-turbo-q5_0" &&
-        g_set.whisperModel != "large-v3-turbo")
-        g_set.whisperModel = "small";
+    g_set.whisperModel = getS("whisperModel", "cohere-2b");
+    // v2.0.59: tiny/base/small/medium/large-v3-turbo(-q5_0) 제거.
+    // 제거된 모델을 가리키는 기존 설정은 기본 Cohere 2B로 마이그레이션.
+    if (g_set.whisperModel != "cohere-2b" &&
+        g_set.whisperModel != "large-v2")
+        g_set.whisperModel = "cohere-2b";
     g_set.whisperLang = getS("whisperLang", "auto");
     g_set.whisperDevice = getS("whisperDevice", "auto");
     if (g_set.whisperDevice != "auto" && g_set.whisperDevice != "gpu" &&
@@ -11702,12 +11703,12 @@ static bool HasFileNow();  // fwd (menus section)
 // DLLs) ship beside
 // EasyPlayer.exe; the model is NOT in the installer and is downloaded
 // on first use to %LOCALAPPDATA%\EasyPlayer\models\ with size+SHA-256
-// verification. Models (2026-12-21, user asked for more choices):
-// tiny/base/small/medium/large-v3-turbo-q5_0/large-v3-turbo, all
-// multilingual ggml builds from the official whisper.cpp Hugging
-// Face repo (ggerganov/whisper.cpp); sizes and SHA-256 below are the
-// repo's LFS values, checked against the HF API on 2026-12-21.
-// Default stays small. Measured 2026-12-21 on the
+// verification. Models: see the v2.0.59 table below (Cohere Transcribe 2 2B
+// default + whisper large-v2 only). Cohere runs in the bundled
+// cohere\cohere-cli.exe helper (transcribe.cpp v0.6.0) with its own
+// ggml DLLs in that subfolder, so they never collide with whisper's
+// same-named DLLs beside EasyPlayer.exe; Silero VAD chunking and
+// word timestamps produce the cues. Measured 2026-12-21 on the
 // user PC (6C/12T, 8 threads): small transcribed clean ko/ja/en TTS
 // samples essentially perfectly with auto-detect p>0.99 at roughly
 // 4-5x realtime; base was also exact on clean speech and ~7x faster
@@ -11727,60 +11728,57 @@ static bool HasFileNow();  // fwd (menus section)
 struct WhisperModelSpec {
     const char* id;           // settings value
     const wchar_t* label;     // settings combo label
-    const wchar_t* fileName;  // ggml-*.bin
+    const wchar_t* fileName;  // model file in the models folder
     long long size;           // exact bytes (Hugging Face LFS)
     const char* sha256;       // lowercase hex
     const wchar_t* url;
     double estFactor;         // recognition seconds per media second
+    bool cohere;              // true: cohere-cli, false: whisper-cli
 };
+// v2.0.59 (user decision 2026-12-26: "cohere 2b추가하고 whisper
+// largev2만 남겨"): exactly two models. Cohere Transcribe 2 (2B)
+// Q4_K_M GGUF (1.40GB, Apache 2.0; BF16과 오류율 동일 실측, RTX 3090
+// Vulkan 약 97배속) is the default; whisper large-v2 (full, 3.09GB)
+// remains for languages Cohere does not support. tiny/base/small/
+// medium/large-v3-turbo-q5_0/large-v3-turbo were removed; a saved
+// setting naming one of them migrates to cohere-2b on load.
+// Sizes/SHA-256 are the HF LFS values (checked 2026-12-26 against
+// handy-computer/cohere-transcribe-2.0-gguf and
+// ggerganov/whisper.cpp; the Cohere file hash also matches the
+// evaluated local copy byte for byte).
 static const WhisperModelSpec kWhisperModels[] = {
-    {"tiny", L"tiny — 가장 빠름, 정확도 낮음 (78MB)",
-     L"ggml-tiny.bin", 77691713LL,
-     "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+    {"cohere-2b",
+     L"Cohere Transcribe 2 (2B) — 기본, 빠름·정확 (1.4GB, 14개 언어)",
+     L"cohere-transcribe-2.0-Q4_K_M.gguf", 1404711296LL,
+     "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
+     L"https://huggingface.co/handy-computer/"
+     L"cohere-transcribe-2.0-gguf/resolve/main/"
+     L"cohere-transcribe-2.0-Q4_K_M.gguf",
+     0.02, true},
+    {"large-v2",
+     L"whisper large-v2 — 미지원 언어용, 느리고 큼 (3.1GB)",
+     L"ggml-large-v2.bin", 3094623691LL,
+     "9a423fe4d40c82774b6af34115b8b935f34152246eb19e80e376071d3f999487",
      L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-tiny.bin",
-     0.03},
-    {"base", L"base — 빠름, 정확도는 낮음 (148MB)",
-     L"ggml-base.bin", 147951465LL,
-     "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-base.bin",
-     0.05},
-    {"small", L"small — 정확, 한국어/일본어 권장·기본 (488MB)",
-     L"ggml-small.bin", 487601967LL,
-     "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-small.bin",
-     0.23},
-    {"medium", L"medium — 더 정확, 느림 (1.5GB)",
-     L"ggml-medium.bin", 1533763059LL,
-     "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
-     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-medium.bin",
-     0.70},
-    {"large-v3-turbo-q5_0",
-     L"large-v3-turbo 양자화 — 최고 수준 정확도, 중간 속도 (574MB)",
-     L"ggml-large-v3-turbo-q5_0.bin", 574041195LL,
-     "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
-     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-large-v3-turbo-q5_0.bin",
-     0.30},
-    {"large-v3-turbo",
-     L"large-v3-turbo — 최고 정확도, 느리고 큼 (1.6GB)",
-     L"ggml-large-v3-turbo.bin", 1624555275LL,
-     "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-     L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-     L"ggml-large-v3-turbo.bin",
-     0.45},
+     L"ggml-large-v2.bin",
+     0.60, false},
 };
 static const int kWhisperModelCount =
     (int)(sizeof(kWhisperModels) / sizeof(kWhisperModels[0]));
 static const WhisperModelSpec& WhisperModelById(const std::string& id) {
     for (auto& m : kWhisperModels)
         if (id == m.id) return m;
-    for (auto& m : kWhisperModels)  // unknown id -> default small
-        if (std::string(m.id) == "small") return m;
-    return kWhisperModels[0];
+    return kWhisperModels[0];  // unknown/removed id -> Cohere 2B
+}
+// Cohere Transcribe 2 supported languages (14). Anything else falls
+// back to whisper large-v2 so extraction never dead-ends.
+static bool CohereLangSupported(const std::string& code) {
+    static const char* kLangs[] = {"ar", "de", "el", "en", "es", "fr",
+                                   "it", "ja", "ko", "nl", "pl", "pt",
+                                   "vi", "zh"};
+    for (auto c : kLangs)
+        if (code == c) return true;
+    return false;
 }
 static std::wstring WhisperModelDir() {
     return AppDataDir() + L"\\models";
@@ -11790,6 +11788,9 @@ static std::wstring WhisperModelPath(const WhisperModelSpec& spec) {
 }
 static std::wstring WhisperExePath() {
     return ExeDir() + L"\\whisper-cli.exe";
+}
+static std::wstring CohereExePath() {
+    return ExeDir() + L"\\cohere\\cohere-cli.exe";
 }
 static long long FileSizeOf(const std::wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -11817,15 +11818,39 @@ static std::wstring WhisperModelInfoText(const WhisperModelSpec& spec) {
                 : L"아직 없음 — 생성할 때 한 번 내려받음 (진행률 표시, "
                   L"해시 검증)");
 }
-// Settings value -> whisper -l code. "auto" stays auto; the settings
-// combo stores target-style codes, so zh-CN maps to whisper's zh.
+// Settings value -> speech language code. "auto" stays auto; the
+// settings combo stores target-style codes, so zh-CN maps to zh.
+// Explicit codes outside the combo (CLI/settings file, e.g. ru/th)
+// pass through when they are known whisper languages, so the
+// Cohere-unsupported fallback to large-v2 can actually trigger;
+// anything unknown becomes auto.
 static std::string WhisperLangCode(const std::string& setting) {
-    static const char* kCodes[] = {"ko", "en", "ja", "zh", "es",
-                                   "fr", "de", "it", "pt"};
+    static const char* kCodes[] = {
+        "ar", "bg", "cs", "da", "de", "el", "en", "es", "fa", "fi",
+        "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "ms", "nl",
+        "no", "pl", "pt", "ro", "ru", "sv", "th", "tr", "uk", "vi",
+        "zh"};
     std::string base = BaseLangCode(setting);
     for (auto c : kCodes)
         if (base == c) return base;
     return "auto";
+}
+// Model actually used for a language: Cohere + an explicitly chosen
+// language outside its 14 falls back to whisper large-v2 (auto is
+// resolved inside cohere-cli and can still fall back at runtime).
+static const WhisperModelSpec& EffectiveModel(
+    const std::string& modelId, const std::string& langSetting,
+    bool& fellBack) {
+    const WhisperModelSpec& spec = WhisperModelById(modelId);
+    fellBack = false;
+    if (spec.cohere) {
+        std::string code = WhisperLangCode(langSetting);
+        if (code != "auto" && !CohereLangSupported(code)) {
+            fellBack = true;
+            return WhisperModelById("large-v2");
+        }
+    }
+    return spec;
 }
 // whisper-cli -pp line: "whisper_print_progress_callback: progress = 42%"
 static bool ParseWhisperProgress(const std::string& line, int& pct) {
@@ -11864,9 +11889,11 @@ static bool ParseWhisperSegmentEnd(const std::string& line, double& endSec) {
 // "ggml_vulkan: 0 = NVIDIA GeForce RTX 3090 (NVIDIA) | ...".
 static bool ParseWhisperGpuDevice(const std::string& line,
                                   std::string& name) {
-    size_t p = line.find("ggml_vulkan: 0 = ");
+    size_t p = line.find("ggml_vulkan: ");
     if (p == std::string::npos) return false;
-    p += 17;
+    p = line.find(" = ", p);
+    if (p == std::string::npos) return false;
+    p += 3;
     size_t e = line.find(" |", p);
     name = line.substr(p, e == std::string::npos ? std::string::npos
                                                  : e - p);
@@ -12279,7 +12306,8 @@ static bool DownloadFileWinHttp(
 static int RunCaptureProcess(
     const std::wstring& cmd, const std::atomic<bool>& cancel,
     const std::function<void(const std::string&)>& onLine,
-    std::string* tail = nullptr) {
+    std::string* tail = nullptr,
+    const std::wstring& extraEnv = L"") {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return -2;
@@ -12297,10 +12325,38 @@ static int RunCaptureProcess(
     cmdBuf.push_back(L'\0');
     // Below-normal priority: extraction/transcription must not starve
     // playback or UI input (whisper alone uses up to 8 threads).
+    // Optional one-variable environment override (v2.0.59: pin
+    // whisper's ggml Vulkan to the discrete GPU via
+    // GGML_VK_VISIBLE_DEVICES; without it whisper picks device 0,
+    // the AMD iGPU on the user PC).
+    std::vector<wchar_t> envBlock;
+    void* envPtr = nullptr;
+    DWORD createFlags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS;
+    if (!extraEnv.empty()) {
+        std::wstring name = extraEnv.substr(0, extraEnv.find(L'='));
+        LPWCH cur = GetEnvironmentStringsW();
+        if (cur) {
+            for (LPWCH e = cur; *e; e += wcslen(e) + 1) {
+                std::wstring entry = e;
+                if (_wcsnicmp(entry.c_str(), (name + L"=").c_str(),
+                              name.size() + 1) == 0)
+                    continue;
+                envBlock.insert(envBlock.end(), entry.begin(),
+                                entry.end());
+                envBlock.push_back(L'\0');
+            }
+            FreeEnvironmentStringsW(cur);
+        }
+        envBlock.insert(envBlock.end(), extraEnv.begin(),
+                        extraEnv.end());
+        envBlock.push_back(L'\0');
+        envBlock.push_back(L'\0');
+        envPtr = envBlock.data();
+        createFlags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     BOOL started = CreateProcessW(
         nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr,
-        &si, &pi);
+        createFlags, envPtr, nullptr, &si, &pi);
     CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!started) {
@@ -12356,7 +12412,7 @@ struct WhisperJob {
     std::wstring mediaPath;
     int audioFfIndex = -1;      // ffmpeg stream index; -1 = first audio
     double durationSec = 0;     // for progress/estimate; 0 = unknown
-    std::string modelId = "small";
+    std::string modelId = "cohere-2b";
     std::string langSetting = "auto";
     std::string deviceSetting = "auto";  // auto/gpu/cpu (snapshot)
     std::string subFormat = "smi";  // snapshot of g_set.subFileFormat
@@ -12381,6 +12437,40 @@ static void WhisperProgress(WhisperJob& job, int pct,
 }
 static void WhisperLog(WhisperJob& job, const std::wstring& text) {
     if (job.log) job.log(text);
+}
+// Discrete-GPU Vulkan index via cohere-cli --list-devices (its ggml
+// enumeration matches whisper's: measured 0=AMD iGPU, 1=RTX 3090).
+// -1 = no discrete GPU / helper missing. Cached per process.
+static int DiscreteVulkanIndex(std::wstring& descOut) {
+    static int cached = -2;
+    static std::wstring cachedDesc;
+    if (cached != -2) {
+        descOut = cachedDesc;
+        return cached;
+    }
+    cached = -1;
+    if (FileExists(CohereExePath())) {
+        std::atomic<bool> noCancel{false};
+        RunCaptureProcess(
+            QuoteArg(CohereExePath()) + L" --list-devices", noCancel,
+            [&](const std::string& line) {
+                // EP_DEVICE vulkan=1 type=1 kind=vulkan desc=...
+                if (line.rfind("EP_DEVICE ", 0) != 0) return;
+                int vk = -1, type = -1;
+                if (sscanf_s(line.c_str(),
+                             "EP_DEVICE vulkan=%d type=%d", &vk,
+                             &type) != 2)
+                    return;
+                if (type == 1 && vk >= 0 && cached < 0) {
+                    cached = vk;
+                    size_t d = line.find("desc=");
+                    if (d != std::string::npos)
+                        cachedDesc = Utf8ToWide(line.substr(d + 5));
+                }
+            });
+    }
+    descOut = cachedDesc;
+    return cached;
 }
 static std::wstring WhisperTempDir() {
     wchar_t dir[MAX_PATH] = {};
@@ -12529,11 +12619,20 @@ static std::wstring EnsureVadModel(WhisperJob& job) {
                         L". 무음/음악 구간 환각 문구는 필터로 제거합니다.");
     return L"";
 }
-// Full pipeline: model -> 16kHz WAV extract -> whisper-cli -> subtitle.
-// Runs on a worker thread; progress percent is overall (model download
-// 0..40 when needed, extraction next, recognition to 100).
+// Full pipeline: model -> 16kHz WAV extract -> cohere-cli/whisper-cli
+// -> subtitle. Runs on a worker thread; progress percent is overall
+// (model download 0..40 when needed, extraction next, recognition
+// to 100). Cohere + unsupported language (explicit, or auto-detected
+// inside cohere-cli) falls back to whisper large-v2 (v2.0.59).
 static bool RunWhisperJob(WhisperJob& job) {
-    const WhisperModelSpec& spec = WhisperModelById(job.modelId);
+    bool langFellBack = false;
+    const WhisperModelSpec* specPtr =
+        &EffectiveModel(job.modelId, job.langSetting, langFellBack);
+    if (specPtr->cohere && !FileExists(CohereExePath())) {
+        langFellBack = true;  // helper missing: whisper still works
+        specPtr = &WhisperModelById("large-v2");
+    }
+    const WhisperModelSpec& spec = *specPtr;
     std::wstring modelPath = WhisperModelPath(spec);
     bool needDownload = FileSizeOf(modelPath) != spec.size;
     int extractFrom = needDownload ? 40 : 0;
@@ -12550,7 +12649,11 @@ static bool RunWhisperJob(WhisperJob& job) {
                              ? L" · 길이 " +
                                    Utf8ToWide(FmtTime(job.durationSec))
                              : std::wstring()));
-    if (!FileExists(WhisperExePath())) {
+    if (langFellBack)
+        WhisperLog(job,
+                   L"Cohere가 지원하지 않는 언어라 whisper large-v2로 "
+                   L"전환해 추출합니다 (지원 14개 언어 외).");
+    if (!spec.cohere && !FileExists(WhisperExePath())) {
         job.state = 3;
         job.message = L"음성인식 엔진(whisper-cli.exe)을 찾을 수 없습니다. "
                       L"EasyPlayer를 다시 설치해주세요.";
@@ -12686,125 +12789,286 @@ static bool RunWhisperJob(WhisperJob& job) {
     int vadSegments = -1;
     std::string tail;
     int code = 1;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        bool useGpu = wantGpu && attempt == 0;
-        if (attempt > 0) {
-            DeleteFileW(srtPath.c_str());
-            WhisperLog(job, L"GPU 전사에 실패해 CPU로 다시 시도합니다.");
-        }
-        std::wstring cmd = WhisperTranscribeCommand(
-            modelPath, wavPath, lang, srtBase, threads, useGpu, vadPath);
-        WhisperLog(job, L"전사 시작: whisper " + Utf8ToWide(spec.id) +
-                            L", 언어 " + WhisperLangLabel(job.langSetting) +
-                            L", 장치 설정 " +
-                            WhisperDeviceLabel(job.deviceSetting) +
-                            (useGpu ? L" (GPU 사용 시도)"
-                                    : L" (CPU " +
-                                          std::to_wstring(threads) +
-                                          L"스레드)"));
-        int bestPct = 0;
-        segCount = 0;
-        int lastSegLogPct = -10;
-        bool detectedLogged = false;
-        bool deviceLogged = false;
-        std::string gpuName;
-        tail.clear();
-        code = RunCaptureProcess(
-            cmd, job.cancel,
-            [&](const std::string& line) {
-                std::string name;
-                if (ParseWhisperGpuDevice(line, name) && gpuName.empty())
-                    gpuName = name;
-                if (!deviceLogged &&
-                    line.find("found GPU device") != std::string::npos) {
-                    deviceLogged = true;
-                    job.usedDevice =
-                        L"GPU" + (gpuName.empty()
-                                      ? std::wstring()
-                                      : L" (" + Utf8ToWide(gpuName) + L")");
-                    WhisperLog(job, L"사용 장치: " + job.usedDevice +
-                                        L" (Vulkan)");
-                } else if (!deviceLogged &&
-                           line.find("no GPU found") !=
-                               std::string::npos) {
-                    deviceLogged = true;
-                    job.usedDevice = L"CPU";
-                    WhisperLog(job,
-                               useGpu ? L"사용 장치: CPU (GPU를 찾지 못해 "
-                                        L"자동 폴백, " +
-                                            std::to_wstring(threads) +
-                                            L"스레드)"
-                                      : L"사용 장치: CPU (" +
-                                            std::to_wstring(threads) +
-                                            L"스레드)");
-                }
-                int vadN = -1;
-                if (ParseWhisperVadSegments(line, vadN)) {
-                    vadSegments = vadN;
-                    WhisperLog(job, L"VAD 음성 구간: " +
-                                        std::to_wstring(vadN) + L"개");
-                }
-                std::string detected;
-                if (ParseWhisperDetectedLang(line, detected)) {
-                    job.detectedLang = detected;
-                    if (!detectedLogged) {
-                        detectedLogged = true;
-                        WhisperLog(job, L"언어 자동인식 결과: " +
-                                            LangLabelForTarget(
-                                                detected == "zh" ? "zh-CN"
-                                                                 : detected) +
-                                            L" (" + Utf8ToWide(detected) +
-                                            L")");
-                    }
-                }
-                int pct = -1;
-                if (ParseWhisperProgress(line, pct))
-                    bestPct = std::max(bestPct, pct);
-                double endSec = 0;
-                bool isSegment = ParseWhisperSegmentEnd(line, endSec);
-                if (isSegment) {
-                    segCount++;
-                    if (job.durationSec > 0)
-                        bestPct = std::max(
-                            bestPct, (int)(endSec * 100 / job.durationSec));
-                    int segPct = job.durationSec > 0
-                                     ? (int)(endSec * 100 / job.durationSec)
-                                     : segCount;
-                    if (segPct >= lastSegLogPct + 10 || segCount == 1) {
-                        lastSegLogPct = segPct;
+    const WhisperModelSpec* curSpec = &spec;
+    std::wstring curModelPath = modelPath;
+    // Discrete GPU pin for whisper (v2.0.59): without it ggml picks
+    // Vulkan device 0 = the AMD iGPU on the user PC. Cohere picks the
+    // discrete GPU itself inside cohere-cli.
+    std::wstring gpuDesc;
+    int vkIndex = wantGpu ? DiscreteVulkanIndex(gpuDesc) : -1;
+    if (wantGpu && vkIndex >= 0)
+        WhisperLog(job, L"외장 GPU 우선 사용: " + gpuDesc +
+                            L" (Vulkan 장치 " +
+                            std::to_wstring(vkIndex) + L")");
+    for (int round = 0; round < 2; round++) {
+        bool cohereFallback = false;
+        std::string fallbackLang;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            bool useGpu = wantGpu && attempt == 0;
+            if (attempt > 0) {
+                DeleteFileW(srtPath.c_str());
+                WhisperLog(job,
+                           L"GPU 전사에 실패해 CPU로 다시 시도합니다.");
+            }
+            std::wstring cmd;
+            std::wstring extraEnv;
+            if (curSpec->cohere) {
+                cmd = QuoteArg(CohereExePath()) + L" --model " +
+                      QuoteArg(curModelPath) + L" --wav " +
+                      QuoteArg(wavPath) + L" --srt " +
+                      QuoteArg(srtPath) + L" --lang " +
+                      Utf8ToWide(lang) + L" --device " +
+                      (useGpu ? L"auto" : L"cpu") +
+                      (vadUsed ? L" --vad " + QuoteArg(vadPath)
+                               : std::wstring());
+            } else {
+                cmd = WhisperTranscribeCommand(curModelPath, wavPath,
+                                               lang, srtBase, threads,
+                                               useGpu, vadPath);
+                if (useGpu && vkIndex >= 0)
+                    extraEnv = L"GGML_VK_VISIBLE_DEVICES=" +
+                               std::to_wstring(vkIndex);
+            }
+            WhisperLog(job,
+                       L"전사 시작: " +
+                           std::wstring(curSpec->cohere ? L"Cohere "
+                                                        : L"whisper ") +
+                           Utf8ToWide(curSpec->id) + L", 언어 " +
+                           WhisperLangLabel(job.langSetting) +
+                           L", 장치 설정 " +
+                           WhisperDeviceLabel(job.deviceSetting) +
+                           (useGpu ? L" (GPU 사용 시도)"
+                                   : L" (CPU " +
+                                         std::to_wstring(threads) +
+                                         L"스레드)"));
+            int bestPct = 0;
+            segCount = 0;
+            int lastSegLogPct = -10;
+            bool detectedLogged = false;
+            bool deviceLogged = false;
+            std::string gpuName;
+            tail.clear();
+            code = RunCaptureProcess(
+                cmd, job.cancel,
+                [&](const std::string& line) {
+                    // --- cohere-cli machine lines ---
+                    if (line.rfind("EP_USED_DEVICE ", 0) == 0) {
+                        deviceLogged = true;
+                        job.usedDevice =
+                            Utf8ToWide(line.substr(15));
                         WhisperLog(job,
-                                   L"전사 진행: 영상 " +
-                                       Utf8ToWide(FmtTime(endSec)) +
-                                       (job.durationSec > 0
-                                            ? L" / " +
-                                                  Utf8ToWide(FmtTime(
-                                                      job.durationSec)) +
-                                                  L" (" +
-                                                  std::to_wstring(
-                                                      std::clamp(segPct, 0,
-                                                                 100)) +
-                                                  L"%)"
-                                            : std::wstring()) +
-                                       L", 자막 " +
-                                       std::to_wstring(segCount) +
-                                       L"줄 생성됨");
+                                   L"사용 장치: " + job.usedDevice);
+                        return;
                     }
-                }
-                if (pct >= 0 || endSec > 0) {
-                    long long elapsed = (NowMs() - recogStart) / 1000;
-                    std::wstring text = L"파일 처음부터 음성인식 중… " +
-                                        std::to_wstring(bestPct) + L"%";
-                    if (endSec > 0)
-                        text += L" (영상 " +
-                                Utf8ToWide(FmtTime(endSec)) + L" 지점)";
-                    text += L", 경과 " + Utf8ToWide(FmtTime((double)elapsed));
-                    phase(recogFrom, 100)(std::clamp(bestPct, 0, 100), text);
-                }
-            },
-            &tail);
-        if (code == -1 || job.cancel) break;
-        if (code == 0 && FileExists(srtPath)) break;
-        if (!useGpu) break;  // CPU attempt failed: no further fallback
+                    if (line.rfind("EP_VAD_SEGMENTS ", 0) == 0) {
+                        vadSegments = atoi(line.c_str() + 16);
+                        if (vadSegments >= 0)
+                            WhisperLog(job, L"VAD 음성 구간: " +
+                                                std::to_wstring(
+                                                    vadSegments) +
+                                                L"개");
+                        return;
+                    }
+                    if (line.rfind("EP_DETECTED_LANG ", 0) == 0) {
+                        std::string d = line.substr(17);
+                        if (!d.empty() && d.back() == '\r')
+                            d.pop_back();
+                        if (d != "auto") job.detectedLang = d;
+                        if (lang == "auto")
+                            WhisperLog(
+                                job, L"언어 자동인식 결과: " +
+                                         (d == "auto"
+                                              ? std::wstring(
+                                                    L"자동 (라틴 문자권)")
+                                              : LangLabelForTarget(
+                                                    d == "zh" ? "zh-CN"
+                                                              : d) +
+                                                    L" (" +
+                                                    Utf8ToWide(d) +
+                                                    L")"));
+                        return;
+                    }
+                    if (line.rfind("EP_FALLBACK_LANG ", 0) == 0) {
+                        fallbackLang = line.substr(17);
+                        if (!fallbackLang.empty() &&
+                            fallbackLang.back() == '\r')
+                            fallbackLang.pop_back();
+                        return;
+                    }
+                    if (line.rfind("EP_PROGRESS ", 0) == 0) {
+                        int done = 0, total = 0;
+                        long long endMs = 0;
+                        if (sscanf_s(line.c_str(),
+                                     "EP_PROGRESS %d %d %lld", &done,
+                                     &total, &endMs) == 3) {
+                            double endSec = endMs / 1000.0;
+                            if (job.durationSec > 0)
+                                bestPct = std::max(
+                                    bestPct,
+                                    (int)(endSec * 100 /
+                                          job.durationSec));
+                            else if (total > 0)
+                                bestPct = std::max(
+                                    bestPct, done * 100 / total);
+                            long long elapsed =
+                                (NowMs() - recogStart) / 1000;
+                            phase(recogFrom, 100)(
+                                std::clamp(bestPct, 0, 100),
+                                L"파일 처음부터 음성인식 중… " +
+                                    std::to_wstring(bestPct) +
+                                    L"% (영상 " +
+                                    Utf8ToWide(FmtTime(endSec)) +
+                                    L" 지점), 경과 " +
+                                    Utf8ToWide(
+                                        FmtTime((double)elapsed)));
+                        }
+                        return;
+                    }
+                    if (line.rfind("EP_CUES ", 0) == 0) {
+                        segCount = atoi(line.c_str() + 8);
+                        return;
+                    }
+                    if (line.rfind("EP_", 0) == 0) return;
+                    // --- whisper-cli lines ---
+                    std::string name;
+                    if (ParseWhisperGpuDevice(line, name) &&
+                        gpuName.empty())
+                        gpuName = name;
+                    if (!deviceLogged &&
+                        line.find("found GPU device") !=
+                            std::string::npos) {
+                        deviceLogged = true;
+                        job.usedDevice =
+                            L"GPU" +
+                            (gpuName.empty()
+                                 ? std::wstring()
+                                 : L" (" + Utf8ToWide(gpuName) + L")");
+                        WhisperLog(job, L"사용 장치: " +
+                                            job.usedDevice +
+                                            L" (Vulkan)");
+                    } else if (!deviceLogged &&
+                               line.find("no GPU found") !=
+                                   std::string::npos) {
+                        deviceLogged = true;
+                        job.usedDevice = L"CPU";
+                        WhisperLog(
+                            job,
+                            useGpu
+                                ? L"사용 장치: CPU (GPU를 찾지 못해 "
+                                  L"자동 폴백, " +
+                                      std::to_wstring(threads) +
+                                      L"스레드)"
+                                : L"사용 장치: CPU (" +
+                                      std::to_wstring(threads) +
+                                      L"스레드)");
+                    }
+                    int vadN = -1;
+                    if (ParseWhisperVadSegments(line, vadN)) {
+                        vadSegments = vadN;
+                        WhisperLog(job, L"VAD 음성 구간: " +
+                                            std::to_wstring(vadN) +
+                                            L"개");
+                    }
+                    std::string detected;
+                    if (ParseWhisperDetectedLang(line, detected)) {
+                        job.detectedLang = detected;
+                        if (!detectedLogged) {
+                            detectedLogged = true;
+                            WhisperLog(
+                                job,
+                                L"언어 자동인식 결과: " +
+                                    LangLabelForTarget(
+                                        detected == "zh" ? "zh-CN"
+                                                         : detected) +
+                                    L" (" + Utf8ToWide(detected) +
+                                    L")");
+                        }
+                    }
+                    int pct = -1;
+                    if (ParseWhisperProgress(line, pct))
+                        bestPct = std::max(bestPct, pct);
+                    double endSec = 0;
+                    bool isSegment =
+                        ParseWhisperSegmentEnd(line, endSec);
+                    if (isSegment) {
+                        segCount++;
+                        if (job.durationSec > 0)
+                            bestPct = std::max(
+                                bestPct,
+                                (int)(endSec * 100 / job.durationSec));
+                        int segPct =
+                            job.durationSec > 0
+                                ? (int)(endSec * 100 / job.durationSec)
+                                : segCount;
+                        if (segPct >= lastSegLogPct + 10 ||
+                            segCount == 1) {
+                            lastSegLogPct = segPct;
+                            WhisperLog(
+                                job,
+                                L"전사 진행: 영상 " +
+                                    Utf8ToWide(FmtTime(endSec)) +
+                                    (job.durationSec > 0
+                                         ? L" / " +
+                                               Utf8ToWide(FmtTime(
+                                                   job.durationSec)) +
+                                               L" (" +
+                                               std::to_wstring(
+                                                   std::clamp(segPct, 0,
+                                                              100)) +
+                                               L"%)"
+                                         : std::wstring()) +
+                                    L", 자막 " +
+                                    std::to_wstring(segCount) +
+                                    L"줄 생성됨");
+                        }
+                    }
+                    if (pct >= 0 || endSec > 0) {
+                        long long elapsed =
+                            (NowMs() - recogStart) / 1000;
+                        std::wstring text =
+                            L"파일 처음부터 음성인식 중… " +
+                            std::to_wstring(bestPct) + L"%";
+                        if (endSec > 0)
+                            text += L" (영상 " +
+                                    Utf8ToWide(FmtTime(endSec)) +
+                                    L" 지점)";
+                        text += L", 경과 " +
+                                Utf8ToWide(FmtTime((double)elapsed));
+                        phase(recogFrom, 100)(
+                            std::clamp(bestPct, 0, 100), text);
+                    }
+                },
+                &tail, extraEnv);
+            if (code == -1 || job.cancel) break;
+            if (curSpec->cohere && code == 3) {
+                cohereFallback = true;
+                break;
+            }
+            if (code == 0 && FileExists(srtPath)) break;
+            if (!useGpu) break;  // CPU failed: no further fallback
+        }
+        if (!cohereFallback || job.cancel) break;
+        // Auto-detected language is outside Cohere's 14: switch to
+        // whisper large-v2 on the same extracted WAV.
+        WhisperLog(job,
+                   L"자동인식된 언어(" + Utf8ToWide(fallbackLang) +
+                       L")는 Cohere 지원 14개 언어에 없어 whisper "
+                       L"large-v2로 전환해 추출합니다.");
+        curSpec = &WhisperModelById("large-v2");
+        if (!FileExists(WhisperExePath())) {
+            code = 1;
+            break;
+        }
+        if (!EnsureWhisperModel(job, *curSpec, curModelPath,
+                                phase(recogFrom, 100))) {
+            cleanup();
+            return false;
+        }
+        if (!fallbackLang.empty()) {
+            lang = fallbackLang;
+            job.detectedLang = fallbackLang;
+        }
+        DeleteFileW(srtPath.c_str());
     }
     if (code == -1 || job.cancel) {
         cleanup();
@@ -12816,7 +13080,7 @@ static bool RunWhisperJob(WhisperJob& job) {
     if (code != 0 || !FileExists(srtPath)) {
         cleanup();
         job.state = 3;
-        job.message = L"음성인식에 실패했습니다 (whisper 종료 코드 " +
+        job.message = L"음성인식에 실패했습니다 (엔진 종료 코드 " +
                       std::to_wstring(code) + L").";
         WhisperLog(job, L"오류: " + job.message);
         return false;
@@ -13319,7 +13583,9 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             return;
         }
     }
-    const WhisperModelSpec& spec = WhisperModelById(modelId);
+    bool uiFellBack = false;
+    const WhisperModelSpec& spec =
+        EffectiveModel(modelId, langSetting, uiFellBack);
     bool needDownload = FileSizeOf(WhisperModelPath(spec)) != spec.size;
     // Reset per-run state; the window and its log survive reruns.
     ui->cancelAll = false;
@@ -13341,6 +13607,9 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                Utf8ToWide(spec.id) + L" · 형식: " +
                (subFormat == "srt" ? L"SRT" : L"SMI") + L" · 파일 " +
                std::to_wstring(files.size()) + L"개";
+    if (uiFellBack)
+        ui->text += L"\nCohere 미지원 언어라 whisper large-v2로 "
+                    L"전환합니다.";
     if (needDownload)
         ui->text += L"\n처음 한 번 모델(" +
                     std::to_wstring(spec.size / (1024 * 1024)) +
@@ -19062,7 +19331,9 @@ static void CreateSettingsTab(HWND hwnd, int tab) {
             note(5, L"영상 자막 추출: 아래 버튼으로 추출 창을 열면 "
                     L"현재 재생 파일이 선택된 상태로 나옵니다. 파일 "
                     L"처음부터 끝까지 인식하고 음성 언어 기본값은 "
-                    L"자동인식입니다 (위 크롬 자막 언어와 별개).",
+                    L"자동인식입니다 (위 크롬 자막 언어와 별개). "
+                    L"Cohere 미지원 언어는 whisper large-v2로 "
+                    L"자동 전환됩니다.",
                  y, 36);
             y += 40;
             {
@@ -21407,7 +21678,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.58", std::wstring(kAppVersion) == L"2.0.58",
+    all &= check("version is 2.0.59", std::wstring(kAppVersion) == L"2.0.59",
                  WideToUtf8(kAppVersion));
     // Recent-file recording defaults OFF on a fresh install
     // (v2.0.58 user): no settings file, or a file without the
@@ -23033,17 +23304,31 @@ static int RunSelfTest(const std::wstring& file) {
             ParseWhisperSegmentEnd(
                 "[00:01:23.000 --> 00:01:25.500] hello", endSec) &&
             std::fabs(endSec - 85.5) < 0.01;
+        bool fb = false;
         bool modelOk =
-            kWhisperModelCount == 6 &&
-            WhisperModelById("tiny").size == 77691713LL &&
-            WhisperModelById("base").size == 147951465LL &&
-            WhisperModelById("small").size == 487601967LL &&
-            WhisperModelById("medium").size == 1533763059LL &&
-            WhisperModelById("large-v3-turbo-q5_0").size ==
-                574041195LL &&
-            WhisperModelById("large-v3-turbo").size == 1624555275LL &&
-            std::string(WhisperModelById("bogus").id) == "small" &&
-            Settings().whisperModel == "small" &&
+            kWhisperModelCount == 2 &&
+            std::string(kWhisperModels[0].id) == "cohere-2b" &&
+            kWhisperModels[0].cohere &&
+            WhisperModelById("cohere-2b").size == 1404711296LL &&
+            std::string(kWhisperModels[1].id) == "large-v2" &&
+            !kWhisperModels[1].cohere &&
+            WhisperModelById("large-v2").size == 3094623691LL &&
+            std::string(WhisperModelById("small").id) == "cohere-2b" &&
+            std::string(WhisperModelById("bogus").id) == "cohere-2b" &&
+            Settings().whisperModel == "cohere-2b" &&
+            CohereLangSupported("ko") && CohereLangSupported("ja") &&
+            CohereLangSupported("zh") && CohereLangSupported("ar") &&
+            !CohereLangSupported("ru") &&
+            !CohereLangSupported("th") &&
+            std::string(EffectiveModel("cohere-2b", "ko", fb).id) ==
+                "cohere-2b" && !fb &&
+            std::string(EffectiveModel("cohere-2b", "auto", fb).id) ==
+                "cohere-2b" && !fb &&
+            std::string(EffectiveModel("cohere-2b", "ru", fb).id) ==
+                "large-v2" && fb &&
+            std::string(EffectiveModel("large-v2", "ru", fb).id) ==
+                "large-v2" && !fb &&
+            WhisperLangCode("ru") == "ru" &&
             WhisperLangCode("auto") == "auto" &&
             WhisperLangCode("ko") == "ko" &&
             WhisperLangCode("zh-CN") == "zh" &&
@@ -23063,7 +23348,7 @@ static int RunSelfTest(const std::wstring& file) {
             std::string gpuName;
             modelOk = modelOk &&
                 ParseWhisperGpuDevice(
-                    "ggml_vulkan: 0 = NVIDIA GeForce RTX 3090 (NVIDIA) | uma: 0",
+                    "ggml_vulkan: 1 = NVIDIA GeForce RTX 3090 (NVIDIA) | uma: 0",
                     gpuName) &&
                 gpuName == "NVIDIA GeForce RTX 3090 (NVIDIA)" &&
                 !ParseWhisperGpuDevice("no GPU found", gpuName);
@@ -23106,8 +23391,7 @@ static int RunSelfTest(const std::wstring& file) {
             modelOk = modelOk && strlen(m.sha256) == 64 && m.size > 0 &&
                       std::wstring(m.url).find(m.fileName) !=
                           std::wstring::npos &&
-                      std::wstring(m.url).find(
-                          L"huggingface.co/ggerganov/whisper.cpp") !=
+                      std::wstring(m.url).find(L"huggingface.co/") !=
                           std::wstring::npos;
         }
         std::wstring dir = L"D:\\tmp\\easyplayer_selftest_whisper";
@@ -23155,7 +23439,7 @@ static int RunSelfTest(const std::wstring& file) {
                             "a9cb410ff61f20015ad";
         DeleteFileW(abcPath.c_str());
         // settings roundtrip for the whisper fields
-        g_set.whisperModel = "large-v3-turbo";
+        g_set.whisperModel = "large-v2";
         g_set.whisperLang = "ja";
         g_set.whisperDevice = "gpu";
         g_set.whisperAutoTranslate = true;
@@ -23163,21 +23447,33 @@ static int RunSelfTest(const std::wstring& file) {
         SaveSettings();
         g_set = Settings();
         LoadSettings();
-        bool settingsOk = g_set.whisperModel == "large-v3-turbo" &&
+        bool settingsOk = g_set.whisperModel == "large-v2" &&
                           g_set.whisperLang == "ja" &&
                           g_set.whisperDevice == "gpu" &&
                           g_set.whisperAutoTranslate &&
                           g_set.subFileFormat == "srt";
+        // removed-model setting migrates to Cohere 2B (v2.0.59)
+        g_set.whisperModel = "small";
+        SaveSettings();
+        g_set = Settings();
+        LoadSettings();
+        settingsOk = settingsOk && g_set.whisperModel == "cohere-2b";
         g_set = Settings();
         SaveSettings();
-        // bundled engine actually runs (packaging guard)
+        // bundled engines actually run (packaging guard)
         std::atomic<bool> noCancel{false};
         std::string helpTail;
         int helpCode = RunCaptureProcess(
             QuoteArg(WhisperExePath()) + L" --help", noCancel, nullptr,
             &helpTail);
+        std::string devTail;
+        int devCode = RunCaptureProcess(
+            QuoteArg(CohereExePath()) + L" --list-devices", noCancel,
+            nullptr, &devTail);
         bool engineOk = FileExists(WhisperExePath()) && helpCode == 0 &&
-                        helpTail.find("whisper") != std::string::npos;
+                        helpTail.find("whisper") != std::string::npos &&
+                        FileExists(CohereExePath()) && devCode == 0 &&
+                        devTail.find("EP_DEVICE") != std::string::npos;
         // ffmpeg extraction shape used by the job (16kHz mono WAV)
         bool wavOk = true;
         std::string wavDetail = "no file";
@@ -23663,7 +23959,7 @@ static int RunSelfTest(const std::wstring& file) {
             g_set.recentOn = true; g_set.recent = {file};
             g_set.skipSec = 10;
             g_set.theme = "green";
-            g_set.whisperModel = "small";
+            g_set.whisperModel = "cohere-2b";
             ApplyTheme(ThemeIndexFromName("green"));
             SaveSettings();
             ApplyMpvSettings();
@@ -24768,7 +25064,7 @@ static int RunSelfTest(const std::wstring& file) {
         g_set.updateAuto = false;
         g_set.ccOn = true;
         g_set.skipSec = 30;
-        g_set.whisperModel = "base";
+        g_set.whisperModel = "large-v2";
         g_set.subFileFormat = "srt";
         SaveSettings();
         HWND dlg = CreateSettingsWindow(nullptr, 0, false);
@@ -24779,7 +25075,7 @@ static int RunSelfTest(const std::wstring& file) {
                       !g_ctl.audioDevice && !g_ctl.assocVideo[0];
         if (dlg) SendMessageW(dlg, WM_COMMAND, SID_OK, 0);
         lazyOk = lazyOk && !g_settingsWnd && g_set.ccOn &&
-                 g_set.skipSec == 30 && g_set.whisperModel == "base" &&
+                 g_set.skipSec == 30 && g_set.whisperModel == "large-v2" &&
                  g_set.subFileFormat == "srt" && !g_set.captionOn;
         all &= check("settings lazy tabs open fast + unvisited preserved (v2.0.40)",
                      lazyOk);
@@ -25295,19 +25591,19 @@ static int RunSelfTest(const std::wstring& file) {
         if (g_progressWnd) SendMessageW(g_progressWnd, WM_CLOSE, 0, 0);
         pump(100);
         bool batchClosed = !g_progressWnd;
-        // Real extraction (tiny model) + settings open at the same
+        // Real extraction (Cohere 2B) + settings open at the same
         // time: pause/seek/rate/menu/file-switch must all work and
         // the extraction must still finish and save its .smi.
         bool liveOk = true;
-        std::string liveNote = "skipped(no tiny/file)";
+        std::string liveNote = "skipped(no cohere/file)";
         if (!file.empty() &&
-            WhisperModelDownloaded(WhisperModelById("tiny"))) {
+            WhisperModelDownloaded(WhisperModelById("cohere-2b"))) {
             std::wstring dir = L"D:\\tmp\\easyplayer_selftest_modeless";
             SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
             std::wstring copy = dir + L"\\movie.mkv";
             CopyFileW(file.c_str(), copy.c_str(), FALSE);
             DeleteFileW((dir + L"\\movie.smi").c_str());
-            g_set.whisperModel = "tiny";
+            g_set.whisperModel = "cohere-2b";
             g_set.whisperLang = "auto";
             g_set.subFileFormat = "smi";
             StartWhisperForFiles(fakeMain, {copy});
@@ -28576,7 +28872,7 @@ static int RunSaveSubtitleCli(const std::wstring& input,
 // EasyPlayer.exe --bench <media-file>
 // Measures the hot paths a user feels: mpv init, file open to
 // duration, seek settle, menu build, folder collect/sort of 1000
-// files, settings save/load, and whisper tiny/small transcription
+// files, settings save/load, and Cohere/whisper transcription
 // of the given file. Writes D:\tmp\easyplayer_bench.log. Uses a
 // temp settings file; user settings are untouched.
 static int RunBench(const std::wstring& file) {
@@ -28758,7 +29054,7 @@ static int RunBench(const std::wstring& file) {
         line(b);
     }
     if (!file.empty()) {
-        for (const char* model : {"tiny", "small"}) {
+        for (const char* model : {"cohere-2b", "large-v2"}) {
             if (!WhisperModelDownloaded(WhisperModelById(model))) {
                 line(std::string("whisper_") + model + "_ms=skipped");
                 continue;

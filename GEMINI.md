@@ -117,7 +117,9 @@ versions.json `easyplayer` 항목, GitHub `endingx81/easyplayer` 저장소를 �
   창 보이기/숨기기 토글은 만들지 않는다. 켜고 끄는 토글은 크롬 실시간 자막 자체다.
 - **동봉 파일**: `EasyPlayer.exe`, `libmpv-2.dll`, `ffmpeg.exe`, `LICENSE-mpv.txt`,
   `LICENSE-ffmpeg.txt`, whisper 일습(`whisper-cli.exe`/`whisper.dll`/`ggml*.dll`
-  + `ggml-vulkan.dll`, v2.0.24부터 GPU 추출용) + `LICENSE-whisper.txt`.
+  + `ggml-vulkan.dll`, v2.0.24부터 GPU 추출용) + `LICENSE-whisper.txt`,
+  Cohere 일습(`cohere\cohere-cli.exe`+자체 `transcribe.dll`/`ggml*.dll`,
+  v2.0.59부터, whisper와 ggml 이름 충돌로 별도 폴더) + `LICENSE-cohere.txt`.
   libmpv/ffmpeg 모두 GPL 계열이라 라이선스 고지를 함께 배포한다.
 
 ## 핵심 확인 결과 (2026-12-20 사용자 실기)
@@ -2466,3 +2468,62 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (2개만), programs 수동 배포(EasyPlayer만, 카드 v2.0.58·
   버튼 한글 정상·versions.json 해시/크기·구 v2.0.57 서버
   파일 삭제·라이브 200/크기/해시 일치). 설치는 사용자 몫(⬆).
+
+### v2.0.59 자막 추출 모델 개편: Cohere 2B 기본 + whisper large-v2만 (2026-12-26)
+
+- 배경(사용자 결정): "cohere 2b추가하고 whisper largev2만 남겨".
+  평가 실측 — Cohere Transcribe 2 (2B) Q4_K_M GGUF(1.40GB)는
+  BF16(4.34GB)과 오류율 동일, RTX 3090 Vulkan 약 97배속.
+- **모델 목록은 정확히 2개**: `cohere-2b`(기본,
+  cohere-transcribe-2.0-Q4_K_M.gguf 1,404,711,296B, SHA-256
+  27ce7f9d…, handy-computer/cohere-transcribe-2.0-gguf, Apache 2.0)
+  + `large-v2`(ggml-large-v2.bin 3,094,623,691B, SHA-256
+  9a423fe4…, ggerganov/whisper.cpp). tiny/base/small/medium/
+  large-v3-turbo-q5_0/large-v3-turbo 제거. 제거된 모델을 가리키는
+  기존 설정은 로드 시 cohere-2b로 마이그레이션. 첫 사용 시 기존
+  방식대로 다운로드+크기/SHA-256 검증.
+- **Cohere 실행은 `cohere\cohere-cli.exe` 헬퍼**(소스
+  `src/cohere-cli.cpp`, 헤더 `third_party/transcribe/`, 빌드
+  `tools/build-cohere.ps1`): transcribe.cpp v0.6.0의
+  transcribe.dll+ggml*.dll을 whisper와 이름이 겹쳐 별도 폴더에
+  동봉하고 로드 경로를 분리했다. Silero VAD(ggml-silero-v6.2.0.bin을
+  transcribe.cpp VAD 역할로 로드) 청킹(간격 0.7초 병합·최대 30초·
+  패드 0.2초) 후 청크마다 언어 지정+단어 타임스탬프로 전사해
+  문장부호/6초/42자(ja·zh 28자)/0.8초 간격으로 자막 줄을 나눈다.
+  자동인식은 첫 청크에서 언어를 감지해(모델 LANGID/문자권 판별)
+  지정 언어로 다시 돌린다 — 자동 상태 단어 타임스탬프가 뭉개지는
+  실측(ja 전체가 한 단어) 때문. 무음/음악은 VAD 구간 0개로 환각
+  없이 종료(자막 파일 안 만듦).
+- **언어 폴백**: Cohere 지원 14개(ar de el en es fr it ja ko nl pl
+  pt vi zh) 외 언어를 명시 선택하거나 자동인식 결과가 그 외면
+  whisper large-v2로 안내 로그와 함께 자동 전환해 추출이 막히지
+  않는다. 추출 창/설정 표시도 전환된 모델 기준으로 나온다.
+- **GPU 장치 선택**: Cohere는 헬퍼가 외장 GPU(타입 GPU)를 먼저
+  고르고 없으면 내장 GPU→CPU. whisper는 기존에 장치 지정이 없어
+  AMD 내장 GPU(Vulkan 0)로 잡히던 버그를 고쳐, 헬퍼
+  `--list-devices`로 외장 GPU의 Vulkan 인덱스를 찾아
+  `GGML_VK_VISIBLE_DEVICES`로 고정한다(실측 1=RTX 3090). 추출
+  로그에 사용 장치를 표시한다.
+- 라이선스: `LICENSE-cohere.txt`(Cohere Apache 2.0 전문 +
+  transcribe.cpp MIT) 동봉. 설치 용량: Setup.exe
+  106,882,687 → 125,317,479B(+18,434,792, cohere 폴더 원본
+  약 56.9MB — ggml-vulkan.dll 43.4MB가 대부분).
+- 검증: Release x64 빌드 오류/경고 0, selftest 98 PASS/0 FAIL
+  (신규: 모델 2개·기본값·제거 모델 마이그레이션·폴백 판정·
+  cohere-cli 장치 열거, 추출 창 단일 진입점/현재 파일 선택/시작
+  버튼 유지). CLI 실측 — ko 9.3초→3줄(2.0초), ja 9.6초→2줄,
+  자동인식 ko/ja 정확, ko 185.8초→60줄(4.1초, 약 45배속·모델
+  로드 포함), 무음 30초 환각 0, 사용 장치 로그 RTX 3090.
+  미지원 언어(ru) 폴백과 large-v2 실전사는 아래 배포 기록 참조.
+  사용자 프로세스/화면 무접촉, settings.ini 무접촉(selftest 임시
+  설정), 테스트 파일은 D:\tmp\에만. Cohere 모델 파일은 검증용으로
+  %LOCALAPPDATA%\EasyPlayer\models에 해시 확인된 사본을 넣어뒀다
+  (앱이 첫 사용 시 받는 위치와 동일).
+- 배포: dist Setup.exe 125,317,479 / Setup.zip 123,862,323
+  (2개만, cohere 폴더 포함 38개 파일), programs 수동 배포
+  (EasyPlayer만, 카드 v2.0.59·버튼 한글 정상·versions.json
+  해시/크기·구 v2.0.58 서버 파일 삭제·라이브 200/크기/해시
+  일치). 미지원 언어 ru 폴백 실측: large-v2 전환 로그+RTX 3090
+  사용 장치+자막 생성 완료, large-v2 한국어 전사 정확.
+  large-v2 모델도 검증용으로 models 폴더에 해시 확인 사본을
+  넣어뒀다. 설치는 사용자 몫(⬆).
