@@ -71,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.62";
+static const wchar_t* kAppVersion = L"2.0.63";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -2524,6 +2524,14 @@ static bool g_eofHandled = false;
 // (mpv's own ab-loop would loop only the video side).
 static double g_abA = -1, g_abB = -1;
 static double g_pendingStartPos = -1;  // bookmark jump into another file
+// Update-restart resume (v2.0.63): the restored file must stay
+// paused at the saved position when it was paused before the
+// update. LoadFileAt consumes this; g_pausedStartPos keeps the
+// position for a Chrome audio page that connects late (the
+// /events handler would otherwise load it at mpv's not-yet-seeked
+// position) and is cleared on play/seek/new file.
+static bool g_pendingStartPaused = false;
+static std::atomic<double> g_pausedStartPos{-1};
 // Intended playback start position while the Chrome handshake is
 // pending. If Chrome was launched lazily and its audio page connects
 // after SendLoadCmd was broadcast, the /events handler loads the
@@ -2898,7 +2906,10 @@ static void HandleConn(SOCKET s) {
         if (!file.empty()) {
             double base = g_pendingStart && g_pendingChromeStartPos.load() >= 0
                               ? g_pendingChromeStartPos.load()
-                              : g_mpv.GetDouble("time-pos", 0);
+                              : (g_mpv.GetFlag("pause", false) &&
+                                         g_pausedStartPos.load() >= 0
+                                     ? g_pausedStartPos.load()
+                                     : g_mpv.GetDouble("time-pos", 0));
             double pos = std::max(0.0, base -
                                            g_set.audioDelayMs / 1000.0);
             bool paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
@@ -5879,6 +5890,97 @@ static void UnregisterFileAssoc() {
     }
 }
 
+// ---------- update-restart resume (v2.0.63) ----------
+// User (2026-12-27): "영상을 재생하다고 업데이트를 눌러서
+// 업데이트를 하면 재시작할때 재생하던 영상 재생해줘야 친절하지".
+// When the update installer has actually been launched, the
+// current file / position / play-pause state is saved here; the
+// first run of the new version consumes it (read + delete, so a
+// later normal launch never replays it) and resumes playback at
+// that position, paused if it was paused. The playlist itself
+// already persists in playlist-state.txt (saved on every list
+// change), so only the playing index is kept to find the file
+// inside the restored list. A missing file is ignored silently.
+// This is independent of the resumePos setting (that governs
+// ordinary reopening; an update restart always continues).
+struct UpdateResume {
+    std::wstring file;
+    double pos = 0;
+    bool paused = false;
+    int playIndex = -1;
+};
+static std::wstring g_updateResumePathOverride;  // selftest only
+static std::wstring UpdateResumePath() {
+    return g_updateResumePathOverride.empty()
+               ? AppDataDir() + L"\\update-resume.txt"
+               : g_updateResumePathOverride;
+}
+static bool WriteUpdateResume(const UpdateResume& r) {
+    if (r.file.empty()) return false;
+    if (g_updateResumePathOverride.empty())
+        SHCreateDirectoryExW(nullptr, AppDataDir().c_str(), nullptr);
+    char head[128];
+    snprintf(head, sizeof head, "EPUR1\n%.3f\n%d\n%d\n",
+             r.pos < 0 ? 0 : r.pos, r.paused ? 1 : 0, r.playIndex);
+    return WriteFileAtomic(UpdateResumePath(),
+                           std::string(head) + WideToUtf8(r.file) + "\n");
+}
+// Read and delete in one step: the resume info is single-use even
+// when it turns out unusable (missing file, explicit file open).
+static bool ConsumeUpdateResume(UpdateResume& out) {
+    std::wstring path = UpdateResumePath();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string data;
+    char buf[8192];
+    DWORD got = 0;
+    while (data.size() < 64 * 1024 &&
+           ReadFile(h, buf, sizeof buf, &got, nullptr) && got > 0)
+        data.append(buf, got);
+    CloseHandle(h);
+    DeleteFileW(path.c_str());
+    std::vector<std::string> lines;
+    size_t at = 0;
+    while (at < data.size() && lines.size() < 5) {
+        size_t eol = data.find('\n', at);
+        std::string line = data.substr(
+            at, eol == std::string::npos ? std::string::npos : eol - at);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(line);
+        if (eol == std::string::npos) break;
+        at = eol + 1;
+    }
+    if (lines.size() < 5 || lines[0] != "EPUR1") return false;
+    out.pos = std::max(0.0, strtod(lines[1].c_str(), nullptr));
+    out.paused = lines[2] == "1";
+    out.playIndex = atoi(lines[3].c_str());
+    out.file = Utf8ToWide(lines[4]);
+    return !out.file.empty();
+}
+// Called from the update thread right after the installer was
+// launched (freshest position; a failed download/launch leaves
+// nothing behind). Nothing playing / already finished: make sure
+// no stale resume survives.
+static void CaptureUpdateResumeForInstall() {
+    std::wstring file;
+    bool hasFile;
+    { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; hasFile = g_st.hasFile; }
+    if (!hasFile || file.empty() || g_mpv.GetFlag("eof-reached", false)) {
+        DeleteFileW(UpdateResumePath().c_str());
+        return;
+    }
+    UpdateResume r;
+    r.file = file;
+    r.pos = std::max(0.0, g_mpv.GetDouble("time-pos", 0));
+    // During the Chrome handshake mpv is still paused but about
+    // to play: that counts as playing.
+    r.paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
+    r.playIndex = g_playIndex;
+    WriteUpdateResume(r);
+}
+
 // ---------- update check / install ----------
 // Reuses the shared AiOpenUpdater helpers (manifest fetch, version
 // compare, download, SHA-256). A newer version only lights the update
@@ -6055,6 +6157,9 @@ static void StartUpdateInstall() {
             return;
         }
         SetUpdateState("installing");
+        // 업데이트 재시작 이어재생 (v2.0.63): 설치 프로그램이 실제로
+        // 실행된 뒤에야 현재 파일·위치·재생 상태를 저장한다.
+        CaptureUpdateResumeForInstall();
         Sleep(600);
         EndUpdateBusy();
         if (g_main) PostMessageW(g_main, WM_CLOSE, 0, 0);
@@ -6639,7 +6744,18 @@ static void LoadFileAt(int index, bool bringToFront = true) {
     // Handshake: open mpv paused, start chrome audio, then start mpv
     // at the position the audio actually reached.
     g_mpv.SetProp("pause", "yes");
-    g_mpv.Cmd({"loadfile", WideToUtf8(path), "replace"});
+    // 시작 위치는 loadfile 옵션으로 준다 (v2.0.63): loadfile 직후의
+    // seek는 파일 로드가 끝나기 전에 유실돼 0초에서 시작하는 것을
+    // selftest로 확인했다(업데이트 복원 위치 20.8초 -> 0초). start=
+    // 옵션은 로드와 함께 적용돼 일시정지 복원·이어보기·북마크 모두
+    // 착지가 보장된다. 뒤의 seek는 같은 위치라 무해한 이중 안전장치.
+    if (startPos > 0) {
+        char sb[64];
+        snprintf(sb, sizeof sb, "start=%.3f", startPos);
+        g_mpv.Cmd({"loadfile", WideToUtf8(path), "replace", "-1", sb});
+    } else {
+        g_mpv.Cmd({"loadfile", WideToUtf8(path), "replace"});
+    }
     g_mpv.SetProp("mute", MpvMuted() ? "yes" : "no");
     char vb[64];
     snprintf(vb, sizeof vb, "%.1f", g_set.muted ? 0.0 : g_set.volume * 100.0);
@@ -6652,13 +6768,32 @@ static void LoadFileAt(int index, bool bringToFront = true) {
     // off: never launch it for playback; mpv starts right away with
     // native sound. Captions on: launch now if needed (e.g. Chrome
     // died) and keep the handshake so captions start in sync.
+    bool startPaused = g_pendingStartPaused;
+    g_pendingStartPaused = false;
+    g_pausedStartPos = -1;
     bool chromeReady = g_set.captionOn && EnsureChromeForCaptions();
-    SendLoadCmd(startPos, true);
+    SendLoadCmd(startPos, !startPaused);
     // Ghost-hidden window is "visible" to Chrome from the start, so
     // Live Caption attaches without ever showing the window. Just make
     // sure the ghost attributes are still in place.
     EnsureChromeGhost();
-    if (chromeReady) {
+    if (startPaused) {
+        // 업데이트 재시작 복원 (v2.0.63): 일시정지였으면 그 위치에서
+        // 일시정지 상태로 연다. Chrome 핸드셰이크(pendingStart)를
+        // 걸면 음성이 시작되는 순간 mpv 일시정지가 풀려버리므로
+        // 걸지 않는다. 크롬 음성은 위 SendLoadCmd(playing=false)로
+        // 같은 위치에서 멈춰 로드되고, 재생을 누르면 TogglePlay가
+        // 현재 위치에서 play를 보낸다.
+        g_pendingStart = false;
+        g_pendingChromeStartPos = -1;
+        g_pausedStartPos = startPos;
+        if (startPos > 0) {
+            char sb[64];
+            snprintf(sb, sizeof sb, "%.3f", startPos);
+            g_mpv.Cmd({"seek", sb, "absolute"});
+        }
+        g_mpv.SetProp("pause", "yes");
+    } else if (chromeReady) {
         g_pendingStart = true;
         g_pendingStartMs = NowMs();
         g_pendingChromeStartPos = startPos;
@@ -7088,7 +7223,10 @@ static void TogglePlay() {
         return;
     }
     bool paused = g_mpv.GetFlag("pause", false);
-    if (paused) g_eofHandled = false;  // playing again after 정지
+    if (paused) {
+        g_eofHandled = false;  // playing again after 정지
+        g_pausedStartPos = -1;  // update-resume position superseded
+    }
     g_mpv.SetProp("pause", paused ? "no" : "yes");
     if (paused) {
         char j[128];
@@ -7120,6 +7258,7 @@ static void SeekTo(double pos, bool chromeSync, bool exact) {
     }
     g_lastSeekMs = NowMs();
     g_eofHandled = false;
+    g_pausedStartPos = -1;  // user seek supersedes update-resume pos
 }
 static void SeekRel(double delta) {
     SeekTo(g_mpv.GetDouble("time-pos", 0) + delta);
@@ -21984,6 +22123,9 @@ static int RunSelfTest(const std::wstring& file) {
     g_playlistStatePathOverride =
         L"D:\\tmp\\easyplayer_selftest_playlist_state.txt";
     DeleteFileW(g_playlistStatePathOverride.c_str());
+    g_updateResumePathOverride =
+        L"D:\\tmp\\easyplayer_selftest_update_resume.txt";
+    DeleteFileW(g_updateResumePathOverride.c_str());
     g_set = Settings();
     std::string log;
     auto check = [&](const char* name, bool ok, const std::string& detail = "") {
@@ -21992,7 +22134,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.62", std::wstring(kAppVersion) == L"2.0.62",
+    all &= check("version is 2.0.63", std::wstring(kAppVersion) == L"2.0.63",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -29070,6 +29212,99 @@ static int RunSelfTest(const std::wstring& file) {
                      r == 2 && !FileExists(tempFile));
     }
 
+    // Update-restart resume (v2.0.63): capture on update exit,
+    // restore file+position+play/pause on the next first run,
+    // consume exactly once, missing file ignored, and a normal
+    // launch (no resume file) is unaffected. Temp path only.
+    {
+        bool ok = true;
+        std::string detail;
+        DeleteFileW(g_updateResumePathOverride.c_str());
+        UpdateResume r;
+        ok &= !ConsumeUpdateResume(r);  // 일반 실행: 복원 없음
+        ok &= WriteUpdateResume(
+            UpdateResume{L"D:\\tmp\\ep_sample.mp4", 12.5, true, 0});
+        ok &= ConsumeUpdateResume(r) &&
+              r.file == L"D:\\tmp\\ep_sample.mp4" &&
+              std::fabs(r.pos - 12.5) < 0.01 && r.paused &&
+              r.playIndex == 0;
+        ok &= !FileExists(g_updateResumePathOverride) &&
+              !ConsumeUpdateResume(r);  // 1회 소모
+        ok &= WriteUpdateResume(UpdateResume{
+            L"D:\\tmp\\ep_update_resume_missing.mkv", 5, false, -1});
+        ok &= ConsumeUpdateResume(r) && !FileExists(r.file) &&
+              !IsUrlPath(r.file);  // 파일 없음: 시작 경로에서 무시
+        if (g_mpv.h && !file.empty() && FileExists(file)) {
+            bool keepCaption = g_set.captionOn;
+            bool keepResumePos = g_set.resumePos;
+            g_set.captionOn = false;  // 크롬 없이 mpv 경로만 검증
+            g_set.resumePos = false;
+            g_pendingStartPos = -1;
+            g_pendingStartPaused = false;
+            g_playlist = {file};
+            RebuildPlaylistNodesFlat();
+            LoadFileAt(0, false);
+            double dur = 0;
+            for (int i = 0; i < 50 && dur <= 0; i++) {
+                Sleep(200);
+                dur = g_mpv.GetDouble("duration", 0);
+            }
+            // 재생 중 업데이트 종료 시뮬레이션: 20초에서 일시정지 후 캡처
+            SeekTo(20.0);
+            Sleep(800);
+            g_mpv.SetProp("pause", "yes");
+            Sleep(300);
+            CaptureUpdateResumeForInstall();
+            UpdateResume r2;
+            bool got = ConsumeUpdateResume(r2);
+            bool capOk = got && r2.file == file && r2.paused &&
+                         std::fabs(r2.pos - 20.0) < 2.5;
+            // 새 버전 첫 실행 시뮬레이션: 그 위치에서 일시정지로 복원
+            g_pendingStartPos = r2.pos;
+            g_pendingStartPaused = r2.paused;
+            LoadFileAt(0, false);
+            double pos = 0;
+            for (int i = 0; i < 25; i++) {
+                Sleep(200);
+                pos = g_mpv.GetDouble("time-pos", 0);
+                if (std::fabs(pos - r2.pos) < 1.5) break;
+            }
+            Sleep(600);  // 일시정지가 풀리지 않는지 확인
+            double posLater = g_mpv.GetDouble("time-pos", 0);
+            bool pausedOk = capOk && g_mpv.GetFlag("pause", false) &&
+                            !g_pendingStart &&
+                            std::fabs(posLater - r2.pos) < 1.5;
+            // 재생 상태였던 경우: 그 위치에서 바로 재생
+            ok &= WriteUpdateResume(UpdateResume{file, 30.0, false, 0});
+            UpdateResume r3;
+            ok &= ConsumeUpdateResume(r3);
+            g_pendingStartPos = r3.pos;
+            g_pendingStartPaused = r3.paused;
+            LoadFileAt(0, false);
+            double pos3 = 0;
+            for (int i = 0; i < 25; i++) {
+                Sleep(200);
+                pos3 = g_mpv.GetDouble("time-pos", 0);
+                if (!g_mpv.GetFlag("pause", true) && pos3 > 28.0) break;
+            }
+            bool playingOk = !g_mpv.GetFlag("pause", true) &&
+                             pos3 > 28.0 && pos3 < 36.0;
+            char b[256];
+            snprintf(b, sizeof b,
+                     "dur=%.1f capPos=%.2f pausedPos=%.2f playPos=%.2f",
+                     dur, r2.pos, posLater, pos3);
+            detail = b;
+            ok &= dur > 40 && pausedOk && playingOk;
+            g_set.captionOn = keepCaption;
+            g_set.resumePos = keepResumePos;
+        }
+        DeleteFileW(g_updateResumePathOverride.c_str());
+        g_updateResumePathOverride.clear();
+        all &= check("update restart resume file/pos/pause, "
+                     "consume once, missing ignored (v2.0.63)",
+                     ok, detail);
+    }
+
     log += all ? "SELFTEST OK\n" : "SELFTEST FAILED\n";
     for (const std::wstring& p : {ExeDir() + L"\\selftest.log",
                                   std::wstring(L"D:\\tmp\\easyplayer_selftest.log")}) {
@@ -29808,8 +30043,46 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     // Restore the saved playlist order/tree (v2.0.48) before any
     // start-mode playback; restoring alone never autoplays.
     bool restoredList = files.empty() && RestorePlaylistState();
+    // 업데이트 재시작 이어재생 (v2.0.63, user): 업데이트로 종료될 때
+    // 저장한 파일·위치·재생/일시정지 상태를 첫 실행에서 한 번만
+    // 복원한다. ConsumeUpdateResume가 읽으면서 지우므로 다음 일반
+    // 실행에서 또 재생되지 않고, 파일을 직접 열어 시작한 경우에도
+    // 그 파일이 우선하며 복원 정보는 소모된다. 파일이 없어졌으면
+    // 조용히 무시하고 평소 시작 방식으로 간다.
+    UpdateResume updResume;
+    bool hasUpdResume = ConsumeUpdateResume(updResume);
     if (!files.empty()) {
         LoadFiles(files);
+    } else if (hasUpdResume &&
+               (IsUrlPath(updResume.file) || FileExists(updResume.file))) {
+        int at = -1;
+        if (restoredList) {
+            if (updResume.playIndex >= 0 &&
+                updResume.playIndex < (int)g_playlist.size() &&
+                g_playlist[updResume.playIndex] == updResume.file)
+                at = updResume.playIndex;
+            else
+                for (size_t i = 0; i < g_playlist.size(); i++)
+                    if (g_playlist[i] == updResume.file) {
+                        at = (int)i;
+                        break;
+                    }
+        }
+        g_pendingStartPos = updResume.pos;
+        g_pendingStartPaused = updResume.paused;
+        if (at >= 0) {
+            LoadFileAt(at);  // 목록 안에서 재생: 목록 상태 유지
+        } else if (restoredList) {
+            // 복원된 목록에 없는 파일: 목록을 버리지 않고 뒤에 붙여 재생
+            PlNode node;
+            node.path = updResume.file;
+            node.fileIndex = (int)g_playlist.size();
+            g_playlist.push_back(updResume.file);
+            g_plNodes.push_back(node);
+            LoadFileAt((int)g_playlist.size() - 1);
+        } else {
+            LoadFiles({updResume.file});
+        }
     } else if (g_set.startMode == 1 && !g_set.lastFile.empty() &&
                FileExists(g_set.lastFile)) {
         // 마지막 파일 이어보기: play it inside the restored list
