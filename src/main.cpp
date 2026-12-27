@@ -53,6 +53,7 @@
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "version.lib")
 
 // GDI+ lifetime for the Lucide icon renderer (v2.0.31). Constructed
 // in wWinMain before the GUI/selftest paths; no GDI+ object outlives
@@ -70,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.61";
+static const wchar_t* kAppVersion = L"2.0.62";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5388,6 +5389,113 @@ static void DeleteUserChoiceIfOurs(const wchar_t* ext,
                        (base + L"\\UserChoiceLatest").c_str());
 }
 
+
+// --- association exe-path refresh decision (v2.0.62) ---
+// Bug (user 2026-12-27: "업그레이드 해도 다시 켜면 이전버전이라고
+// 하고 계속 업그레이드 하게되네? 계속 53버전으로 다시 나와"):
+// the ProgID shell command still pointed at a v2.0.53 test
+// install in D:\tmp\ep52, so opening a media file launched the
+// old copy, which offered the update, the update installed the
+// new version into Program Files, and the next file open
+// launched 2.0.53 again -- an update loop. The startup refresh
+// was supposed to fix the ProgID path, but
+// RegisterAssocCapabilities skipped every extension whose
+// Capabilities entry already matched, so WriteProgId never ran.
+// Now the registered command path is compared with the running
+// exe: refresh when the registered target is missing or older,
+// never let an older copy steal the association back from a
+// newer install, and at equal version only move the path into
+// Program Files (a bin\Release / temp test copy must not hijack
+// the association from the installed copy).
+struct VersionQuad { int v[4] = {0, 0, 0, 0}; };
+static VersionQuad ParseVersionQuad(const std::wstring& text) {
+    VersionQuad q;
+    const wchar_t* p = text.c_str();
+    for (int i = 0; i < 4 && *p; i++) {
+        q.v[i] = (int)wcstol(p, const_cast<wchar_t**>(&p), 10);
+        if (*p == L'.') p++;
+    }
+    return q;
+}
+static int CompareVersionQuad(const VersionQuad& a, const VersionQuad& b) {
+    for (int i = 0; i < 4; i++)
+        if (a.v[i] != b.v[i]) return a.v[i] < b.v[i] ? -1 : 1;
+    return 0;
+}
+static bool ExeFileVersion(const std::wstring& path, VersionQuad& out) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    if (size == 0) return false;
+    std::vector<unsigned char> buf(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, buf.data()))
+        return false;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", (void**)&ffi, &len) || !ffi)
+        return false;
+    out.v[0] = (int)HIWORD(ffi->dwFileVersionMS);
+    out.v[1] = (int)LOWORD(ffi->dwFileVersionMS);
+    out.v[2] = (int)HIWORD(ffi->dwFileVersionLS);
+    out.v[3] = (int)LOWORD(ffi->dwFileVersionLS);
+    return true;
+}
+// "\"C:\path\EasyPlayer.exe\" \"%1\"" -> C:\path\EasyPlayer.exe
+static std::wstring ExtractExePathFromCommand(const std::wstring& cmd) {
+    size_t begin = cmd.find_first_not_of(L" \t");
+    if (begin == std::wstring::npos) return L"";
+    if (cmd[begin] == L'"') {
+        size_t end = cmd.find(L'"', begin + 1);
+        if (end == std::wstring::npos) return L"";
+        return cmd.substr(begin + 1, end - begin - 1);
+    }
+    size_t end = cmd.find(L' ', begin);
+    return cmd.substr(begin, end == std::wstring::npos
+                                 ? std::wstring::npos
+                                 : end - begin);
+}
+static bool PathUnderProgramFiles(const std::wstring& path) {
+    std::wstring lower = path;
+    CharLowerW(const_cast<wchar_t*>(lower.c_str()));
+    return lower.rfind(L"c:\\program files\\", 0) == 0 ||
+           lower.rfind(L"c:\\program files (x86)\\", 0) == 0;
+}
+static bool PathLooksTemporary(const std::wstring& path) {
+    std::wstring lower = path;
+    CharLowerW(const_cast<wchar_t*>(lower.c_str()));
+    return lower.find(L"\\tmp\\") != std::wstring::npos ||
+           lower.find(L"\\temp\\") != std::wstring::npos ||
+           lower.find(L"\\bin\\release\\") != std::wstring::npos;
+}
+// Pure decision, unit-checked in selftest. regVersion empty =
+// registered target missing or unreadable.
+static bool ShouldRefreshAssocExePath(const std::wstring& curVersion,
+                                      const std::wstring& regVersion,
+                                      const std::wstring& curPath,
+                                      const std::wstring& regPath,
+                                      bool regExists) {
+    if (regPath.empty() || !regExists) return true;
+    if (_wcsicmp(curPath.c_str(), regPath.c_str()) == 0) return false;
+    if (regVersion.empty()) return true;
+    // A dev/test copy (bin\Release, tmp) never steals the
+    // association from an installed Program Files copy, even
+    // when it is newer -- that is how the stale test path got
+    // registered in the first place. The installed copy fixes
+    // the path on its next launch after updating.
+    if (PathLooksTemporary(curPath) && PathUnderProgramFiles(regPath))
+        return false;
+    int cmp = CompareVersionQuad(ParseVersionQuad(curVersion),
+                                 ParseVersionQuad(regVersion));
+    if (cmp > 0) return true;   // registered copy is older: fix path
+    if (cmp < 0) return false;  // never downgrade the association
+    // Equal version, different folder: only move into Program
+    // Files, or out of a temp/test folder.
+    if (PathUnderProgramFiles(curPath) &&
+        !PathUnderProgramFiles(regPath))
+        return true;
+    if (PathLooksTemporary(regPath) && !PathLooksTemporary(curPath))
+        return true;
+    return false;
+}
 static void WriteProgId(const wchar_t* progId, const wchar_t* friendly) {
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -5490,6 +5598,44 @@ static void RegisterAssocCapabilities(const bool* videoChecked,
     // rewriting the same registry values every time is needless
     // shell churn.
     bool changed = false;
+    // v2.0.62: the skip above also skipped the ProgID command
+    // path, so a stale path (old test install) survived every
+    // update and file opens kept launching the old version.
+    // Refresh the ProgID/Applications/icon/App Paths to the
+    // running exe when ShouldRefreshAssocExePath says the
+    // registered target is missing or older (never downgrade).
+    {
+        bool anyVideo = false, anyAudio = false;
+        for (int i = 0; i < kVideoExtCount; i++) anyVideo |= videoChecked[i];
+        for (int i = 0; i < kAudioExtCount; i++) anyAudio |= audioChecked[i];
+        if (anyVideo || anyAudio) {
+            std::wstring cmd;
+            ReadRegString(std::wstring(L"Software\\Classes\\") +
+                              (anyVideo ? kVideoProgId : kAudioProgId) +
+                              L"\\shell\\open\\command",
+                          nullptr, cmd);
+            std::wstring regPath = ExtractExePathFromCommand(cmd);
+            bool regExists = !regPath.empty() &&
+                GetFileAttributesW(regPath.c_str()) !=
+                    INVALID_FILE_ATTRIBUTES;
+            std::wstring regVersion;
+            VersionQuad q;
+            if (regExists && ExeFileVersion(regPath, q))
+                regVersion = std::to_wstring(q.v[0]) + L"." +
+                             std::to_wstring(q.v[1]) + L"." +
+                             std::to_wstring(q.v[2]);
+            wchar_t exe[MAX_PATH] = {};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            if (ShouldRefreshAssocExePath(kAppVersion, regVersion, exe,
+                                          regPath, regExists)) {
+                if (anyVideo)
+                    WriteProgId(kVideoProgId, L"EasyPlayer 동영상");
+                if (anyAudio)
+                    WriteProgId(kAudioProgId, L"EasyPlayer 음악");
+                changed = true;  // also refresh icon / App Paths
+            }
+        }
+    }
     auto apply = [&](const wchar_t* const* exts, int count,
                      const bool* checked, const wchar_t* progId) {
         bool progIdWritten = false;
@@ -21846,8 +21992,39 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.61", std::wstring(kAppVersion) == L"2.0.61",
+    all &= check("version is 2.0.62", std::wstring(kAppVersion) == L"2.0.62",
                  WideToUtf8(kAppVersion));
+    // Association exe-path refresh (v2.0.62 update-loop fix):
+    // a stale ProgID command pointing at an older test install
+    // must be refreshed to the running (newer) exe, an older
+    // copy must never steal it back, and an equal-version test
+    // copy must not hijack it from Program Files.
+    {
+        const std::wstring pf =
+            L"C:\\Program Files\\EasyPlayer\\EasyPlayer.exe";
+        const std::wstring tmp = L"D:\\tmp\\ep52\\EasyPlayer.exe";
+        const std::wstring bin =
+            L"D:\\coding\\visualstudio\\easyplayer\\bin\\Release"
+            L"\\EasyPlayer.exe";
+        bool ok =
+            ShouldRefreshAssocExePath(L"2.0.62", L"2.0.53", pf, tmp,
+                                      true) &&
+            !ShouldRefreshAssocExePath(L"2.0.53", L"2.0.62", tmp, pf,
+                                       true) &&
+            !ShouldRefreshAssocExePath(L"2.0.62", L"2.0.61", bin, pf,
+                                       true) &&
+            !ShouldRefreshAssocExePath(L"2.0.62", L"2.0.62", bin, pf,
+                                       true) &&
+            ShouldRefreshAssocExePath(L"2.0.62", L"2.0.62", pf, bin,
+                                      true) &&
+            ShouldRefreshAssocExePath(L"2.0.62", L"", pf, tmp,
+                                      false) &&
+            !ShouldRefreshAssocExePath(L"2.0.62", L"2.0.62", pf, pf,
+                                       true) &&
+            ExtractExePathFromCommand(
+                L"\"D:\\tmp\\ep52\\EasyPlayer.exe\" \"%1\"") == tmp;
+        all &= check("assoc exe path refresh decision", ok);
+    }
     // Recent-file recording defaults OFF on a fresh install
     // (v2.0.58 user): no settings file, or a file without the
     // recentOn key, records nothing. A saved recentOn=1 (existing

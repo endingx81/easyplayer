@@ -2580,3 +2580,41 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   한글 정상·versions.json 해시/크기·구 v2.0.60 서버 파일 삭제·
   라이브 200/Content-Length 일치·chmod 644). 설치는 사용자
   몫(⬆).
+
+### v2.0.62 업데이트 루프 수정 (2026-12-27)
+- 사용자: "업그레이드 해도 다시 켜면 이전버전이라고 하고 계속
+  업그레이드 하게되네? 계속 53버전으로 다시 나와"
+- 원인 확정: 설치본은 v2.0.61(오늘 10:46 설치)이고 programs
+  versions.json도 2.0.61로 정상. 그런데 파일 연결 ProgID
+  (EasyPlayer.Video/Audio) shell open command가
+  `D:\tmp\ep52\EasyPlayer.exe`(2026-12-23 테스트 설치,
+  v2.0.53)를 가리키고 있어, 미디어 파일을 열면 옛 복사본이
+  실행돼 업데이트를 권하고, 업데이트는 Program Files에
+  설치되지만 다음 파일 열기에서 또 2.0.53이 뜨는 루프였다.
+  HKCU uninstall에도 2.0.53/D:\tmp\ep52 잔재가 있었다.
+  시작 시 경로 갱신(RefreshFileAssocOnStartup)이 있었으나
+  RegisterAssocCapabilities가 Capabilities 항목이 이미
+  일치하는 확장자를 전부 건너뛰어 WriteProgId가 영원히
+  실행되지 않은 것이 코드 원인.
+- 수정: 등록된 ProgID 명령 경로와 실행 중인 exe를 비교해
+  대상이 없거나 더 옛 버전이면 ProgID/Applications/아이콘/
+  App Paths를 현재 exe로 갱신(ShouldRefreshAssocExePath).
+  옛 복사본이 새 설치본에서 연결을 되뺏지 못하고, 같은
+  버전이면 Program Files로만 이동하며, bin\Release·tmp
+  테스트 복사본은 Program Files 설치본에서 연결을 뺏지
+  못한다(그게 잔재가 생긴 경로). selftest에 판정 검사 추가.
+- PC 잔재 정리(2026-12-27): ProgID/Applications/아이콘/
+  App Paths를 C:\Program Files\EasyPlayer로 교정, HKCU
+  uninstall 2.0.53 항목 삭제, D:\tmp\ep52 삭제, 옛
+  aiopen_easyplayer_v*_Setup.exe 임시 캐시 삭제.
+- 검증: 빌드 0/0, selftest 샘플(60초) 99 PASS/0 FAIL
+  (wheel/seek 타이밍 검사는 간헐 FAIL 후 재실행 통과).
+  패키징 입력은 bin\Release 그대로 쓰면 안 된다 —
+  uninstall.exe(옛 설치본 복사본 106MB)·pdb·selftest.log가
+  들어가 Setup이 234MB가 된다. 스테이징 폴더에 제외하고
+  복사해 패키징할 것.
+- 배포: dist Setup.exe 125,322,742 / Setup.zip 123,866,090
+  (2개만), programs 수동 배포(EasyPlayer만). 설치는 사용자
+  몫(⬆). 파일 연결 경로는 이미 교정돼 있어 2.0.61로도
+  루프는 끝났고, 2.0.62는 재발 방지.
+
