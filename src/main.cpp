@@ -71,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.63";
+static const wchar_t* kAppVersion = L"2.0.64";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -9279,6 +9279,8 @@ static bool NoteMouseActivity() {
     return true;
 }
 static HWND g_barBg = nullptr;  // opaque bar background (v2.0.36)
+static HWND g_topBar = nullptr;  // fullscreen top bar (close button)
+static bool g_topBarVisible = false;
 static bool g_seekDragging = false;
 static bool g_menuOpen = false;
 static bool g_settingsOpen = false;
@@ -9536,6 +9538,53 @@ static LRESULT CALLBACK BarBgProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+// Fullscreen top bar: mouse to the top edge shows it so the video
+// can be closed right away (user request). Title left, ✕ right.
+static LRESULT CALLBACK TopBarProc(HWND hwnd, UINT msg, WPARAM wp,
+                                   LPARAM lp) {
+    switch (msg) {
+    case WM_LBUTTONDOWN: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        if (GET_X_LPARAM(lp) >= rc.right - DpiScale(56, g_dpi)) {
+            if (g_main) PostMessageW(g_main, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_ERASEBKGND: {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect((HDC)wp, &rc, BarBrush());
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        FillRect(dc, &rc, BarBrush());
+        const ThemePalette& t = Theme();
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, t.barText);
+        if (g_fontSemi) SelectObject(dc, g_fontSemi);
+        wchar_t title[512] = L"";
+        if (g_main) GetWindowTextW(g_main, title, 512);
+        RECT tr{rc.left + DpiScale(14, g_dpi), rc.top,
+                rc.right - DpiScale(64, g_dpi), rc.bottom};
+        DrawTextW(dc, title, -1, &tr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (g_iconFont) SelectObject(dc, g_iconFont);
+        RECT xr{rc.right - DpiScale(56, g_dpi), rc.top, rc.right,
+                rc.bottom};
+        DrawTextW(dc, L"✕", -1, &xr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
 static void EnsureBarBgClass(HINSTANCE inst) {
     static bool registered = false;
     if (registered) return;
@@ -9548,6 +9597,12 @@ static void EnsureBarBgClass(HINSTANCE inst) {
     if (!RegisterClassW(&wc) &&
         GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         registered = false;
+    WNDCLASSW tc{};
+    tc.lpfnWndProc = TopBarProc;
+    tc.hInstance = inst;
+    tc.lpszClassName = L"EasyPlayerTopBar";
+    tc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&tc);
 }
 
 static bool UpdateButtonVisible() {
@@ -10156,6 +10211,8 @@ static void Layout() {
     if (g_video) moves.push_back({g_video, 0, 0, w, videoH});
     if (g_barBg)
         moves.push_back({g_barBg, 0, std::max(0, h - BarH()), w, BarH()});
+    if (g_topBar)
+        moves.push_back({g_topBar, 0, 0, w, S(40)});
     int y = h - barH;
     auto mv = [&](HWND c, int x, int cy, int cw, int ch) {
         if (c) moves.push_back({c, x, y + cy, cw, ch});
@@ -10368,6 +10425,11 @@ static void Layout() {
                  ID_PLAYLIST, ID_REPEAT, ID_MUTE, ID_CAPTION_TOGGLE, ID_FULL,
                  ID_SETTINGS, ID_SEEK, ID_VOL, ID_TIME};
     setVis(g_barBg, BarShown());
+    setVis(g_topBar, g_fullscreen && g_topBarVisible);
+    if (g_fullscreen && g_topBarVisible && g_topBar) {
+        raise(g_topBar);
+        InvalidateRect(g_topBar, nullptr, FALSE);
+    }
     setVis(g_btnUpdate, BarShown() && upd);
     for (int id : ids) setVis(GetDlgItem(g_main, id), BarShown());
     if (BarShown() && g_barBg) {
@@ -21314,6 +21376,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_barBg = CreateWindowExW(0, L"EasyPlayerBarBg", L"",
                                   WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
                                   hwnd, nullptr, inst, nullptr);
+        g_topBar = CreateWindowExW(0, L"EasyPlayerTopBar", L"",
+                                   WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10,
+                                   hwnd, nullptr, inst, nullptr);
         g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                     WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                     0, 0, 0, 0, hwnd, nullptr, inst,
@@ -21535,6 +21600,21 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (NoteMouseActivity() && g_fullscreen && !g_barVisible) {
             g_barVisible = true;
             SetCursorHidden(false);
+            Layout();
+        }
+        if (g_fullscreen) {
+            POINT pt; GetCursorPos(&pt);
+            RECT rc; GetWindowRect(hwnd, &rc);
+            int relY = pt.y - rc.top;
+            bool want = g_topBarVisible ? (relY < DpiScale(64, g_dpi))
+                                        : (relY <= DpiScale(4, g_dpi));
+            if (want != g_topBarVisible) {
+                g_topBarVisible = want;
+                if (want) SetCursorHidden(false);
+                Layout();
+            }
+        } else if (g_topBarVisible) {
+            g_topBarVisible = false;
             Layout();
         }
         if (g_fullscreen && g_set.barAutoHide && g_barVisible &&
