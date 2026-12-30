@@ -71,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.64";
+static const wchar_t* kAppVersion = L"2.0.65";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -564,6 +564,7 @@ struct ResumeEntry {
     double dur = 0;
 };
 static bool IsAudioFile(const std::wstring& path);  // defined below
+static bool IsSubtitleFile(const std::wstring& path);  // defined below
 // 단축키 (v2.0.45, user: 키보드/마우스 구분 + 수정 가능).
 // 키보드 값은 VK 코드에 Shift=0x100/Ctrl=0x200/Alt=0x400를 더한 값.
 static const int kHotkeyCount = 28;
@@ -2517,6 +2518,11 @@ static double g_rate = 1.0;
 static bool g_pendingSubApply = false;
 static long long g_pendingSubMs = 0;
 static bool g_externalSubAdded = false;
+// Subtitle file(s) the user explicitly dropped/picked while no media
+// was loaded yet, or together with media that is about to load
+// (v2.0.65). Applied (first selected) by ApplySubtitleSelection on
+// the next file load, ahead of same-name auto-load, then cleared.
+static std::vector<std::wstring> g_pendingExternalSubs;
 static int g_fileGen = 0;
 static bool g_eofHandled = false;
 // A-B 구간 반복 (v2.0.14): -1 = unset. Enforced in SyncTick by seeking
@@ -6530,7 +6536,7 @@ static std::wstring FindSameNameSubtitle(const std::wstring& mediaPath) {
     // vs 92 max), so when one exists the whole-folder scan below
     // can only confirm it. Big folders paid a full directory scan
     // with per-entry allocations on every track change (v2.0.57).
-    for (const wchar_t* e : {L".smi", L".srt"}) {
+    for (const wchar_t* e : {L".smi", L".srt", L".vtt", L".ass", L".ssa"}) {
         std::wstring cand = dir + L"\\" + StemName(mediaPath) + e;
         if (FileExists(cand)) return cand;
     }
@@ -6620,6 +6626,69 @@ static std::wstring TrackLabel(const Track& t) {
     return label;
 }
 
+// Add external subtitle file(s) to the loaded media right now:
+// first one selected, the rest added as selectable tracks. Playback
+// position/state are untouched (mpv sub-add). Caller ensures a file
+// is loaded and CC intent is on.
+static void ApplyExternalSubtitlesNow(
+    const std::vector<std::wstring>& subs) {
+    bool first = true;
+    for (auto& sub : subs) {
+        if (sub.empty() || !FileExists(sub)) continue;
+        g_mpv.Cmd({"sub-add", WideToUtf8(sub), first ? "select" : "auto"});
+        first = false;
+    }
+    if (!first) {
+        g_externalSubAdded = true;
+        RefreshTracks();
+    }
+}
+// User explicitly handed us subtitle file(s) -- dropped on the video,
+// picked in 자막 파일 열기, or passed with media (v2.0.65, user:
+// "영상위에 자막 떨구면 자막 반영되어야지"). With media loaded they
+// apply at once without disturbing playback; with none (or media
+// about to load, forcePending) they wait in g_pendingExternalSubs
+// and ApplySubtitleSelection applies them on load. Explicit user
+// choice turns CC on and wins over same-name auto-load.
+static void QueueOrApplyExternalSubtitles(
+    const std::vector<std::wstring>& subs, bool forcePending = false) {
+    std::vector<std::wstring> valid;
+    for (auto& sub : subs)
+        if (IsSubtitleFile(sub) && FileExists(sub)) valid.push_back(sub);
+    if (valid.empty()) return;
+    g_set.ccOn = true;
+    SaveSettings();
+    bool hasFile;
+    { std::lock_guard<std::mutex> lk(g_st.mu); hasFile = g_st.hasFile; }
+    if (hasFile && !forcePending) {
+        ApplyExternalSubtitlesNow(valid);
+        SetStatusNote(L"자막 적용: " + BaseName(valid[0]) +
+                      (valid.size() > 1
+                           ? L" 외 " +
+                                 std::to_wstring(valid.size() - 1) + L"개"
+                           : L""));
+    } else {
+        g_pendingExternalSubs = valid;
+        if (!hasFile)
+            SetStatusNote(L"자막 대기 중: " + BaseName(valid[0]) +
+                          L" (영상을 열면 바로 적용됩니다)");
+    }
+}
+// Split dropped/picked paths into subtitle files and the rest.
+// Folders stay in the rest (their same-name subtitles auto-load).
+static void PartitionSubtitlePaths(
+    const std::vector<std::wstring>& paths,
+    std::vector<std::wstring>& subs, std::vector<std::wstring>& rest) {
+    subs.clear();
+    rest.clear();
+    for (auto& p : paths) {
+        if (!IsDirectoryPath(p) && IsSubtitleFile(p) && FileExists(p))
+            subs.push_back(p);
+        else
+            rest.push_back(p);
+    }
+}
+
 // Apply CC on/off + subtitle choice for the current file. Called once
 // the file's track list is known (and again on CC toggle).
 static void ApplySubtitleSelection() {
@@ -6630,6 +6699,15 @@ static void ApplySubtitleSelection() {
     }
     std::wstring file;
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+    // Explicitly dropped/picked subtitles (v2.0.65) win over
+    // same-name auto-load and embedded tracks.
+    if (!g_pendingExternalSubs.empty() && !file.empty()) {
+        std::vector<std::wstring> subs = g_pendingExternalSubs;
+        g_pendingExternalSubs.clear();
+        ApplyExternalSubtitlesNow(subs);
+        SetStatusNote(L"자막 적용: " + BaseName(subs[0]));
+        return;
+    }
     if (g_set.subAutoLoad && !g_externalSubAdded && !file.empty()) {
         std::wstring sub = FindSameNameSubtitle(file);
         if (!sub.empty()) {
@@ -6639,10 +6717,28 @@ static void ApplySubtitleSelection() {
             return;
         }
     }
-    // Embedded track. With auto-load off an already-added external
-    // subtitle must not stay selected.
+    // Keep a track the user already selected (dropped/picked
+    // external subtitle, or a manual track choice). The old rule
+    // deselected external subtitles whenever same-name auto-load
+    // was off, so a subtitle dropped on the playing video vanished
+    // on the next SyncTick apply (v2.0.65 selftest caught it).
     for (auto& t : g_tracks) {
-        if (t.type == "sub" && (g_set.subAutoLoad || !t.external)) {
+        if (t.type == "sub" && t.selected) {
+            g_mpv.SetProp("sid", std::to_string(t.id));
+            return;
+        }
+    }
+    // Nothing selected: an explicitly added external subtitle
+    // first, then the first embedded track.
+    for (auto& t : g_tracks) {
+        if (t.type == "sub" && t.external &&
+            (g_externalSubAdded || g_set.subAutoLoad)) {
+            g_mpv.SetProp("sid", std::to_string(t.id));
+            return;
+        }
+    }
+    for (auto& t : g_tracks) {
+        if (t.type == "sub" && !t.external) {
             g_mpv.SetProp("sid", std::to_string(t.id));
             return;
         }
@@ -7079,9 +7175,22 @@ static void AddFilesToPlaylist(const std::vector<std::wstring>& files,
 // by itself, even when nothing is playing yet (double-click/
 // Enter starts it). Subfolder/media-kind collection settings
 // apply to folder expansion on both windows.
-static void HandleDroppedPaths(const std::vector<std::wstring>& paths,
+static void HandleDroppedPaths(const std::vector<std::wstring>& pathsIn,
                                bool playlistOnly = false) {
-    if (paths.empty()) return;
+    if (pathsIn.empty()) return;
+    // Subtitle files dropped on the player apply to the video
+    // (v2.0.65, user: "영상위에 자막 떨구면 자막 반영되어야지"):
+    // alone they apply to the playing file at once (or wait for the
+    // next load); with media they ride along as pending and apply
+    // when that media loads. They never become playlist rows.
+    std::vector<std::wstring> droppedSubs, paths;
+    PartitionSubtitlePaths(pathsIn, droppedSubs, paths);
+    if (!droppedSubs.empty() && paths.empty()) {
+        QueueOrApplyExternalSubtitles(droppedSubs);
+        return;
+    }
+    if (!droppedSubs.empty())
+        QueueOrApplyExternalSubtitles(droppedSubs, true);
     if (playlistOnly) {
         if (paths.size() == 1 && IsPlaylistFile(paths[0])) {
             auto list = ParsePlaylistFile(paths[0]);
@@ -7151,8 +7260,18 @@ static void HandleDroppedPaths(const std::vector<std::wstring>& paths,
     // single .m3u8/.m3u
     LoadFiles(paths);
 }
-static void LoadFiles(const std::vector<std::wstring>& files) {
-    if (files.empty()) return;
+static void LoadFiles(const std::vector<std::wstring>& filesIn) {
+    if (filesIn.empty()) return;
+    // Subtitle file(s) handed in with (or instead of) media apply
+    // as subtitles, same as a drop (v2.0.65).
+    std::vector<std::wstring> pickedSubs, files;
+    PartitionSubtitlePaths(filesIn, pickedSubs, files);
+    if (!pickedSubs.empty() && files.empty()) {
+        QueueOrApplyExternalSubtitles(pickedSubs);
+        return;
+    }
+    if (!pickedSubs.empty())
+        QueueOrApplyExternalSubtitles(pickedSubs, true);
     // A folder handed in directly (command line / single instance)
     // expands like a folder drop with replace+play.
     bool anyFolder = false;
@@ -10577,13 +10696,12 @@ static void OpenDialog() {
     if (!files.empty()) LoadFiles(files);
 }
 static void OpenSubtitleDialog() {
-    auto files = OpenFilesDialog(true);
+    // Opens even with no media loaded (v2.0.65, user: "자막 없어도
+    // 자막 탐색기 열려야지"): the pick waits as pending and applies
+    // when a video opens.
+    auto files = OpenFilesDialog(true, true);
     if (files.empty()) return;
-    g_set.ccOn = true;
-    SaveSettings();
-    g_mpv.Cmd({"sub-add", WideToUtf8(files[0]), "select"});
-    g_externalSubAdded = true;
-    RefreshTracks();
+    QueueOrApplyExternalSubtitles(files);
 }
 
 // ---------- subtitle file translation (stage 4, v2.0.8) ----------
@@ -14449,8 +14567,14 @@ static std::wstring CurrentSubtitleOrMediaPath() {
         std::wstring p = Utf8ToWide(t->externalFilename);
         if (!p.empty() && FileExists(p)) return p;
     }
-    std::lock_guard<std::mutex> lk(g_st.mu);
-    return g_st.hasFile ? g_st.file : std::wstring();
+    {
+        std::lock_guard<std::mutex> lk(g_st.mu);
+        if (g_st.hasFile) return g_st.file;
+    }
+    if (!g_pendingExternalSubs.empty() &&
+        FileExists(g_pendingExternalSubs[0]))
+        return g_pendingExternalSubs[0];
+    return std::wstring();
 }
 static void OpenSubtitleFolderInExplorer() {
     std::wstring path = CurrentSubtitleOrMediaPath();
@@ -14828,6 +14952,12 @@ static void SubEditAlignToCurrent(SubEditUi* ui) {
     SubEditApplySync(ui, (int)appliedMs, how);
 }
 static void SubEditSave(SubEditUi* ui, const std::string& format) {
+    if (ui->cues.empty()) {
+        SubEditSetStatus(ui, L"저장할 자막 줄이 없습니다. 자막 파일을 "
+                             L"영상에 떨구거나 자막 파일 열기로 먼저 "
+                             L"적용해주세요.");
+        return;
+    }
     SubEditCommit(ui);
     bool bake = ui->delayCheck &&
                 SendMessageW(ui->delayCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -14969,6 +15099,32 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
 static void OpenSubtitleEditor(HWND owner) {
     HWND anchor = owner ? owner : g_main;
     if (g_subEditUi && g_subEditUi->dlg && IsWindow(g_subEditUi->dlg)) {
+        // Opened empty earlier and a subtitle has since loaded:
+        // fill the list in place instead of staying empty.
+        if (g_subEditUi->cues.empty()) {
+            std::vector<SubCue> cues;
+            std::wstring sourcePath, mediaPath;
+            std::string langHint;
+            if (LoadCurrentSubtitleCues(cues, sourcePath, mediaPath,
+                                        langHint)
+                    .empty() &&
+                !cues.empty()) {
+                g_subEditUi->cues = cues;
+                g_subEditUi->sourcePath = sourcePath;
+                g_subEditUi->mediaPath = mediaPath;
+                g_subEditUi->langHint = langHint;
+                g_subEditUi->fileGen = g_fileGen;
+                SubEditRefreshAllLabels(g_subEditUi);
+                if (g_subEditUi->list) {
+                    SendMessageW(g_subEditUi->list, LB_SETCURSEL, 0, 0);
+                    SubEditLoadCurrent(g_subEditUi, 0);
+                }
+                SubEditSetStatus(g_subEditUi,
+                                 L"자막 " +
+                                     std::to_wstring(cues.size()) +
+                                     L"줄을 불러왔습니다.");
+            }
+        }
         BringModelessToFront(g_subEditUi->dlg);
         if (g_subEditUi->list) SetFocus(g_subEditUi->list);
         return;
@@ -14978,9 +15134,16 @@ static void OpenSubtitleEditor(HWND owner) {
     std::string langHint;
     std::wstring err =
         LoadCurrentSubtitleCues(cues, sourcePath, mediaPath, langHint);
+    // No subtitle is not a reason to refuse the window (v2.0.65,
+    // user: "자막 없어도 자막 탐색기 열려야지, 비어있더라고"): open
+    // with an empty list and the reason in the status line. Sync
+    // controls still work; saving is guarded in SubEditSave.
     if (!err.empty()) {
-        SetStatusNote(err);
-        return;
+        cues.clear();
+        if (mediaPath.empty()) {
+            std::lock_guard<std::mutex> lk(g_st.mu);
+            if (g_st.hasFile) mediaPath = g_st.file;
+        }
     }
     HINSTANCE inst = GetModuleHandleW(nullptr);
     static bool registered = false;
@@ -15089,6 +15252,12 @@ static void OpenSubtitleEditor(HWND owner) {
         SubEditLoadCurrent(&ui, 0);
     }
     SubEditUpdateSyncUi(&ui);
+    if (!err.empty())
+        SubEditSetStatus(&ui, err);
+    else if (!ui.cues.empty())
+        SubEditSetStatus(&ui, L"자막 " +
+                                  std::to_wstring(ui.cues.size()) +
+                                  L"줄을 불러왔습니다.");
     // Modeless (v2.0.18) + in front of the video until the user
     // clicks the video to raise it (v2.0.27).
     BringModelessToFront(dlg);
@@ -15801,10 +15970,12 @@ static void AppendSubtitleTools(HMENU m) {
                     L"번역 진행 창 다시 열기 (번역 중…)");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
-                ID_MENU_SUB_FILE, L"자막 파일 열기 (탐색기)…");
-    AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
-                ID_MENU_SUB_EXPLORER, L"자막 폴더 탐색기로 열기");
+    // Not grayed without media/subtitle (v2.0.65): picking a
+    // subtitle file first and opening the video after must work.
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_FILE,
+                L"자막 파일 열기 (탐색기)…");
+    AppendMenuW(m, MF_STRING, ID_MENU_SUB_EXPLORER,
+                L"자막 폴더 탐색기로 열기");
     {
         std::wstring label;
         bool enabled = false;
@@ -22214,7 +22385,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.63", std::wstring(kAppVersion) == L"2.0.63",
+    all &= check("version is 2.0.65", std::wstring(kAppVersion) == L"2.0.65",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -29382,6 +29553,228 @@ static int RunSelfTest(const std::wstring& file) {
         g_updateResumePathOverride.clear();
         all &= check("update restart resume file/pos/pause, "
                      "consume once, missing ignored (v2.0.63)",
+                     ok, detail);
+    }
+
+
+    {
+        // v2.0.65 (user: "vtt 자막 구동되? 자막 없어도 자막 탐색기
+        // 열려야지, 비어있더라고 / 영상위에 자막 떨구면 자막
+        // 반영되어야지"): VTT load/display/editor cues, editor opens
+        // empty with no subtitle, subtitle-only drop applies without
+        // disturbing playback, media+subtitle drop applies on load,
+        // subtitle picked before media waits as pending.
+        bool ok = true;
+        std::string detail;
+        auto writeText = [](const std::wstring& path,
+                            const std::string& body) {
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0,
+                                   nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE) return false;
+            DWORD w = 0;
+            bool good = WriteFile(f, body.data(), (DWORD)body.size(),
+                                  &w, nullptr) &&
+                        w == body.size();
+            CloseHandle(f);
+            return good;
+        };
+        std::wstring dir65 = L"D:\\tmp\\ep65_sub";
+        CreateDirectoryW(dir65.c_str(), nullptr);
+        std::wstring vtt = dir65 + L"\\movie.vtt";
+        std::wstring smi65 = dir65 + L"\\movie.smi";
+        std::wstring fakeMedia = dir65 + L"\\movie.mp4";
+        std::string vttBody =
+            "\xEF\xBB\xBFWEBVTT\n\nNOTE selftest\n\n"
+            "00:00.000 --> 01:00.000 align:center\n"
+            "vtt selftest line\n\n"
+            "00:01:01.000 --> 00:01:03.000\nsecond vtt line\n";
+        ok &= writeText(vtt, vttBody);
+        ok &= writeText(fakeMedia, "x");
+        DeleteFileW(smi65.c_str());
+        // Same-name auto-load finds .vtt; .smi still wins on tie.
+        bool sameNameOk = FindSameNameSubtitle(fakeMedia) == vtt;
+        writeText(smi65, "<SAMI><BODY></BODY></SAMI>");
+        sameNameOk = sameNameOk &&
+                     FindSameNameSubtitle(fakeMedia) == smi65;
+        DeleteFileW(smi65.c_str());
+        sameNameOk = sameNameOk &&
+                     FindSameNameSubtitle(fakeMedia) == vtt;
+        // Editor cue load for .vtt (ffmpeg conversion path).
+        auto vttCues = LoadSubtitleFileCues(vtt);
+        bool cuesOk = vttCues.size() >= 2 &&
+                      vttCues[0].text.find("vtt selftest line") !=
+                          std::string::npos;
+        // Partition: subtitles out, media/folders stay.
+        std::vector<std::wstring> subs65, rest65;
+        PartitionSubtitlePaths({fakeMedia, vtt, dir65}, subs65, rest65);
+        bool partOk = subs65.size() == 1 && subs65[0] == vtt &&
+                      rest65.size() == 2;
+        detail = "sameName=" + std::to_string(sameNameOk) +
+                 " cues=" + std::to_string(vttCues.size()) +
+                 " part=" + std::to_string(partOk);
+        ok &= sameNameOk && cuesOk && partOk;
+        if (g_mpv.h && !file.empty() && FileExists(file)) {
+            bool keepCaption = g_set.captionOn;
+            bool keepAuto = g_set.subAutoLoad;
+            g_set.captionOn = false;
+            g_set.ccOn = true;
+            g_set.subAutoLoad = false;  // isolate from same-name subs
+            SetSubDelayMs(0);
+            auto pumpSync = [&](const char* wantText, int tries) {
+                std::string text;
+                for (int i = 0; i < tries; i++) {
+                    SyncTick();
+                    Sleep(200);
+                    text = g_mpv.GetString("sub-text");
+                    if (text.find(wantText) != std::string::npos)
+                        return true;
+                }
+                return false;
+            };
+            // Editor opens empty when no subtitle is selected.
+            LoadFiles({file});
+            pumpSync("", 4);
+            g_mpv.SetProp("sid", "no");
+            Sleep(300);
+            RefreshTracks();
+            OpenSubtitleEditor(g_main);
+            Sleep(300);
+            bool emptyEditorOk =
+                g_subEditUi && g_subEditUi->dlg &&
+                IsWindow(g_subEditUi->dlg) && g_subEditUi->cues.empty() &&
+                g_subEditUi->list &&
+                SendMessageW(g_subEditUi->list, LB_GETCOUNT, 0, 0) == 0;
+            if (g_subEditUi && g_subEditUi->dlg)
+                SendMessageW(g_subEditUi->dlg, WM_CLOSE, 0, 0);
+            Sleep(200);
+            emptyEditorOk = emptyEditorOk && !g_subEditUi;
+            // Subtitle-only drop on the playing video: applies at
+            // once, playlist and position/pause state untouched.
+            g_mpv.SetProp("pause", "no");
+            SeekTo(5.0);
+            Sleep(600);
+            size_t listBefore = g_playlist.size();
+            int indexBefore = g_playIndex;
+            HandleDroppedPaths({vtt}, false);
+            bool dropOk = pumpSync("vtt selftest line", 20);
+            double posAfter = g_mpv.GetDouble("time-pos", 0);
+            dropOk = dropOk && g_playlist.size() == listBefore &&
+                     g_playIndex == indexBefore && posAfter > 4.0 &&
+                     !g_mpv.GetFlag("pause", true);
+            // Editor now shows the VTT cues.
+            OpenSubtitleEditor(g_main);
+            Sleep(300);
+            bool editorVttOk =
+                g_subEditUi && g_subEditUi->cues.size() >= 2 &&
+                g_subEditUi->list &&
+                SendMessageW(g_subEditUi->list, LB_GETCOUNT, 0, 0) >= 2;
+            if (g_subEditUi && g_subEditUi->dlg)
+                SendMessageW(g_subEditUi->dlg, WM_CLOSE, 0, 0);
+            Sleep(200);
+            // Media + subtitle dropped together: subtitle applies
+            // when the media loads.
+            std::wstring srt65 = dir65 + L"\\mixed.srt";
+            writeText(srt65,
+                      "1\n00:00:00,000 --> 00:01:00,000\n"
+                      "mixed drop line\n");
+            HandleDroppedPaths({file, srt65}, false);
+            bool mixedOk = pumpSync("mixed drop line", 25) &&
+                           g_playlist.size() == 1 &&
+                           g_pendingExternalSubs.empty();
+            // Subtitle picked before any media: pending, then
+            // applied on the next load.
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                g_st.hasFile = false;
+            }
+            QueueOrApplyExternalSubtitles({vtt});
+            bool pendingOk = g_pendingExternalSubs.size() == 1;
+            LoadFiles({file});
+            pendingOk = pendingOk &&
+                        pumpSync("vtt selftest line", 25) &&
+                        g_pendingExternalSubs.empty();
+            // WM_DROPFILES via PostMessage (never SendMessage):
+            // a subtitle HDROP posted to a window running the same
+            // read+handle path as the main window.
+            bool dropMsgOk = false;
+            {
+                static bool reg65 = false;
+                if (!reg65) {
+                    reg65 = true;
+                    WNDCLASSW wc{};
+                    wc.lpfnWndProc =
+                        [](HWND h, UINT m, WPARAM w, LPARAM l)
+                        -> LRESULT {
+                        if (m == WM_DROPFILES) {
+                            auto files = ReadDropFiles((HDROP)w);
+                            if (!files.empty())
+                                HandleDroppedPaths(files);
+                            return 0;
+                        }
+                        return DefWindowProcW(h, m, w, l);
+                    };
+                    wc.hInstance = GetModuleHandleW(nullptr);
+                    wc.lpszClassName = L"EasyPlayerSelfTestDrop65";
+                    RegisterClassW(&wc);
+                }
+                HWND dropWnd = CreateWindowExW(
+                    0, L"EasyPlayerSelfTestDrop65", L"drop",
+                    WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, nullptr,
+                    nullptr, GetModuleHandleW(nullptr), nullptr);
+                if (dropWnd) {
+                    size_t bytes = sizeof(DROPFILES) +
+                                   (srt65.size() + 2) * sizeof(wchar_t);
+                    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                    if (hg) {
+                        auto* df = (DROPFILES*)GlobalLock(hg);
+                        df->pFiles = sizeof(DROPFILES);
+                        df->fWide = TRUE;
+                        wchar_t* dst =
+                            (wchar_t*)((char*)df + sizeof(DROPFILES));
+                        wcscpy_s(dst, srt65.size() + 2, srt65.c_str());
+                        dst[srt65.size() + 1] = L'\0';
+                        GlobalUnlock(hg);
+                        PostMessageW(dropWnd, WM_DROPFILES,
+                                     (WPARAM)hg, 0);
+                        MSG msg;
+                        for (int i = 0; i < 50; i++) {
+                            while (PeekMessageW(&msg, nullptr, 0, 0,
+                                                PM_REMOVE)) {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                            Sleep(100);
+                            if (g_mpv.GetString("sub-text")
+                                    .find("mixed drop line") !=
+                                std::string::npos) {
+                                dropMsgOk = true;
+                                break;
+                            }
+                        }
+                    }
+                    DestroyWindow(dropWnd);
+                }
+            }
+            char b65[256];
+            snprintf(b65, sizeof b65,
+                     " emptyEditor=%d drop=%d pos=%.2f editorVtt=%d "
+                     "mixed=%d pending=%d dropMsg=%d",
+                     emptyEditorOk ? 1 : 0, dropOk ? 1 : 0, posAfter,
+                     editorVttOk ? 1 : 0, mixedOk ? 1 : 0,
+                     pendingOk ? 1 : 0, dropMsgOk ? 1 : 0);
+            detail += b65;
+            ok &= emptyEditorOk && dropOk && editorVttOk && mixedOk &&
+                  pendingOk && dropMsgOk;
+            DeleteFileW(srt65.c_str());
+            g_set.captionOn = keepCaption;
+            g_set.subAutoLoad = keepAuto;
+        }
+        DeleteFileW(vtt.c_str());
+        DeleteFileW(fakeMedia.c_str());
+        RemoveDirectoryW(dir65.c_str());
+        all &= check("vtt load/display/editor, editor opens empty, "
+                     "subtitle drop applies (v2.0.65)",
                      ok, detail);
     }
 
