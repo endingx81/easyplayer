@@ -2728,3 +2728,32 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
 - 배포: dist Setup.exe 125,337,544 / Setup.zip 123,881,318
   (2개만, staging 입력), programs 수동 배포(EasyPlayer만,
   구 v2.0.65 서버 파일 삭제). 설치는 사용자 몫(⬆).
+
+### v2.0.67 업데이트 버튼은 확인으로 확정될 때만 표시 (2026-12-30)
+- 사용자: "업데이트 버튼이 처음에는 보였다가 없어지고, 확인누르면
+  그제서야 다시 보이는데 처음부터 안보이다가, 확인을 누르거나
+  자체 확인이 되면 뜨게 해줘"
+- 원인: 버튼 가시성이 일시 상태(state)에 묶여 있어 확인 중
+  (checking)에는 사라졌다가 available에서 다시 나타났고,
+  버튼 자체도 WS_VISIBLE로 생성된 뒤 숨겨져 강제 다시 그리기
+  (테마/아이콘 적용)에서 숨은 owner-draw 버튼이 고스트로
+  그려질 수 있었다. RefreshUi는 기억한 bool과 비교해 실제
+  가시성과 어긋나면 다음 확인까지 바로잡지 못했다.
+- 수정: UpdateState.confirmed 플래그 도입 — 수동 업데이트
+  확인/자동 확인이 새 버전을 확정할 때만 켜지고 최신 버전
+  확정 때만 꺼진다. checking/error는 이전 확정 상태를
+  유지하므로 처음부터 숨겨져 있다가 확정 시 한 번만 뜨고
+  재확인 중 사라지지 않는다. 버튼은 WS_VISIBLE 없이 생성,
+  숨은 버튼은 테마/아이콘 다시 그리기와 WM_DRAWITEM에서
+  아이콘을 그리지 않는다. RefreshUi는 실제 WS_VISIBLE과
+  비교해 어긋나면 Layout으로 자가 복구한다. 왼쪽 빈 공간
+  배치(기존 버튼 안 밀림)는 v2.0.55 검사 그대로 유지.
+- 검증: 빌드 0/0, selftest(ep_sample.mp4) 104 PASS/0 FAIL.
+  신규 검사: 생성 직후 숨김, idle/checking 숨김, available
+  표시, 재확인/error에도 표시 유지, uptodate 숨김, 이후
+  checking 숨김. 사용자 화면/프로세스/파일 연결 무접촉,
+  settings.ini는 selftest 임시 설정, 테스트 파일은 D:\tmp\에만.
+- 배포: dist Setup.exe 125,337,640 / Setup.zip 123,881,374
+  (2개만, staging 입력), programs 수동 배포(EasyPlayer만,
+  구 v2.0.66 서버 파일 삭제, 라이브 200·크기/해시 일치·카드
+  버튼 한글 정상, chmod 644). 설치는 사용자 몫(⬆).

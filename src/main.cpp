@@ -71,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.66";
+static const wchar_t* kAppVersion = L"2.0.67";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -5995,6 +5995,17 @@ static void CaptureUpdateResumeForInstall() {
 // "easyplayer" one, so v1.1.17 installs update to this v2 line.
 struct UpdateState {
     std::string state = "idle";  // idle|checking|uptodate|available|downloading|installing|ready|error
+    // v2.0.67 (user: "업데이트 버튼이 처음에는 보였다가 없어지고,
+    // 확인누르면 그제서야 다시 보이는데 처음부터 안보이다가,
+    // 확인을 누르거나 자체 확인이 되면 뜨게 해줘"): the main-bar
+    // button follows only this flag -- set when a check (manual
+    // 업데이트 확인 or the automatic loop) actually confirms a
+    // newer version, cleared only when a check confirms
+    // up-to-date. Transient states (checking/error) never flip
+    // it, so the button is hidden from the first frame, appears
+    // once on confirmation, and does not vanish/reappear while
+    // re-checking.
+    bool confirmed = false;
     std::wstring latest;
     std::string error;
     long long downloaded = 0;
@@ -6020,6 +6031,12 @@ static void SetUpdateState(const std::string& state, const std::string& error = 
         std::lock_guard<std::mutex> lk(g_updateMutex);
         g_update.state = state;
         g_update.error = error;
+        if (state == "available" || state == "downloading" ||
+            state == "installing")
+            g_update.confirmed = true;
+        else if (state == "uptodate")
+            g_update.confirmed = false;
+        // checking/error/idle keep the previous confirmation.
         if (state != "downloading") {
             g_update.downloaded = 0;
             g_update.total = 0;
@@ -9701,6 +9718,12 @@ static void ApplyTheme(int index) {
                      ID_SEEK, ID_VOL, ID_TIME, ID_MUSIC};
         for (int id : ids) {
             HWND c = GetDlgItem(g_main, id);
+            // Never force-paint the hidden update button (v2.0.67):
+            // an owner-drawn button painted while hidden leaves a
+            // ghost icon on the bar until the next layout.
+            if (id == ID_UPDATE && c &&
+                !(GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE))
+                continue;
             // RDW_ERASE+UPDATENOW: the volume trackbar otherwise keeps
             // its old background (its thumb does not move on theme
             // change, unlike the seek bar).
@@ -9727,6 +9750,9 @@ static void InvalidateBarButtons() {
                  ID_CAPTION_TOGGLE, ID_FULL, ID_SETTINGS};
     for (int id : ids) {
         HWND c = GetDlgItem(g_main, id);
+        if (id == ID_UPDATE && c &&
+            !(GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE))
+            continue;  // hidden update button: no ghost paint
         // No erase: DrawBarButton fills the whole rect itself,
         // erasing first only adds a blank frame (flicker).
         if (c) InvalidateRect(c, nullptr, FALSE);
@@ -9870,8 +9896,7 @@ static void EnsureBarBgClass(HINSTANCE inst) {
 
 static bool UpdateButtonVisible() {
     std::lock_guard<std::mutex> lk(g_updateMutex);
-    return g_update.state == "available" || g_update.state == "downloading" ||
-           g_update.state == "installing";
+    return g_update.confirmed;
 }
 
 
@@ -21059,12 +21084,17 @@ static void RefreshUi() {
     }
     {
         // Layout moves every control; only needed when the update
-        // button appears/disappears (was: every 500ms).
-        static bool lastUpd = false;
-        bool upd = UpdateButtonVisible();
-        if (upd != lastUpd) {
-            lastUpd = upd;
-            Layout();
+        // button's actual visibility differs from what the last
+        // confirmed check says (v2.0.67). Comparing against the
+        // real WS_VISIBLE style instead of a remembered bool
+        // self-heals any stray show/hide (settings 확인, theme
+        // repaint) on the next tick instead of leaving the
+        // button in the wrong state until the next check.
+        if (g_btnUpdate) {
+            bool want = BarShown() && UpdateButtonVisible();
+            bool have = (GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) &
+                         WS_VISIBLE) != 0;
+            if (want != have) Layout();
         }
     }
 }
@@ -21721,11 +21751,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_plClearBtn)
             AddTooltipFor(g_playlistWnd, g_plClearBtn, L"목록 지우기");
         auto mkBtn = [&](int id, const wchar_t* text, const wchar_t* tip,
-                         bool icon = true, DWORD extraStyle = 0) {
+                         bool icon = true, DWORD extraStyle = 0,
+                         bool visible = true) {
             // Owner-drawn so the skin theme colors every main-bar
             // button (icon/text/border), not just the caption toggle.
             HWND b = CreateWindowExW(0, L"BUTTON", text,
-                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | extraStyle,
+                                     WS_CHILD | (visible ? WS_VISIBLE : 0) |
+                                         BS_OWNERDRAW | extraStyle,
                                      0, 0, 10, 10, hwnd, (HMENU)(intptr_t)id, inst, nullptr);
             SendMessageW(b, WM_SETFONT, (WPARAM)(icon ? g_iconFont : g_fontSemi), TRUE);
             AddTooltip(b, tip);
@@ -21752,8 +21784,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnRepeat = mkBtn(ID_REPEAT, L"반복",
                             L"반복: 전체반복 (누르면 반복없음→전체반복→한개반복)");
         g_btnMute = mkBtn(ID_MUTE, L"음소거", L"음소거");
-        g_btnUpdate = mkBtn(ID_UPDATE, L"업데이트", L"새 버전 있음 — 업데이트");
-        ShowWindow(g_btnUpdate, SW_HIDE);
+        // Hidden from birth (v2.0.67): created without WS_VISIBLE
+        // so no first frame or forced repaint can show it before
+        // a check confirms a newer version. Layout shows it only
+        // when UpdateButtonVisible() (confirmed) is true.
+        g_btnUpdate = mkBtn(ID_UPDATE, L"업데이트",
+                            L"새 버전 있음 — 업데이트", true, 0, false);
         // Chrome live caption on/off. Accent color = on, muted = off.
         // (CC next to it is the embedded subtitle track, a different thing.)
         g_btnCaption = mkBtn(ID_CAPTION_TOGGLE, L"번역", L"크롬 자막 켜기/끄기",
@@ -22068,6 +22104,12 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlType != ODT_BUTTON) return FALSE;
         const ThemePalette& t = Theme();
+        if (dis->CtlID == ID_UPDATE && !UpdateButtonVisible()) {
+            // Forced paint of the hidden update button must not
+            // leave a ghost icon (v2.0.67).
+            FillRect(dis->hDC, &dis->rcItem, BarBrush());
+            return TRUE;
+        }
         // Toggle-on state uses the accent color (번역/CC/목록/음소거/업데이트).
         bool accent = false, mutedToggle = false;
         switch (dis->CtlID) {
@@ -22539,7 +22581,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.66", std::wstring(kAppVersion) == L"2.0.66",
+    all &= check("version is 2.0.67", std::wstring(kAppVersion) == L"2.0.67",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -28099,6 +28141,11 @@ static int RunSelfTest(const std::wstring& file) {
             0, L"EasyPlayerMain", L"EasyPlayer",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 50, 50, 1100, 720,
             nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        // v2.0.67: update button hidden from the first frame,
+        // before any check has run.
+        bool updHiddenAtBirth =
+            g_btnUpdate &&
+            !(GetWindowLongPtrW(g_btnUpdate, GWL_STYLE) & WS_VISIBLE);
         bool resizeOk = main2 != nullptr && g_video != nullptr;
         std::string resizeDetail;
         HWND fakeMpv = nullptr;
@@ -28896,10 +28943,13 @@ static int RunSelfTest(const std::wstring& file) {
             // old one exactly.
             {
                 std::string prevUpdState;
+                bool prevUpdConfirmed = false;
                 {
                     std::lock_guard<std::mutex> lk(g_updateMutex);
                     prevUpdState = g_update.state;
+                    prevUpdConfirmed = g_update.confirmed;
                     g_update.state = "";
+                    g_update.confirmed = false;
                 }
                 RECT prevRect{};
                 GetWindowRect(main2, &prevRect);
@@ -28966,6 +29016,7 @@ static int RunSelfTest(const std::wstring& file) {
                     {
                         std::lock_guard<std::mutex> lk(g_updateMutex);
                         g_update.state = "available";
+                        g_update.confirmed = true;
                     }
                     Layout();
                     RECT updR = rectOf(g_btnUpdate);
@@ -29024,6 +29075,7 @@ static int RunSelfTest(const std::wstring& file) {
                     {
                         std::lock_guard<std::mutex> lk(g_updateMutex);
                         g_update.state = "";
+                        g_update.confirmed = false;
                     }
                     Layout();
                     bool restored = true;
@@ -29073,11 +29125,60 @@ static int RunSelfTest(const std::wstring& file) {
                 {
                     std::lock_guard<std::mutex> lk(g_updateMutex);
                     g_update.state = prevUpdState;
+                    g_update.confirmed = prevUpdConfirmed;
                 }
                 Layout();
                 all &= check("update button in empty space, "
                              "settings never clipped (v2.0.55)",
                              updOk, updDetail);
+                // v2.0.67 (user: hidden from the start, shown only
+                // when 확인/자체 확인 confirms a newer version):
+                // birth-hidden, checking alone never shows it,
+                // available shows it, re-checking/error keep it
+                // shown (no vanish/reappear), up-to-date hides it.
+                {
+                    auto updVis = [&] {
+                        return g_btnUpdate &&
+                               (GetWindowLongPtrW(g_btnUpdate,
+                                                  GWL_STYLE) &
+                                WS_VISIBLE) != 0;
+                    };
+                    bool seqOk = updHiddenAtBirth;
+                    std::string seqDetail =
+                        updHiddenAtBirth ? "birth=hidden " : "birth=SHOWN ";
+                    auto step = [&](const char* state, bool want,
+                                    const char* what) {
+                        SetUpdateState(state);
+                        Layout();
+                        bool got = updVis();
+                        seqOk = seqOk && got == want;
+                        seqDetail += what;
+                        seqDetail += got == want ? "=ok " : "=BAD ";
+                    };
+                    {
+                        std::lock_guard<std::mutex> lk(g_updateMutex);
+                        g_update.state = "idle";
+                        g_update.confirmed = false;
+                    }
+                    Layout();
+                    seqOk = seqOk && !updVis();
+                    seqDetail += !updVis() ? "idle=ok " : "idle=BAD ";
+                    step("checking", false, "checking-first");
+                    step("available", true, "available");
+                    step("checking", true, "rechecking");
+                    step("error", true, "error-after");
+                    step("uptodate", false, "uptodate");
+                    step("checking", false, "checking-after-uptodate");
+                    {
+                        std::lock_guard<std::mutex> lk(g_updateMutex);
+                        g_update.state = prevUpdState;
+                        g_update.confirmed = prevUpdConfirmed;
+                    }
+                    Layout();
+                    all &= check("update button hidden until check "
+                                 "confirms newer (v2.0.67)",
+                                 seqOk, seqDetail);
+                }
             }
             // Subtitle prev/next buttons (v2.0.56, user:
             // "자막 이동 버튼 생성해줘, 자막이 없으면 비활성화" /
