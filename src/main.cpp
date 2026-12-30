@@ -71,7 +71,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.65";
+static const wchar_t* kAppVersion = L"2.0.66";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -6235,6 +6235,9 @@ static void RefreshUi();          // fwd
 static void SeekTo(double pos, bool chromeSync = true,
                    bool exact = false);  // fwd
 static void SetStatusNote(const std::wstring& note);  // fwd (menus)
+static void ShowSubtitleAttachedToast(
+    const std::vector<std::wstring>& subs, bool waiting);
+static void UpdateSubtitlePosForBar(int basePos = -1);
 
 // pos is the video (mpv) position. The Chrome audio starts earlier by
 // the audio delay so the heard audio (and captions) lag the video by
@@ -6302,6 +6305,7 @@ static void ApplyMpvSettings() {
     g_mpv.SetProp("sub-font-size", b);
     snprintf(b, sizeof b, "%d", g_set.subPos);
     g_mpv.SetProp("sub-pos", b);
+    UpdateSubtitlePosForBar();  // fullscreen bar lift (v2.0.66)
     g_mpv.SetProp("sub-color",
                   kSubColors[std::clamp(g_set.subColor, 0, 3)].hex);
     // Subtitle background box (v2.0.36): background-box draws the
@@ -6662,6 +6666,7 @@ static void QueueOrApplyExternalSubtitles(
     { std::lock_guard<std::mutex> lk(g_st.mu); hasFile = g_st.hasFile; }
     if (hasFile && !forcePending) {
         ApplyExternalSubtitlesNow(valid);
+        ShowSubtitleAttachedToast(valid, false);
         SetStatusNote(L"자막 적용: " + BaseName(valid[0]) +
                       (valid.size() > 1
                            ? L" 외 " +
@@ -6669,9 +6674,11 @@ static void QueueOrApplyExternalSubtitles(
                            : L""));
     } else {
         g_pendingExternalSubs = valid;
-        if (!hasFile)
+        if (!hasFile) {
+            ShowSubtitleAttachedToast(valid, true);
             SetStatusNote(L"자막 대기 중: " + BaseName(valid[0]) +
                           L" (영상을 열면 바로 적용됩니다)");
+        }
     }
 }
 // Split dropped/picked paths into subtitle files and the rest.
@@ -6705,6 +6712,7 @@ static void ApplySubtitleSelection() {
         std::vector<std::wstring> subs = g_pendingExternalSubs;
         g_pendingExternalSubs.clear();
         ApplyExternalSubtitlesNow(subs);
+        ShowSubtitleAttachedToast(subs, false);
         SetStatusNote(L"자막 적용: " + BaseName(subs[0]));
         return;
     }
@@ -9422,6 +9430,142 @@ static HFONT g_fontList = nullptr;      // playlist rows (v2.0.39: 12px, was 14)
 static HFONT g_iconFont = nullptr;
 static int g_barDividerX[2] = {-1, -1};  // group dividers (Layout)
 
+// Subtitle-attached toast (v2.0.66, user: "자막 첨부하면 화면에
+// 자막 첨부되었다고 표시되어야 된줄알지"): SetStatusNote has had
+// no on-screen line since v2.0.49, so a dropped/picked subtitle
+// applied silently. This is a small click-through banner over the
+// top of the video area, shown 2.5s, only for subtitles the user
+// attached by hand (drop / 자막 파일 열기) -- same-name auto-load
+// never shows it. It is not a volume OSD.
+static HWND g_subToast = nullptr;
+static std::wstring g_subToastText;
+static long long g_subToastShownMs = 0;
+static int g_subToastCount = 0;  // selftest instrumentation
+static LRESULT CALLBACK SubToastProc(HWND hwnd, UINT msg, WPARAM wp,
+                                     LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;  // clicks/drops pass to the video
+    case WM_TIMER:
+        KillTimer(hwnd, 1);
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(20, 24, 32));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 169, 235));
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        if (g_fontSemi) SelectObject(dc, g_fontSemi);
+        RECT tr = rc;
+        tr.left += DpiScale(14, g_dpi);
+        tr.right -= DpiScale(14, g_dpi);
+        DrawTextW(dc, g_subToastText.c_str(), -1, &tr,
+                  DT_SINGLELINE | DT_VCENTER | DT_CENTER |
+                      DT_END_ELLIPSIS | DT_NOPREFIX);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void PositionSubToast() {
+    if (!g_subToast || !g_main) return;
+    RECT rc;
+    GetClientRect(g_main, &rc);
+    int w = rc.right, h = rc.bottom;
+    int toastH = DpiScale(40, g_dpi);
+    int textW = DpiScale(320, g_dpi);
+    HDC dc = GetDC(g_main);
+    if (dc) {
+        if (g_fontSemi) SelectObject(dc, g_fontSemi);
+        SIZE sz{};
+        if (GetTextExtentPoint32W(dc, g_subToastText.c_str(),
+                                  (int)g_subToastText.size(), &sz))
+            textW = sz.cx + DpiScale(40, g_dpi);
+        ReleaseDC(g_main, dc);
+    }
+    int toastW = std::min(textW, std::max(DpiScale(160, g_dpi),
+                                          w - DpiScale(40, g_dpi)));
+    int x = std::max(0, (w - toastW) / 2);
+    int y = std::min(DpiScale(24, g_dpi),
+                     std::max(0, h - toastH - DpiScale(8, g_dpi)));
+    SetWindowPos(g_subToast, HWND_TOP, x, y, toastW, toastH,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+static void ShowSubtitleAttachedToast(
+    const std::vector<std::wstring>& subs, bool waiting) {
+    if (subs.empty() || !g_main) return;
+    g_subToastText = L"자막 첨부됨: " + BaseName(subs[0]);
+    if (subs.size() > 1)
+        g_subToastText +=
+            L" 외 " + std::to_wstring(subs.size() - 1) + L"개";
+    if (waiting) g_subToastText += L" (영상을 열면 적용)";
+    g_subToastShownMs = NowMs();
+    g_subToastCount++;
+    if (!g_subToast || !IsWindow(g_subToast)) {
+        static bool reg = false;
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        if (!reg) {
+            reg = true;
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = SubToastProc;
+            wc.hInstance = inst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = L"EasyPlayerSubToast";
+            RegisterClassW(&wc);
+        }
+        g_subToast = CreateWindowExW(
+            0, L"EasyPlayerSubToast", L"",
+            WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_main,
+            nullptr, inst, nullptr);
+        if (!g_subToast) return;
+    }
+    PositionSubToast();
+    InvalidateRect(g_subToast, nullptr, FALSE);
+    SetTimer(g_subToast, 1, 2500, nullptr);
+}
+// Fullscreen subtitle lift (v2.0.66, user: "전체화면에서 하단
+// 조작바가 나올때는 자막이 조작바 위로 올라와서 자막을 볼수있도록
+// 해줘"): while the fullscreen control bar is shown, cap mpv
+// sub-pos so the subtitle bottom sits above the bar; when the bar
+// hides (or fullscreen ends) the user's own subPos applies again.
+// Called from Layout (every bar show/hide/resize) and from
+// ApplyMpvSettings / the settings preview (basePos = draft value).
+static double EffectiveSubPos(int basePos, bool fullscreen,
+                              bool barShown, int clientH, int barH,
+                              int dpi) {
+    if (!fullscreen || !barShown || clientH <= 0) return basePos;
+    double lift = (barH + DpiScale(12, dpi)) * 100.0 / clientH;
+    return std::min((double)basePos, 100.0 - lift);
+}
+static void UpdateSubtitlePosForBar(int basePos) {
+    if (!g_mpv.h) return;
+    int base = basePos >= 0 ? basePos : g_set.subPos;
+    int clientH = 0;
+    if (g_main) {
+        RECT rc;
+        GetClientRect(g_main, &rc);
+        clientH = rc.bottom;
+    }
+    double eff = EffectiveSubPos(base, g_fullscreen, BarShown(),
+                                 clientH, BarH(), g_dpi);
+    char b[64];
+    snprintf(b, sizeof b, "%.1f", eff);
+    g_mpv.SetProp("sub-pos", b);
+}
+
 static void OpenCaptionSettingsUi(HWND owner);  // fwd
 static void TogglePlaylistWindow();     // fwd
 static void DockPlaylistToMain();       // fwd
@@ -10571,6 +10715,15 @@ static void Layout() {
     }
     if (g_musicLabel && childIndex(g_musicLabel) > childIndex(g_video))
         raise(g_musicLabel);
+    // Subtitle-attached toast stays centered on top of the video
+    // across resizes/fullscreen (v2.0.66).
+    if (g_subToast &&
+        (GetWindowLongPtrW(g_subToast, GWL_STYLE) & WS_VISIBLE))
+        PositionSubToast();
+    // Fullscreen bar show/hide moves the subtitle above the bar
+    // and back (v2.0.66). Layout is the one place every bar
+    // visibility change passes through.
+    UpdateSubtitlePosForBar();
 }
 // v2.0.49: black around the video in fullscreen/maximized,
 // skin color windowed (see g_videoBgBlack). Called on the
@@ -19363,6 +19516,7 @@ static void PreviewSubtitleStyle() {
     g_mpv.SetProp("sub-font-size", b);
     snprintf(b, sizeof b, "%d", CtlSlider(g_ctl.subPos, g_set.subPos));
     g_mpv.SetProp("sub-pos", b);
+    UpdateSubtitlePosForBar(CtlSlider(g_ctl.subPos, g_set.subPos));
     int colorSel = std::clamp(CtlSel(g_ctl.subColor, g_set.subColor), 0, 3);
     g_mpv.SetProp("sub-color", kSubColors[colorSel].hex);
     g_mpv.SetProp("sub-border-style",
@@ -22385,7 +22539,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.65", std::wstring(kAppVersion) == L"2.0.65",
+    all &= check("version is 2.0.66", std::wstring(kAppVersion) == L"2.0.66",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -29775,6 +29929,185 @@ static int RunSelfTest(const std::wstring& file) {
         RemoveDirectoryW(dir65.c_str());
         all &= check("vtt load/display/editor, editor opens empty, "
                      "subtitle drop applies (v2.0.65)",
+                     ok, detail);
+    }
+
+
+    {
+        // v2.0.66 (user: "자막 첨부하면 화면에 자막 첨부되었다고
+        // 표시되어야 된줄알지" + "전체화면에서 하단 조작바가
+        // 나올때는 자막이 조작바 위로 올라와서 자막을 볼수있도록
+        // 해줘"): hand-attached subtitle shows a toast with the
+        // file name and it expires; same-name auto-load shows
+        // none; fullscreen bar shown lifts sub-pos above the bar,
+        // bar hidden / windowed restores the user's subPos.
+        bool ok = true;
+        std::string detail;
+        // Pure lift math first (no window state needed).
+        double liftFs = EffectiveSubPos(100, true, true, 1080, 76, 96);
+        double liftHidden = EffectiveSubPos(100, true, false, 1080, 76, 96);
+        double liftWin = EffectiveSubPos(100, false, true, 1080, 76, 96);
+        double liftUser = EffectiveSubPos(80, true, true, 1080, 76, 96);
+        bool mathOk = liftFs < 92.0 && liftFs > 85.0 &&
+                      liftHidden == 100 && liftWin == 100 &&
+                      liftUser == 80;
+        ok &= mathOk;
+        if (g_mpv.h && !file.empty() && FileExists(file)) {
+            bool keepCaption = g_set.captionOn;
+            bool keepAuto = g_set.subAutoLoad;
+            int keepSubPos = g_set.subPos;
+            bool keepFs = g_fullscreen, keepBar = g_barVisible;
+            bool keepMini = g_miniMode, keepMiniBar = g_miniBarShown;
+            g_set.captionOn = false;
+            g_set.ccOn = true;
+            g_set.subAutoLoad = false;
+            std::wstring dir66 = L"D:\\tmp\\ep66_sub";
+            CreateDirectoryW(dir66.c_str(), nullptr);
+            std::wstring srt66 = dir66 + L"\\attach66.srt";
+            {
+                HANDLE f = CreateFileW(srt66.c_str(), GENERIC_WRITE, 0,
+                                       nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                const char* body =
+                    "1\n00:00:00,000 --> 00:01:00,000\n"
+                    "attach toast line\n";
+                DWORD w = 0;
+                if (f != INVALID_HANDLE_VALUE) {
+                    WriteFile(f, body, (DWORD)strlen(body), &w, nullptr);
+                    CloseHandle(f);
+                }
+            }
+            // Real MainProc window: the toast is its child and
+            // Layout needs a client height (selftest has no main
+            // window of its own at this point).
+            HWND prevMain66 = g_main, prevVideo66 = g_video;
+            HWND prevBarBg66 = g_barBg, prevTopBar66 = g_topBar;
+            HWND prevBtns66[] = {g_btnPlay, g_btnSpeed, g_btnCc,
+                                 g_btnMute, g_btnUpdate, g_btnCaption,
+                                 g_seek, g_vol, nullptr, g_time,
+                                 g_musicLabel, g_tooltip, g_btnSubPrev,
+                                 g_btnSubNext};
+            int prevDpi66 = g_dpi;
+            HWND main66 = CreateWindowExW(
+                0, L"EasyPlayerMain", L"EasyPlayer",
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 50, 50, 1100,
+                720, nullptr, nullptr, GetModuleHandleW(nullptr),
+                nullptr);
+            if (main66) ShowWindow(main66, SW_SHOWNOACTIVATE);
+            Layout();
+            LoadFiles({file});
+            for (int i = 0; i < 25 && g_mpv.GetDouble("duration", 0) <= 0;
+                 i++)
+                Sleep(200);
+            SyncTick();
+            Sleep(400);
+            // Hand attach by drop: toast visible with the file name.
+            int toastBefore = g_subToastCount;
+            HandleDroppedPaths({srt66}, false);
+            Sleep(300);
+            bool toastOk = g_subToastCount == toastBefore + 1 &&
+                           g_subToast &&
+                           (GetWindowLongPtrW(g_subToast, GWL_STYLE) &
+                            WS_VISIBLE) &&
+                           g_subToastText.find(L"attach66.srt") !=
+                               std::wstring::npos &&
+                           g_subToastText.find(L"자막 첨부됨") !=
+                               std::wstring::npos;
+            // Expiry: the toast timer hides it.
+            if (g_subToast)
+                SendMessageW(g_subToast, WM_TIMER, 1, 0);
+            bool expireOk = g_subToast &&
+                            !(GetWindowLongPtrW(g_subToast, GWL_STYLE) &
+                              WS_VISIBLE);
+            // Same-name auto-load: no toast.
+            std::wstring fake66 = dir66 + L"\\attach66.mp4";
+            {
+                HANDLE f = CreateFileW(fake66.c_str(), GENERIC_WRITE, 0,
+                                       nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    DWORD w = 0;
+                    WriteFile(f, "x", 1, &w, nullptr);
+                    CloseHandle(f);
+                }
+            }
+            std::wstring keepFile;
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                keepFile = g_st.file;
+                g_st.file = fake66;
+            }
+            g_set.subAutoLoad = true;
+            g_externalSubAdded = false;
+            g_pendingExternalSubs.clear();
+            int toastBeforeAuto = g_subToastCount;
+            ApplySubtitleSelection();
+            Sleep(300);
+            bool autoOk = g_subToastCount == toastBeforeAuto &&
+                          g_externalSubAdded;
+            {
+                std::lock_guard<std::mutex> lk(g_st.mu);
+                g_st.file = keepFile;
+            }
+            g_set.subAutoLoad = false;
+            // Fullscreen bar lift on the real mpv property.
+            g_set.subPos = 100;
+            g_miniMode = false;
+            g_fullscreen = true;
+            g_barVisible = true;
+            Layout();
+            double posBar = g_mpv.GetDouble("sub-pos", -1);
+            g_barVisible = false;
+            Layout();
+            double posHidden = g_mpv.GetDouble("sub-pos", -1);
+            g_fullscreen = false;
+            g_barVisible = true;
+            Layout();
+            double posWin = g_mpv.GetDouble("sub-pos", -1);
+            bool liftOk = posBar > 50 && posBar < 97 &&
+                          std::fabs(posHidden - 100) < 0.6 &&
+                          std::fabs(posWin - 100) < 0.6;
+            char b66[256];
+            snprintf(b66, sizeof b66,
+                     "math=%.1f toast=%d expire=%d auto=%d "
+                     "posBar=%.1f posHidden=%.1f posWin=%.1f",
+                     liftFs, toastOk ? 1 : 0, expireOk ? 1 : 0,
+                     autoOk ? 1 : 0, posBar, posHidden, posWin);
+            detail = b66;
+            ok &= toastOk && expireOk && autoOk && liftOk;
+            DeleteFileW(srt66.c_str());
+            DeleteFileW(fake66.c_str());
+            RemoveDirectoryW(dir66.c_str());
+            g_set.captionOn = keepCaption;
+            g_set.subAutoLoad = keepAuto;
+            g_set.subPos = keepSubPos;
+            g_fullscreen = keepFs;
+            g_barVisible = keepBar;
+            g_miniMode = keepMini;
+            g_miniBarShown = keepMiniBar;
+            Layout();
+            ApplyMpvSettings();
+            if (main66) {
+                SetWindowLongPtrW(main66, GWLP_WNDPROC,
+                                  (LONG_PTR)DefWindowProcW);
+                DestroyWindow(main66);
+            }
+            g_subToast = nullptr;  // child of main66, now destroyed
+            g_main = prevMain66;
+            g_video = prevVideo66;
+            g_barBg = prevBarBg66;
+            g_topBar = prevTopBar66;
+            g_btnPlay = prevBtns66[0]; g_btnSpeed = prevBtns66[1];
+            g_btnCc = prevBtns66[2]; g_btnMute = prevBtns66[3];
+            g_btnUpdate = prevBtns66[4]; g_btnCaption = prevBtns66[5];
+            g_seek = prevBtns66[6]; g_vol = prevBtns66[7];
+            g_time = prevBtns66[9]; g_musicLabel = prevBtns66[10];
+            g_tooltip = prevBtns66[11]; g_btnSubPrev = prevBtns66[12];
+            g_btnSubNext = prevBtns66[13];
+            g_dpi = prevDpi66;
+        }
+        all &= check("subtitle attach toast, no toast on auto-load, "
+                     "fullscreen bar lifts subtitle (v2.0.66)",
                      ok, detail);
     }
 
