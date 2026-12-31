@@ -1,4 +1,4 @@
-# AI 에이전트 개발 행동 강령 및 실수 방지 지침 (Core Rules & Anti-Patterns)
+﻿# AI 에이전트 개발 행동 강령 및 실수 방지 지침 (Core Rules & Anti-Patterns)
 
 **[경고] 본 문서는 단순 기능 설명서나 커밋 로그가 아닙니다.**
 AI 에이전트(당신)가 개발 중 **실제로 저질렀던 치명적인 실수들을 박제하고 영구히 재발을 방지**하기 위한 강령입니다.
@@ -2757,3 +2757,34 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (2개만, staging 입력), programs 수동 배포(EasyPlayer만,
   구 v2.0.66 서버 파일 삭제, 라이브 200·크기/해시 일치·카드
   버튼 한글 정상, chmod 644). 설치는 사용자 몫(⬆).
+
+## 공통 규칙: 설치 완료 전 프로그램 실행 금지 (2026-12-31 사용자 지시)
+- 설치 프로그램(Setup)은 설치가 완전히 끝난 뒤에만 프로그램을 실행한다. 파일 복사·바로가기·시작프로그램 등록·제거 정보 등록이 끝나기 전에 프로그램 창(설정 창 포함)이 뜨면 안 된다.
+- 실행은 설치 완료 화면의 "프로그램 실행" 체크박스(기본 체크)를 켠 상태로 완료 버튼을 눌렀을 때만 한다.
+- 업데이트 설치 경로도 같다: 설치가 완전히 끝난 뒤에만 프로그램을 재실행한다.
+- 단일 인스턴스 앱은 설치 중 실행되면 설정 창을 띄울 수 있으므로, 설치 중 앱을 실행해 검증/등록하는 방식은 금지한다. 검증은 --selftest 같은 창 없는 모드로 한다.
+- 이 규칙은 모든 프로그램 공통이다. (EasyCapture v1.0.0에서 설치 완료 전에 프로그램 창이 먼저 떠서 사용자가 지적함 — 반복되는 문제라 공통사항으로 기록)
+- **easyinstall의 `--register`/`--unregister` 자동 호출은 기본 꺼짐(opt-in)이다 (2026-12-31 사용자 결정, easyinstall v1.0.12).** 파일 연결·셸 메뉴 등록이 필요한 프로그램만 패키징 시 `package_dist.ps1 -Register`(또는 easyinstall CLI `--register 1`, GUI 체크박스)로 켠다. opt-in 현황: clearMax·easypic·easyzip(파일 연결/셸 메뉴), easycapture(시작프로그램 경로 갱신/해제), easyplayer(--unregister 파일 연결 정리). 나머지는 호출하지 않는다. 그래도 프로그램 진입부에서 `--register`/`--unregister`를 창 없이 처리하는 무음 처리는 방어선으로 유지한다.
+
+### v2.0.68 easyinstall --register opt-in 패키징 (2026-12-31)
+- 배경: easyinstall v1.0.12부터 설치기의 `--register`/`--unregister`
+  자동 호출은 기본 꺼짐(opt-in)이다. EasyPlayer는 제거 시
+  `--unregister`로 파일 연결을 정리해야 하므로 opt-in ON
+  (`package_dist.ps1 -Register`)으로 패키징한다. `--register`는
+  기존대로 no-op이며, 파일 연결 등록은 설정에서 사용자가 직접
+  켤 때만 한다.
+- 수정: 버전 2.0.67 -> 2.0.68 (`easyplayer.rc`
+  FILEVERSION/ProductVersion, `kAppVersion`, selftest 버전 검사).
+  기능 코드 변경 없음.
+- 검증: 빌드 오류/경고 0, selftest(ep_sample.mp4) 104 PASS,
+  SELFTEST OK. `--register` 직접 실행 즉시 종료(0.01초) +
+  레지스트리 스냅샷 무변화. Setup 메타데이터
+  `runRegisterCommand=1` 확인. `D:\tmp\` 임시 설치
+  (`--update --silent --dir "..."`) 중 EasyPlayer 프로세스
+  미출현, 설치 완료 후에만 실행됨. 설치 후 레지스트리 차이는
+  Uninstall 키뿐(파일 연결/RegisteredApplications/UserChoice
+  무변화). 백업 복원 후 diff 0, 임시 폴더 삭제, 사용자
+  EasyDownload 프로세스 무접촉.
+- 배포: dist Setup.exe 125,339,179 / Setup.zip 123,881,590
+  (2개만, staging 입력, `-Register`). programs 배포는 별도
+  순차 처리. 설치는 사용자 몫.

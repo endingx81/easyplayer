@@ -3,7 +3,7 @@
 1 ICON "easyplayer.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,0,67,0
+ FILEVERSION 2,0,68,0
  PRODUCTVERSION 2,0,67,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ai-open.kr"
             VALUE "FileDescription", "EasyPlayer - native video + Chrome live caption translation"
-            VALUE "FileVersion", "2.0.67.0"
+            VALUE "FileVersion", "2.0.68.0"
             VALUE "InternalName", "EasyPlayer"
             VALUE "OriginalFilename", "EasyPlayer.exe"
             VALUE "ProductName", "EasyPlayer"
-            VALUE "ProductVersion", "2.0.67"
+            VALUE "ProductVersion", "2.0.68"
         END
     END
     BLOCK "VarFileInfo"
