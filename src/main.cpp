@@ -72,7 +72,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.71";
+static const wchar_t* kAppVersion = L"2.0.72";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -807,6 +807,7 @@ static void DrawSliderBar(HDC dc, const RECT& rc, const RECT& channel,
     SelectObject(dc, shadow);
     SelectObject(dc, GetStockObject(NULL_PEN));
     Ellipse(dc, sh.left, sh.top, sh.right, sh.bottom);
+    SelectObject(dc, oldBrush);  // deselect before delete (leak fix)
     DeleteObject(shadow);
     HBRUSH fill = CreateSolidBrush(t.barText);
     HPEN ring = CreatePen(PS_SOLID,
@@ -1832,17 +1833,22 @@ static std::wstring SettingsPath() {
 // saved on almost every action, v2.0.57 review).
 static bool WriteFileAtomic(const std::wstring& path,
                             const std::string& data) {
-    std::wstring tmp = path + L".tmp";
+    static std::atomic<unsigned> tmpSeq{0};
+    std::wstring tmp = path + L".tmp-" +
+                       std::to_wstring(GetCurrentProcessId()) + L"-" +
+                       std::to_wstring(++tmpSeq);
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD w = 0;
     bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &w,
                         nullptr) && w == data.size();
+    if (ok) ok = FlushFileBuffers(f) != FALSE;
     CloseHandle(f);
     if (!ok) { DeleteFileW(tmp.c_str()); return false; }
     if (!MoveFileExW(tmp.c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING)) {
+                     MOVEFILE_REPLACE_EXISTING |
+                         MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         return false;
     }
@@ -2900,6 +2906,9 @@ static void HandleConn(SOCKET s) {
               "자막 번역용 페이지입니다.</body></html>",
               "text/html; charset=utf-8");
     } else if (route == "/events") {
+        DWORD sendTimeoutMs = 2000;  // a wedged Chrome must not block UI broadcasts
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+                   (const char*)&sendTimeoutMs, sizeof(sendTimeoutMs));
         SendAll(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n");
         {
             std::lock_guard<std::mutex> lk(g_sseMu);
@@ -3106,8 +3115,8 @@ static std::wstring FindChrome() {
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe",
                       0, KEY_READ, &key) == ERROR_SUCCESS) {
-        wchar_t buf[MAX_PATH];
-        DWORD sz = sizeof buf;
+        wchar_t buf[MAX_PATH] = {};
+        DWORD sz = sizeof(buf) - sizeof(wchar_t);
         if (RegQueryValueExW(key, nullptr, nullptr, nullptr, (BYTE*)buf, &sz) == ERROR_SUCCESS && FileExists(buf)) {
             RegCloseKey(key);
             return buf;
@@ -3374,12 +3383,27 @@ static void AssignChromeToJob(HANDLE process) {
         CaptionToggleLog("chrome job assign failed err=" +
                          std::to_string(GetLastError()));
 }
+static bool ProcessExeIs(DWORD pid, const wchar_t* exeName) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t path[MAX_PATH] = {};
+    DWORD n = MAX_PATH;
+    bool ok = QueryFullProcessImageNameW(h, 0, path, &n) != FALSE;
+    CloseHandle(h);
+    if (!ok) return false;
+    std::wstring p = path;
+    size_t slash = p.find_last_of(L"\\/");
+    std::wstring name =
+        slash == std::wstring::npos ? p : p.substr(slash + 1);
+    return _wcsicmp(name.c_str(), exeName) == 0;
+}
 // Terminate a profile-identified browser and everything under it
 // (descendants by parent chain + any process naming the profile).
 // Only ever called after a graceful close timed out.
 static void ForceKillChromeProfile(const std::wstring& profile,
                                    const std::vector<DWORD>& browsers) {
     std::map<DWORD, DWORD> parent;
+    std::map<DWORD, bool> isChrome;
     std::vector<DWORD> targets = browsers;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
@@ -3388,6 +3412,8 @@ static void ForceKillChromeProfile(const std::wstring& profile,
         if (Process32FirstW(snap, &pe)) {
             do {
                 parent[pe.th32ProcessID] = pe.th32ParentProcessID;
+                isChrome[pe.th32ProcessID] =
+                    _wcsicmp(pe.szExeFile, L"chrome.exe") == 0;
                 if (_wcsicmp(pe.szExeFile, L"chrome.exe") == 0 &&
                     CommandLineMatchesProfile(
                         ProcessCommandLine(pe.th32ProcessID), profile))
@@ -3404,8 +3430,9 @@ static void ForceKillChromeProfile(const std::wstring& profile,
             if (std::find(targets.begin(), targets.end(), kv.first) !=
                 targets.end())
                 continue;
-            if (std::find(targets.begin(), targets.end(), kv.second) !=
-                targets.end()) {
+            if (isChrome[kv.first] &&
+                std::find(targets.begin(), targets.end(), kv.second) !=
+                    targets.end()) {
                 targets.push_back(kv.first);
                 grew = true;
             }
@@ -3433,6 +3460,7 @@ static bool ShutdownChromeProfileLocked(const std::wstring& profile,
     if (NormalizePathForCompare(profile) ==
             NormalizePathForCompare(ChromeProfileDir()) &&
         g_chromeLaunched && ProcessAlive(own) &&
+        ProcessExeIs(own, L"chrome.exe") &&
         std::find(browsers.begin(), browsers.end(), own) == browsers.end())
         browsers.push_back(own);
     if (browsers.empty()) return true;
@@ -3541,7 +3569,14 @@ static void CleanupLeftoverChrome(bool otherPlayerRunning) {
 }
 static bool ChromeRunning() {
     DWORD pid = g_chromePid.load();
-    if (g_chromeLaunched && ProcessAlive(pid)) return true;
+    // PID reuse guard: a recycled pid belonging to another program
+    // (even the user's Chrome is chrome.exe but then the profile
+    // search below decides) must not count as our browser.
+    if (g_chromeLaunched && ProcessAlive(pid) &&
+        ProcessExeIs(pid, L"chrome.exe") &&
+        CommandLineMatchesProfile(ProcessCommandLine(pid),
+                                  ChromeProfileDir()))
+        return true;
     if (g_selfTest) return false;
     // The launched pid may be a dead forwarding stub while the real
     // dedicated browser (same profile) is alive: adopt it instead of
@@ -4226,12 +4261,18 @@ static int ReadDevToolsPort(const std::wstring& profile) {
     int port = atoi(buf);
     return (port > 0 && port < 65536) ? port : 0;
 }
-static bool CaptionSettingsTabOpen() {
+// 1 = settings tab present, 0 = definitively absent, -1 = unknown
+// (CDP unreachable). A transient CDP failure must not be read as
+// "user closed the tab" and ghost/kill Chrome mid-edit.
+static int CaptionSettingsTabState() {
     int port = ReadDevToolsPort(ChromeProfileDir());
-    if (port == 0) return false;
+    if (port == 0) return -1;
     std::string list;
-    return CdpHttp(port, "GET", "/json/list", list) &&
-           list.find("\"url\": \"chrome://settings/accessibility") != std::string::npos;
+    if (!CdpHttp(port, "GET", "/json/list", list)) return -1;
+    return list.find("\"url\": \"chrome://settings/accessibility") !=
+                   std::string::npos
+               ? 1
+               : 0;
 }
 static bool OpenCaptionSettingsViaCdp(const std::wstring& profile) {
     int port = ReadDevToolsPort(profile);
@@ -5173,7 +5214,7 @@ static bool ReadRegString(const std::wstring& key, const wchar_t* name,
         ERROR_SUCCESS)
         return false;
     wchar_t buf[512] = {};
-    DWORD sz = sizeof buf;
+    DWORD sz = sizeof(buf) - sizeof(wchar_t);
     LONG r = RegQueryValueExW(h, name, nullptr, nullptr, (BYTE*)buf, &sz);
     RegCloseKey(h);
     if (r != ERROR_SUCCESS) return false;
@@ -5787,9 +5828,22 @@ static int ApplyAssocCategory(const wchar_t* const* exts, int count,
             }
         }
     }
-    if (registered == 0 && changed > 0)
-        RegDeleteTreeW(HKEY_CURRENT_USER,
-                       (std::wstring(L"Software\\Classes\\") + progId).c_str());
+    if (registered == 0 && changed > 0) {
+        // Legacy audio defaults still point at EasyPlayer.Video:
+        // deleting that ProgID when only video was unchecked would
+        // break music associations that were not touched.
+        bool legacyAudioUsesVideo = false;
+        if (progId == kVideoProgId)
+            for (auto e : kAudioExts)
+                if (IsAssocDefault(e, kVideoProgId) ||
+                    IsAssocRegistered(e, kVideoProgId))
+                    legacyAudioUsesVideo = true;
+        if (!legacyAudioUsesVideo)
+            RegDeleteTreeW(
+                HKEY_CURRENT_USER,
+                (std::wstring(L"Software\\Classes\\") + progId)
+                    .c_str());
+    }
     if (changed > 0) RefreshRegisteredApplication();
     return registered;
 }
@@ -5889,6 +5943,26 @@ static void UnregisterFileAssoc() {
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\EasyPlayer.Audio");
     RegDeleteTreeW(HKEY_CURRENT_USER,
                    L"Software\\Classes\\Applications\\EasyPlayer.exe");
+    // Capabilities-only registration (Windows 기본 앱 button) has
+    // no OpenWithProgids/UserChoice, so the category passes above
+    // skip it; remove those values explicitly or the default-apps
+    // list keeps a dead EasyPlayer entry after uninstall.
+    for (auto e : kVideoExts)
+        RegDeleteValueIn(
+            L"Software\\EasyPlayer\\Capabilities\\FileAssociations", e);
+    for (auto e : kAudioExts)
+        RegDeleteValueIn(
+            L"Software\\EasyPlayer\\Capabilities\\FileAssociations", e);
+    for (auto e : kVideoExts)
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+                       (std::wstring(L"Software\\Classes\\") + e +
+                        L"\\OpenWithList\\EasyPlayer.exe")
+                           .c_str());
+    for (auto e : kAudioExts)
+        RegDeleteTreeW(HKEY_CURRENT_USER,
+                       (std::wstring(L"Software\\Classes\\") + e +
+                        L"\\OpenWithList\\EasyPlayer.exe")
+                           .c_str());
     RefreshRegisteredApplication();
     if (hadAny) {
         g_shellAssocNotifyCount++;
@@ -6675,7 +6749,9 @@ static void QueueOrApplyExternalSubtitles(
     const std::vector<std::wstring>& subs, bool forcePending = false) {
     std::vector<std::wstring> valid;
     for (auto& sub : subs)
-        if (IsSubtitleFile(sub) && FileExists(sub)) valid.push_back(sub);
+        if (IsSubtitleFile(sub) && FileExists(sub) &&
+            !IsDirectoryPath(sub))
+            valid.push_back(sub);
     if (valid.empty()) return;
     g_set.ccOn = true;
     SaveSettings();
@@ -6717,6 +6793,9 @@ static void PartitionSubtitlePaths(
 // the file's track list is known (and again on CC toggle).
 static void ApplySubtitleSelection() {
     if (!g_set.ccOn) {
+        // A subtitle queued before CC was turned off must not
+        // attach to a later video when CC comes back on.
+        g_pendingExternalSubs.clear();
         g_mpv.SetProp("sid", "no");
         g_mpv.SetProp("secondary-sid", "no");  // 이중 자막도 같이 끔
         return;
@@ -6966,9 +7045,34 @@ static std::vector<std::wstring> ParsePlaylistFile(const std::wstring& path) {
            ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0)
         s.append(buf, got);
     CloseHandle(f);
-    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF &&
-        (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+    // UTF-16 / CP949 playlists (.m3u from Korean Windows tools)
+    // used to decode as broken UTF-8 and lose every Korean path.
+    if (s.size() >= 2 &&
+        ((unsigned char)s[0] == 0xFF && (unsigned char)s[1] == 0xFE ||
+         (unsigned char)s[0] == 0xFE && (unsigned char)s[1] == 0xFF)) {
+        bool be = (unsigned char)s[0] == 0xFE;
+        std::wstring w;
+        for (size_t i = 2; i + 1 < s.size(); i += 2) {
+            unsigned lo = (unsigned char)s[i], hi = (unsigned char)s[i + 1];
+            w += (wchar_t)(be ? (lo << 8) | hi : (hi << 8) | lo);
+        }
+        s = WideToUtf8(w);
+    } else if (s.size() >= 3 && (unsigned char)s[0] == 0xEF &&
+               (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
         s.erase(0, 3);
+    } else if (!s.empty() &&
+               MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                   s.data(), (int)s.size(), nullptr,
+                                   0) == 0) {
+        int n = MultiByteToWideChar(949, 0, s.data(), (int)s.size(),
+                                    nullptr, 0);
+        if (n > 0) {
+            std::wstring w((size_t)n, L'\0');
+            MultiByteToWideChar(949, 0, s.data(), (int)s.size(),
+                                w.data(), n);
+            s = WideToUtf8(w);
+        }
+    }
     std::wstring dir = DirName(path);
     size_t pos = 0;
     while (pos < s.size()) {
@@ -6980,9 +7084,15 @@ static std::vector<std::wstring> ParsePlaylistFile(const std::wstring& path) {
         if (line.empty() || line[0] == '#') continue;
         std::wstring p = Utf8ToWide(line);
         if (IsUrlPath(p)) { out.push_back(p); continue; }
-        if (p.size() < 2 || p[1] != L':')  // relative (incl. \\server kept)
+        if (p.size() >= 1 && p[0] == L'\\' &&
+            !(p.size() >= 2 && p[1] == L'\\')) {
+            // Drive-root relative: resolve against playlist drive.
+            if (dir.size() >= 2 && dir[1] == L':')
+                p = dir.substr(0, 2) + p;
+        } else if (p.size() < 2 || p[1] != L':') {
             if (!(p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\'))
                 p = dir + L"\\" + p;
+        }
         if (IsMediaFile(p) && FileExists(p)) out.push_back(p);
         if (out.size() >= 2000) break;
     }
@@ -7121,8 +7231,17 @@ static void ExpandDroppedPathsTree(const std::vector<std::wstring>& paths,
             CollectFolderTree(path, g_set.folderDropRecursive,
                               g_set.folderDropMedia, 2000 - files.size(),
                               nodes, files);
-        } else if (IsUrlPath(path) || IsMediaFile(path) ||
-                   IsPlaylistFile(path)) {
+        } else if (IsPlaylistFile(path)) {
+            // Multiple .m3u8 (or m3u8+media) used to enter the list
+            // as media rows themselves; expand every playlist file.
+            for (auto& f : ParsePlaylistFile(path)) {
+                if (files.size() >= 2000) break;
+                PlNode n;
+                n.path = f;
+                nodes.push_back(n);
+                files.push_back(f);
+            }
+        } else if (IsUrlPath(path) || IsMediaFile(path)) {
             PlNode n;
             n.path = path;
             nodes.push_back(n);
@@ -7214,9 +7333,14 @@ static void HandleDroppedPaths(const std::vector<std::wstring>& pathsIn,
         QueueOrApplyExternalSubtitles(droppedSubs);
         return;
     }
-    if (!droppedSubs.empty())
-        QueueOrApplyExternalSubtitles(droppedSubs, true);
+    // Playlist-window drops only add to the list: queueing the
+    // subtitle as pending would attach it to whatever unrelated
+    // video plays next. It is queued below only on paths that
+    // actually load media now.
     if (playlistOnly) {
+        if (!droppedSubs.empty())
+            SetStatusNote(L"자막은 영상 창에 떨궈야 적용됩니다: " +
+                          BaseName(droppedSubs[0]));
         if (paths.size() == 1 && IsPlaylistFile(paths[0])) {
             auto list = ParsePlaylistFile(paths[0]);
             if (list.empty()) {
@@ -7267,6 +7391,8 @@ static void HandleDroppedPaths(const std::vector<std::wstring>& pathsIn,
             // followed folderDropAction (default append+play),
             // so the folder landed on top of the old list.
             ReplacePlaylistTree(files, nodes);
+            if (!droppedSubs.empty())
+                QueueOrApplyExternalSubtitles(droppedSubs, true);
             LoadFileAt(0);
             SetStatusNote(L"폴더 드롭: " +
                           std::to_wstring(files.size()) +
@@ -7278,12 +7404,18 @@ static void HandleDroppedPaths(const std::vector<std::wstring>& pathsIn,
             // single playlist file: LoadFiles parses it
         } else {
             ReplacePlaylistTree(files, nodes);
+            if (!droppedSubs.empty())
+                QueueOrApplyExternalSubtitles(droppedSubs, true);
             LoadFileAt(0);
             return;
         }
     }
-    // single .m3u8/.m3u
-    LoadFiles(paths);
+    // single .m3u8/.m3u (LoadFiles re-partitions; pass subs along
+    // only here, where media is known to load)
+    std::vector<std::wstring> withSubs = paths;
+    withSubs.insert(withSubs.end(), droppedSubs.begin(),
+                    droppedSubs.end());
+    LoadFiles(withSubs);
 }
 static void LoadFiles(const std::vector<std::wstring>& filesIn) {
     if (filesIn.empty()) return;
@@ -7295,8 +7427,10 @@ static void LoadFiles(const std::vector<std::wstring>& filesIn) {
         QueueOrApplyExternalSubtitles(pickedSubs);
         return;
     }
-    if (!pickedSubs.empty())
-        QueueOrApplyExternalSubtitles(pickedSubs, true);
+    auto queueSubs = [&]() {
+        if (!pickedSubs.empty())
+            QueueOrApplyExternalSubtitles(pickedSubs, true);
+    };
     // A folder handed in directly (command line / single instance)
     // expands like a folder drop with replace+play.
     bool anyFolder = false;
@@ -7310,6 +7444,7 @@ static void LoadFiles(const std::vector<std::wstring>& filesIn) {
             return;
         }
         ReplacePlaylistTree(expanded, nodes);
+        queueSubs();
         LoadFileAt(0);
         return;
     }
@@ -7323,13 +7458,36 @@ static void LoadFiles(const std::vector<std::wstring>& filesIn) {
         }
         g_playlist = list;
         RebuildPlaylistNodesFlat();  // m3u8 loads flat (v2.0.43)
+        queueSubs();
         LoadFileAt(0);
         SetStatusNote(L"재생목록 불러오기: " + std::to_wstring(list.size()) +
                       L"개");
         return;
     }
+    // Several .m3u8 / m3u8+media: expand playlist files instead
+    // of trying to play the .m3u8 itself.
+    bool anyPlaylist = false;
+    for (auto& f : files) if (IsPlaylistFile(f)) anyPlaylist = true;
+    if (anyPlaylist) {
+        std::vector<std::wstring> expanded;
+        for (auto& f : files) {
+            if (IsPlaylistFile(f)) {
+                auto list = ParsePlaylistFile(f);
+                expanded.insert(expanded.end(), list.begin(),
+                                list.end());
+            } else {
+                expanded.push_back(f);
+            }
+        }
+        if (expanded.empty()) {
+            SetStatusNote(L"재생목록 파일에 재생할 파일이 없습니다");
+            return;
+        }
+        files = expanded;
+    }
     g_playlist = files;
     RebuildPlaylistNodesFlat();
+    queueSubs();
     LoadFileAt(0);
 }
 // Sort the playlist by file name (natural order), keeping the current
@@ -7865,11 +8023,33 @@ static bool ParseId3Tags(const std::wstring& path, TagFields& out,
                          ((size_t)(head[7] & 0x7F) << 14) |
                          ((size_t)(head[8] & 0x7F) << 7) |
                          (size_t)(head[9] & 0x7F);
-        if (tagSize <= 64 * 1024 * 1024) {
+        if (tagSize > 64 * 1024 * 1024 ||
+            10 + (long long)tagSize > fsize.QuadPart) {
+            // Oversized/truncated tag: signal the writer to abort
+            // instead of duplicating the tag into the audio.
+            if (audioStart) *audioStart = -1;
+        } else {
             auto tag = readAt(10, tagSize);
             if (tag.size() == tagSize) {
                 found = true;
-                if (audioStart) *audioStart = 10 + (long long)tagSize;
+                if (audioStart)
+                    *audioStart = 10 + (long long)tagSize +
+                                  ((major == 4 && (head[5] & 0x10))
+                                       ? 10  // v2.4 footer
+                                       : 0);
+                if (head[5] & 0x80) {
+                    // Unsynchronisation: FF 00 -> FF in tag bytes.
+                    std::vector<unsigned char> clean;
+                    clean.reserve(tag.size());
+                    for (size_t i = 0; i < tag.size(); i++) {
+                        clean.push_back(tag[i]);
+                        if (tag[i] == 0xFF && i + 1 < tag.size() &&
+                            tag[i + 1] == 0x00)
+                            i++;
+                    }
+                    tag.swap(clean);
+                    tagSize = tag.size();
+                }
                 size_t off = 0;
                 // Extended header (v2.3/v2.4 flag 0x40): skip it.
                 if (head[5] & 0x40) {
@@ -8069,6 +8249,11 @@ static bool WriteId3Tags(const std::wstring& path,
     long long audioStart = 0;
     bool hasV1 = false;
     ParseId3Tags(path, old, &frames, &audioStart, &hasV1);
+    if (audioStart < 0) {
+        err = L"기존 ID3 태그가 너무 크거나 손상돼 있어 안전하게 "
+              L"저장할 수 없습니다. 원본 파일은 그대로입니다.";
+        return false;
+    }
     static const char* managed[] = {"TIT2", "TPE1", "TALB", "TPE2",
                                     "TYER", "TDRC", "TCON", "TRCK",
                                     "TPOS", "TCOM", "COMM", "USLT"};
@@ -11062,6 +11247,19 @@ static std::string ReadWholeFileUtf8(const std::wstring& path) {
            ReadFile(f, buf, sizeof buf, &got, nullptr) && got > 0)
         s.append(buf, got);
     CloseHandle(f);
+    // UTF-16LE/BE with BOM (mpv shows these SRTs; the editor and
+    // translator used to find no cues in them).
+    if (s.size() >= 2 &&
+        ((unsigned char)s[0] == 0xFF && (unsigned char)s[1] == 0xFE ||
+         (unsigned char)s[0] == 0xFE && (unsigned char)s[1] == 0xFF)) {
+        bool be = (unsigned char)s[0] == 0xFE;
+        std::wstring w;
+        for (size_t i = 2; i + 1 < s.size(); i += 2) {
+            unsigned lo = (unsigned char)s[i], hi = (unsigned char)s[i + 1];
+            w += (wchar_t)(be ? (lo << 8) | hi : (hi << 8) | lo);
+        }
+        return WideToUtf8(w);
+    }
     if (s.size() >= 3 && (unsigned char)s[0] == 0xEF &&
         (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
         s.erase(0, 3);
@@ -11098,6 +11296,14 @@ static std::vector<SubCue> ParseSrt(const std::string& content) {
         cue.timing = lines[i];
         std::string text;
         for (size_t k = i + 1; k < lines.size() && !lines[k].empty(); k++) {
+            // No blank line before the next cue: stop at its
+            // number/timing instead of swallowing that cue.
+            if (lines[k].find(" --> ") != std::string::npos) break;
+            if (k + 1 < lines.size() &&
+                lines[k + 1].find(" --> ") != std::string::npos &&
+                lines[k].find_first_not_of("0123456789") ==
+                    std::string::npos)
+                break;
             if (!text.empty()) text += " ";
             text += lines[k];
             i = k;
@@ -11115,15 +11321,8 @@ static bool WriteSrtFile(const std::wstring& path,
         out += std::to_string(i + 1) + "\r\n" + cues[i].timing + "\r\n" +
                texts[i] + "\r\n\r\n";
     }
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD w = 0;
-    bool ok = WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr) &&
-              w == out.size();
-    CloseHandle(f);
-    if (!ok) DeleteFileW(path.c_str());
-    return ok;
+    // Atomic: a failed write must not destroy the existing file.
+    return WriteFileAtomic(path, out);
 }
 
 // ---- SAMI (.smi) subtitle writing ----
@@ -11139,31 +11338,48 @@ static std::wstring SubFormatExt(const std::string& format) {
 }
 static bool ParseSrtTimingMs(const std::string& timing, long long& startMs,
                              long long& endMs) {
-    int h1 = 0, m1 = 0, h2 = 0, m2 = 0;
-    double s1 = 0, s2 = 0;
-    char sep1 = 0, sep2 = 0;
-    // "00:01:23,456 --> 00:01:25,000" (comma or dot before millis)
-    if (sscanf_s(timing.c_str(), "%d:%d:%lf --> %d:%d:%lf", &h1, &m1, &s1,
-                 &h2, &m2, &s2) != 6) {
-        // sscanf %lf stops at the comma; parse the two halves manually.
-        auto half = [](const std::string& t, long long& ms) {
-            int h = 0, m = 0, sec = 0, milli = 0;
-            char sep = 0;
-            if (sscanf_s(t.c_str(), "%d:%d:%d%c%d", &h, &m, &sec, &sep, 1,
-                         &milli) < 3)
+    // "00:01:23,456 --> 00:01:25,000"; also "01:23,456" (no hours)
+    // and short fractions (",5" = 500ms, ",50" = 500ms).
+    auto half = [](const std::string& t, long long& ms) {
+        long long parts[3] = {0, 0, 0};
+        int nparts = 0;
+        size_t pos = 0;
+        while (pos < t.size() && nparts < 3) {
+            while (pos < t.size() && (t[pos] == ' ' || t[pos] == '\t'))
+                pos++;
+            if (pos >= t.size() || !isdigit((unsigned char)t[pos]))
                 return false;
-            ms = ((long long)h * 3600 + m * 60 + sec) * 1000 + milli;
-            return true;
-        };
-        size_t arrow = timing.find("-->");
-        if (arrow == std::string::npos) return false;
-        return half(timing.substr(0, arrow), startMs) &&
-               half(timing.substr(arrow + 3), endMs);
-    }
-    (void)sep1; (void)sep2;
-    startMs = (long long)((h1 * 3600 + m1 * 60 + s1) * 1000 + 0.5);
-    endMs = (long long)((h2 * 3600 + m2 * 60 + s2) * 1000 + 0.5);
-    return true;
+            long long v = 0;
+            while (pos < t.size() && isdigit((unsigned char)t[pos]))
+                v = v * 10 + (t[pos++] - '0');
+            parts[nparts++] = v;
+            if (pos < t.size() && t[pos] == ':') { pos++; continue; }
+            break;
+        }
+        if (nparts < 2) return false;
+        long long milli = 0;
+        if (pos < t.size() && (t[pos] == ',' || t[pos] == '.')) {
+            pos++;
+            long long frac = 0;
+            int digits = 0;
+            while (pos < t.size() && isdigit((unsigned char)t[pos]) &&
+                   digits < 3) {
+                frac = frac * 10 + (t[pos++] - '0');
+                digits++;
+            }
+            while (digits < 3) { frac *= 10; digits++; }
+            milli = frac;
+        }
+        long long h = nparts == 3 ? parts[0] : 0;
+        long long m = nparts == 3 ? parts[1] : parts[0];
+        long long sec = nparts == 3 ? parts[2] : parts[1];
+        ms = ((h * 3600 + m * 60 + sec) * 1000) + milli;
+        return true;
+    };
+    size_t arrow = timing.find("-->");
+    if (arrow == std::string::npos) return false;
+    return half(timing.substr(0, arrow), startMs) &&
+           half(timing.substr(arrow + 3), endMs);
 }
 static std::string EscapeSamiText(const std::string& text) {
     std::string out;
@@ -11225,15 +11441,7 @@ static bool WriteSmiFile(const std::wstring& path,
     }
     (void)lastEnd;
     out += "</BODY>\r\n</SAMI>\r\n";
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD w = 0;
-    bool ok = WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr) &&
-              w == out.size();
-    CloseHandle(f);
-    if (!ok) DeleteFileW(path.c_str());
-    return ok;
+    return WriteFileAtomic(path, out);
 }
 // Write cues in the format implied by the output extension (.smi ->
 // SAMI, anything else -> SRT), so CLI output names keep working.
@@ -11277,7 +11485,10 @@ static int RunFfmpeg(const std::wstring& args, DWORD timeoutMs,
     HANDLE rd = nullptr, wr = nullptr;
     HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (stderrText && !CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    if (stderrText && !CreatePipe(&rd, &wr, &sa, 0)) {
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        return -1;
+    }
     if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -11320,10 +11531,14 @@ static int RunFfmpeg(const std::wstring& args, DWORD timeoutMs,
     return wait == WAIT_OBJECT_0 ? (int)code : -1;
 }
 static std::wstring TempSrtPath() {
+    // Unique per call: batch-translate worker, editor and save menu
+    // convert concurrently and must not share one temp file.
+    static std::atomic<unsigned> seq{0};
     wchar_t dir[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, dir);
     return std::wstring(dir) + L"easyplayer-subtranslate-" +
-           std::to_wstring(GetCurrentProcessId()) + L".srt";
+           std::to_wstring(GetCurrentProcessId()) + L"-" +
+           std::to_wstring(++seq) + L".srt";
 }
 // Convert an external subtitle file (.vtt/.ass/.ssa/.smi) or an embedded
 // stream (mediaPath + ffmpeg stream index) to a temp .srt via ffmpeg.
@@ -12159,6 +12374,10 @@ static bool StartSubTranslateDialog(
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
+    // Close a leftover summary window first: its WM_DESTROY
+    // clears the globals, which would unregister the new job.
+    if (g_subUi && g_subUi->dlg && IsWindow(g_subUi->dlg))
+        DestroyWindow(g_subUi->dlg);
     auto ui = std::make_shared<SubTranslateUi>();
     g_subUiPtr = ui;
     g_subUi = ui.get();
@@ -13060,10 +13279,17 @@ static int RunCaptureProcess(
         while (ReadFile(rd, buf, sizeof buf, &got, nullptr) && got > 0) {
             pending.append(buf, got);
             size_t pos;
-            while ((pos = pending.find('\n')) != std::string::npos) {
+            // ffmpeg stats update with \r, not \n: split on both
+            // or progress never moves and pending grows unbounded.
+            while ((pos = pending.find_first_of("\r\n")) !=
+                   std::string::npos) {
                 std::string line = pending.substr(0, pos);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                pending.erase(0, pos + 1);
+                size_t adv = pos + 1;
+                if (pending[pos] == '\r' && adv < pending.size() &&
+                    pending[adv] == '\n')
+                    adv++;
+                pending.erase(0, adv);
+                if (line.empty()) continue;
                 if (tail) {
                     *tail += line + "\n";
                     if (tail->size() > 8192)
@@ -14355,8 +14581,18 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             job->outputOverride = outputs[i];
             bool isPlaying = samePath(files[i], playingPath);
             job->audioFfIndex = isPlaying ? playingAudioFfIndex : -1;
+            {
+                // Register before the (possibly slow) duration
+                // probe so 취소 during the probe reaches this job;
+                // previously cancelAll was set but the file still
+                // transcribed in full.
+                std::lock_guard<std::mutex> lk(ui->mu);
+                ui->currentJob = job;
+            }
+            if (ui->cancelAll) job->cancel = true;
             job->durationSec = isPlaying ? playingDuration
                                          : ProbeDurationSec(files[i]);
+            if (ui->cancelAll) job->cancel = true;
             std::wstring prefix = L"[" + std::to_wstring(i + 1) + L"/" +
                                   std::to_wstring(total) + L"] " +
                                   BaseName(files[i]) + L"\n";
@@ -14384,10 +14620,6 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                                              : std::wstring()) +
                                       line);
             };
-            {
-                std::lock_guard<std::mutex> lk(ui->mu);
-                ui->currentJob = job;
-            }
             WhisperUiLog(*ui, L"변환 시작 (" + std::to_wstring(i + 1) +
                                   L"/" + std::to_wstring(total) +
                                   L"): " + files[i]);
@@ -15442,7 +15674,10 @@ static void OpenSubtitleEditor(HWND owner) {
         SubEditSetStatus(&ui, L"자막 " +
                                   std::to_wstring(ui.cues.size()) +
                                   L"줄을 불러왔습니다.");
-    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_SUBEDIT_SAVE_SMI);
+    // Blue primary, but NOT the Enter default: Enter in the cue
+    // list/edit must not save+close the editor.
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_SUBEDIT_SAVE_SMI,
+                                          false);
     // Modeless (v2.0.18) + in front of the video until the user
     // clicks the video to raise it (v2.0.27).
     BringModelessToFront(dlg);
@@ -15651,10 +15886,22 @@ static void StartBatchTranslate(HWND owner,
             if (!o.empty() && _wcsicmp(o.c_str(), def.c_str()) == 0)
                 planned = true;
         std::wstring chosen;
-        if (ResolveSubtitleSavePath(anchor, def, chosen, planned))
-            outputs.push_back(chosen);
-        else
-            outputs.push_back(L"");  // skipped, reported in summary
+        bool ok = ResolveSubtitleSavePath(anchor, def, chosen, planned);
+        // Two inputs can pick the same not-yet-existing output via
+        // 다른 이름으로 저장; the second would silently overwrite
+        // the first. Re-resolve against planned outputs.
+        for (int attempt = 0; ok && attempt < 3; attempt++) {
+            bool collide = false;
+            for (auto& o : outputs)
+                if (!o.empty() && _wcsicmp(o.c_str(), chosen.c_str()) == 0)
+                    collide = true;
+            if (!collide) break;
+            std::wstring again;
+            ok = ResolveSubtitleSavePath(anchor, chosen, again, true);
+            chosen = again;
+            if (attempt == 2) ok = false;  // still colliding: skip
+        }
+        outputs.push_back(ok ? chosen : L"");
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
@@ -15671,6 +15918,8 @@ static void StartBatchTranslate(HWND owner,
         wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
         RegisterClassW(&wc);
     }
+    if (g_batchUi && g_batchUi->dlg && IsWindow(g_batchUi->dlg))
+        DestroyWindow(g_batchUi->dlg);
     auto ui = std::make_shared<BatchTranslateUi>();
     ui->files = files;
     ui->targetLabel = targetLabel;
@@ -16342,6 +16591,7 @@ static void StartClipSave() {
 }
 // URL 열기 (v2.0.20): modeless input window, clipboard URL prefilled.
 static HWND g_urlWin = nullptr;
+static HFONT g_urlFont = nullptr;
 static LRESULT CALLBACK UrlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     EP_DLG_CTLCOLOR_CASES
@@ -16374,6 +16624,7 @@ static LRESULT CALLBACK UrlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         if (g_urlWin == hwnd) g_urlWin = nullptr;
+        if (g_urlFont) { DeleteObject(g_urlFont); g_urlFont = nullptr; }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -16420,6 +16671,7 @@ static void OpenUrlDialog() {
     if (!g_urlWin) return;
     auto S = [&](int v) { return DpiScale(v, dpi); };
     HFONT font = MakeDpiFont(dpi);
+    g_urlFont = font;  // deleted in WM_DESTROY (was leaked per open)
     auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style,
                   int cx, int cy, int cw, int ch, int id) {
         HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
@@ -17660,7 +17912,9 @@ static bool RestorePlaylistState() {
             files.push_back(n.path);
         }
         nodes.push_back(n);
-        if (files.size() >= 2000) break;
+        if (files.size() >= 100000) break;  // sanity only; appends
+        // can pass the 2000-per-drop collection cap and must not
+        // silently lose the tail on restart
     }
     if (files.empty()) return false;
     g_restoringPlaylist = true;
@@ -19064,7 +19318,17 @@ static void OpenCaptionSettingsUi(HWND owner) {
     }
     std::thread([owner]() {
         bool ok = OpenCaptionSettings();
-        if (owner) PostMessageW(owner, WM_APP_CAPTION_DONE, ok ? 1 : 0, 0);
+        // Clear here, not only in the settings window handler: the
+        // menu entry passes owner=nullptr and the settings window
+        // may close before completion, which used to leave the
+        // flag set forever and make the entry dead.
+        g_captionOpening = false;
+        if (owner && IsWindow(owner))
+            PostMessageW(owner, WM_APP_CAPTION_DONE, ok ? 1 : 0, 0);
+        else if (!ok)
+            SetStatusNote(L"자막 설정 페이지를 열지 못했습니다. 크롬 "
+                          L"음성 창이 떠 있는지 확인하고 다시 "
+                          L"눌러주세요.");
         if (ok) {
             // The settings window can appear (and get its title) a
             // beat after CDP reports the tab, and Chrome may reset
@@ -19088,9 +19352,14 @@ static void OpenCaptionSettingsUi(HWND owner) {
                     break;
                 Sleep(200);
             }
-            for (int i = 0; i < 300 && g_running; i++) {
+            // No fixed 10-minute cap: the user may edit longer.
+            // Require several consecutive definitive "absent"
+            // answers; CDP failures (unknown) never close it.
+            int absent = 0;
+            while (g_running && absent < 3) {
                 Sleep(2000);
-                if (!CaptionSettingsTabOpen()) break;
+                int st = CaptionSettingsTabState();
+                absent = st == 0 ? absent + 1 : 0;
             }
         }
         g_captionSettingsOpen = false;
@@ -19113,13 +19382,15 @@ static void DrawSettingsTabItem(HDC dc, const RECT& rc,
     DeleteObject(sb);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, sel ? kDlgText : kDlgMuted);
-    if (sel && fontSemi) SelectObject(dc, fontSemi);
-    else if (font) SelectObject(dc, font);
+    HGDIOBJ oldFont = nullptr;
+    if (sel && fontSemi) oldFont = SelectObject(dc, fontSemi);
+    else if (font) oldFont = SelectObject(dc, font);
     RECT tr = rc;
     tr.left += DpiScale(16, dpi);
     tr.top += 1;
     DrawTextW(dc, text, -1, &tr,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (oldFont) SelectObject(dc, oldFont);  // caller deletes fonts
 }
 static void CreateSettingsTab(HWND hwnd, int tab);  // fwd (below)
 static void UpdateApplyButtonState();               // fwd (below)
@@ -20625,8 +20896,13 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     ? "auto"
                     : kLangOptions[std::min(srcSel - 1, kLangCount - 1)]
                           .targetCode;
-            g_set.subFileFormat =
-                CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
+            // 자막 tab may not be built yet (lazy tabs): CtlSel on a
+            // null combo returns the fallback, which used to reset
+            // an SRT choice to SMI when extraction started from
+            // the 음성인식 tab.
+            if (g_ctl.subFormat)
+                g_set.subFileFormat =
+                    CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             // Saved immediately by this action: not pending 적용.
             g_setDraft.subTranslateSource = g_set.subTranslateSource;
@@ -20651,8 +20927,13 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_set.whisperDevice =
                 devSel == 1 ? "gpu" : devSel == 2 ? "cpu" : "auto";
             g_set.whisperAutoTranslate = CtlChecked(g_ctl.whisperAutoTr);
-            g_set.subFileFormat =
-                CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
+            // 자막 tab may not be built yet (lazy tabs): CtlSel on a
+            // null combo returns the fallback, which used to reset
+            // an SRT choice to SMI when extraction started from
+            // the 음성인식 tab.
+            if (g_ctl.subFormat)
+                g_set.subFileFormat =
+                    CtlSel(g_ctl.subFormat, 0) == 1 ? "srt" : "smi";
             SaveSettings();
             // Saved immediately by this action: not pending 적용.
             g_setDraft.whisperModel = g_set.whisperModel;
@@ -22512,8 +22793,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"자막 추출/번역이 진행 중입니다.\n"
                                 L"취소하고 종료할까요?",
                                 L"EasyPlayer",
-                                MB_YESNO | MB_ICONQUESTION) != IDYES)
+                                MB_YESNO | MB_ICONQUESTION) != IDYES) {
+                    // Update installer is waiting on this pid; a
+                    // stale resume record must not replay an old
+                    // position on some later normal launch. It is
+                    // recaptured at actual exit (WM_DESTROY).
+                    DeleteFileW(UpdateResumePath().c_str());
                     return 0;
+                }
                 g_closeAfterJobs = true;
                 CancelAllJobs();
                 SetStatusNote(L"작업 취소 중… 끝나면 종료합니다");
@@ -22534,6 +22821,11 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(g_progressWnd);
         RemoveTrayIcon();
         ClearRunningFlag(RunningFlagPath());
+        {
+            std::lock_guard<std::mutex> lk(g_updateMutex);
+            if (g_update.state == "installing")
+                CaptureUpdateResumeForInstall();
+        }
         SetCursorHidden(false);
         SaveCurrentPosition();
         SaveSettings();
@@ -22597,8 +22889,32 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.71", std::wstring(kAppVersion) == L"2.0.71",
+    all &= check("version is 2.0.72", std::wstring(kAppVersion) == L"2.0.72",
                  WideToUtf8(kAppVersion));
+    // Code-review fixes (v2.0.72): SRT without blank lines, short
+    // fractions, no-hour timings, unique temp SRT names, installer
+    // switch with extra args.
+    {
+        auto cues = ParseSrt(
+            "1\n00:00:01,000 --> 00:00:02,000\nfirst\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nsecond\n");
+        long long a = 0, b = 0, c = 0, d = 0;
+        bool ok = cues.size() == 2 && cues[0].text == "first" &&
+                  cues[1].text == "second" &&
+                  ParseSrtTimingMs("01:23,5 --> 01:25,50", a, b) &&
+                  a == 83500 && b == 85500 &&
+                  ParseSrtTimingMs("00:01:23,456 --> 00:01:25,000",
+                                   c, d) &&
+                  c == 83456 && d == 85000 &&
+                  TempSrtPath() != TempSrtPath();
+        LPWSTR argv1[] = {(LPWSTR)L"EasyPlayer.exe",
+                          (LPWSTR)L"--register", (LPWSTR)L"C:\\x"};
+        LPWSTR argv2[] = {(LPWSTR)L"EasyPlayer.exe",
+                          (LPWSTR)L"movie--register.mp4"};
+        ok = ok && IsExactSwitchArg(3, argv1, L"--register") &&
+             !IsExactSwitchArg(2, argv2, L"--register");
+        all &= check("review fixes srt/temp/switch", ok);
+    }
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
     // must be refreshed to the running (newer) exe, an older
@@ -29681,7 +29997,7 @@ static int RunSelfTest(const std::wstring& file) {
             !IsExactSwitchArg(2, argvFile, L"--register") &&
             IsExactSwitchArg(2, argvUnreg, L"--unregister") &&
             !IsExactSwitchArg(2, argvUnreg, L"--register") &&
-            !IsExactSwitchArg(3, argvReg, L"--register");
+            IsExactSwitchArg(3, argvReg, L"--register");  // v2.0.72: extra installer args tolerated
         bool quoteOk =
             QuoteArg(L"plain") == L"\"plain\"" &&
             QuoteArg(L"a\"b") == L"\"a\\\"b\"" &&
@@ -30808,7 +31124,10 @@ static int RunBench(const std::wstring& file) {
 // contains "--register", so unregister never ran) (v2.0.57).
 static bool IsExactSwitchArg(int argc, LPWSTR* argv,
                              const wchar_t* name) {
-    return argc == 2 && argv && argv[1] &&
+    // First argument only (a file named movie--register.mp4 is a
+    // path, never this), but tolerate extra installer arguments
+    // after it so the GUI can never appear during install.
+    return argc >= 2 && argv && argv[1] &&
            std::wstring(argv[1]) == name;
 }
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
@@ -30887,7 +31206,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"EasyPlayerSingleInstanceMutex");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     if (alreadyRunning && g_set.singleInstance) {
-        if (ForwardToExistingInstance(files)) return 0;
+        // The first instance may still be starting (window/mpv/
+        // server before instance.json is written): retry for a
+        // few seconds instead of opening a second player.
+        for (int i = 0; i < 50; i++) {
+            if (ForwardToExistingInstance(files)) return 0;
+            Sleep(200);
+        }
         // Stale instance file / dead process: fall through and start.
         g_multiInstance = true;  // do not fight the other Chrome profile
     } else if (alreadyRunning) {
@@ -31046,7 +31371,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
                       L"최근 파일에서 이어볼 수 있습니다: " +
                       BaseName(g_set.lastFile));
 
-    MSG msg;
+    MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         // Modeless progress/settings dialogs get dialog keyboard
         // handling (Tab/Esc/Enter) ONLY for messages aimed at them;
@@ -31070,6 +31395,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
         else if (g_urlWin && IsWindow(g_urlWin) &&
                  (msg.hwnd == g_urlWin || IsChild(g_urlWin, msg.hwnd)))
             dlg = g_urlWin;  // Enter=열기, Esc=취소, Tab 이동
+        else if (g_fileInfoDlg.dlg && IsWindow(g_fileInfoDlg.dlg) &&
+                 (msg.hwnd == g_fileInfoDlg.dlg ||
+                  IsChild(g_fileInfoDlg.dlg, msg.hwnd)))
+            dlg = g_fileInfoDlg.dlg;  // Tab/Esc/Enter=저장 (가사는
+                                      // ES_WANTRETURN이라 줄바꿈)
         if (dlg && IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

@@ -985,12 +985,13 @@ namespace UiTheme
     // and owner-paint combo/group box/progress/scrollbars. The
     // default button (Enter key) is preserved explicitly
     // because BS_DEFPUSHBUTTON is replaced by BS_OWNERDRAW.
-    inline void ApplyDialogTheme(HWND hDlg, int primaryId)
+    inline void ApplyDialogTheme(HWND hDlg, int primaryId,
+                                 bool makeDefault = true)
     {
         if (!hDlg) return;
         EnumChildWindows(hDlg, StyleDialogButtonsProc,
                          static_cast<LPARAM>(primaryId));
-        if (primaryId != 0)
+        if (primaryId != 0 && makeDefault)
         {
             SendMessageW(hDlg, DM_SETDEFID,
                          static_cast<WPARAM>(primaryId), 0);

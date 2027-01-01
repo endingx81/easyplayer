@@ -2872,3 +2872,47 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (2개만, staging 입력, -Register opt-in 유지). programs 병합
   배포(EasyPlayer 항목만, 구 v2.0.70 서버 파일 삭제, 수동 파일
   보존, 라이브 200·크기·해시 확인). 설치는 사용자 몫.
+
+### v2.0.72 전체 코드 검토 버그 수정 (2027-01-02)
+- 배경: 사용자 "코드검토해봐". 전체 코드(자막/크롬·파일연결·업데이트/
+  재생목록·설정·파일정보/추출·mpv·스레드) 검토에서 재현 가능한
+  버그만 수정. 플레이어 본체 디자인 무변경.
+- 누수: 탐색/볼륨 슬라이더 페인트마다 GDI 브러시 1개(선택 상태
+  DeleteObject), 설정 탭 그리기마다 HFONT 1개, URL 창 폰트,
+  RunFfmpeg 파이프 실패 시 NUL 핸들.
+- 크롬 자막 설정: 메뉴(owner=nullptr)로 열면 g_captionOpening이
+  영원히 남아 재진입 불가하던 것 수정. 설정 탭 감시는 10분 상한
+  제거, CDP 조회 실패(unknown)를 탭 닫힘으로 오인해 편집 중
+  고스트화/종료하던 것 수정(연속 3회 확정 부재 시에만 종료).
+  ChromeRunning은 PID 재사용 검증(실행 파일+프로필), 강제 종료
+  자손은 chrome.exe만.
+- 자막: 임시 SRT 파일명 호출마다 고유화(일괄 번역/편집기/저장
+  충돌), 재생목록 창 드롭·빈 폴더·CC 끔 시 pending 자막이 엉뚱한
+  영상에 붙던 것, UTF-16 SRT, 빈 줄 없는 SRT 큐 누락, ",5"=
+  500ms·시간 없는 타이밍, 자막 저장을 원자적 교체로(실패 시 기존
+  파일 보존), 일괄 번역 같은 출력 중복 선택 덮어쓰기 방지,
+  편집기 Enter가 SMI 저장 기본 버튼이던 회귀(보조 창 테마
+  ApplyDialogTheme makeDefault 인자).
+- 재생목록/설정: .m3u8 여러 개·m3u8+미디어 확장, CP949/UTF-16
+  재생목록, 드라이브 루트 상대 경로, 복원 2000개 상한 제거,
+  자막 탭 미생성 상태에서 추출 시작 시 SRT 형식이 SMI로
+  초기화되던 것, 파일 정보 창 Tab/Esc/Enter 연결.
+- 추출/번역: 프로브 중 취소가 먹지 않던 것(작업 먼저 등록),
+  ffmpeg \r 진행률, 번역 요약 창을 닫지 않고 재실행하면 새 작업
+  등록이 지워지던 것, cohere-cli 64비트 파일 크기·SRT 쓰기 오류
+  검사.
+- 파일 연결/업데이트/기타: --unregister 시 Capabilities 잔재 제거,
+  레거시 음악 연결(EasyPlayer.Video) ProgID 오삭제 방지,
+  --register 추가 인자 허용(설치 중 GUI 금지 유지), 단일 인스턴스
+  시작 경쟁 재시도, 업데이트 종료 취소 시 이어재생 잔재 제거+
+  실제 종료 시 재캡처, SSE 송신 타임아웃, 레지스트리 문자열
+  NUL 종료, ID3 과대/손상 태그 저장 중단·v2.4 footer·
+  unsynchronisation 처리, 원자적 저장 임시 파일 고유화+flush.
+- 검증: Release 빌드 오류/경고 0, cohere-cli 재빌드, selftest
+  (ep_sample.mp4) 104 PASS/0 FAIL, SELFTEST OK. 신규 검사:
+  빈 줄 없는 SRT·짧은 소수·시간 없는 타이밍·임시 파일 고유·
+  스위치 추가 인자. --register extra 무음 종료 확인.
+  settings.ini 무접촉(selftest 임시 설정), 테스트 파일 D:\tmp\에만.
+- 배포: dist Setup.exe+Setup.zip 2개만(staging 입력, -Register
+  opt-in 유지), programs EasyPlayer 항목만 수동 배포. 설치는
+  사용자 몫.

@@ -93,11 +93,18 @@ static bool ReadWav16kMono(const std::wstring& path,
                            std::vector<int16_t>& pcm) {
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::vector<unsigned char> buf(size > 0 ? size : 0);
-    if (size > 0 && fread(buf.data(), 1, size, f) != (size_t)size) {
+    _fseeki64(f, 0, SEEK_END);
+    long long size = _ftelli64(f);  // ftell is 32-bit on Windows
+    _fseeki64(f, 0, SEEK_SET);
+    if (size <= 0) { fclose(f); return false; }
+    std::vector<unsigned char> buf;
+    try {
+        buf.resize((size_t)size);
+    } catch (...) {
+        fclose(f);
+        return false;
+    }
+    if (fread(buf.data(), 1, (size_t)size, f) != (size_t)size) {
         fclose(f);
         return false;
     }
@@ -296,8 +303,11 @@ int wmain(int argc, wchar_t** argv) {
         fflush(stdout);
         if (chunks.empty()) {
             FILE* f = nullptr;
-            _wfopen_s(&f, srtPath.c_str(), L"wb");
-            if (f) fclose(f);
+            if (_wfopen_s(&f, srtPath.c_str(), L"wb") != 0 || !f) {
+                printf("EP_ERROR cannot write srt\n");
+                return 1;
+            }
+            fclose(f);
             printf("EP_CUES 0\n");
             return 0;
         }
@@ -510,11 +520,19 @@ int wmain(int argc, wchar_t** argv) {
         if (t1 < cues[i].t0 + 800) t1 = cues[i].t0 + 800;
         if (i + 1 < cues.size() && t1 > cues[i + 1].t0)
             t1 = std::max(cues[i].t0 + 200, cues[i + 1].t0);
-        fprintf(f, "%zu\n%s --> %s\n%s\n\n", i + 1,
-                SrtTime(cues[i].t0).c_str(), SrtTime(t1).c_str(),
-                cues[i].text.c_str());
+        if (fprintf(f, "%zu\n%s --> %s\n%s\n\n", i + 1,
+                    SrtTime(cues[i].t0).c_str(),
+                    SrtTime(t1).c_str(),
+                    cues[i].text.c_str()) < 0) {
+            fclose(f);
+            printf("EP_ERROR cannot write srt\n");
+            return 1;
+        }
     }
-    fclose(f);
+    if (fclose(f) != 0) {
+        printf("EP_ERROR cannot write srt\n");
+        return 1;
+    }
     printf("EP_CUES %zu\n", cues.size());
     return 0;
 }
