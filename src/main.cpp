@@ -41,7 +41,7 @@
 #include <thread>
 #include <vector>
 #include "../../common/AiOpenUpdater.h"
-#include "ui/UiTheme.h"  // clearMax v1.39 style, auxiliary windows only (v2.0.69)
+#include "ui/UiTheme.h"  // clearMax v1.46 style, auxiliary windows only (v2.0.70)
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -72,7 +72,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.69";
+static const wchar_t* kAppVersion = L"2.0.70";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -170,18 +170,19 @@ static void DialogOuterSize(int clientW96, int clientH96, int dpi,
 // small 13px, semibold for primary labels/buttons. Dialogs use the
 // white palette below on top of the themed (Common Controls v6)
 // stock controls; the main bar/playlist use the skin palettes.
-// v2.0.69 (clearMax v1.39 style, auxiliary windows only): pure
-// white background, blue primary buttons (src/ui/UiTheme.h),
-// white list/edit surfaces, light gray disabled/progress/border
-// elements. Player body and playlist skin are untouched.
+// v2.0.70 (clearMax v1.46 confirmed standard, auxiliary windows
+// only): white background and white cards (no gray group-box
+// fill, no shadow), square corners, blue primary buttons and
+// blue checkboxes (src/ui/UiTheme.h), body #1F2937 / secondary
+// #6B7280, selected settings tab bold with separators and no
+// background pill. Player body and playlist skin are untouched.
 // Root cause of the old look: the manifest had no Common Controls
 // v6 dependency, so every stock button/checkbox/combo/edit rendered
 // in the Windows-classic style. Fixed in easyplayer.manifest.
 static const COLORREF kDlgBg = RGB(255, 255, 255);
-static const COLORREF kDlgText = RGB(27, 31, 36);
-static const COLORREF kDlgMuted = RGB(95, 105, 117);
-static const COLORREF kDlgAccent = RGB(0, 103, 192);
-static const COLORREF kDlgSelBg = RGB(233, 235, 239);  // #E9EBEF selected tab (v2.0.69)
+static const COLORREF kDlgText = RGB(31, 41, 55);  // #1F2937
+static const COLORREF kDlgMuted = RGB(107, 114, 128);  // #6B7280
+static const COLORREF kDlgAccent = RGB(37, 99, 235);  // #2563EB
 static HBRUSH DialogBrush() {
     static HBRUSH b = CreateSolidBrush(kDlgBg);
     return b;
@@ -289,7 +290,8 @@ static HWND CreateClientDialog(const wchar_t* cls, const wchar_t* title,
                                    extraStyle,
                                x, y, w, h, unowned ? nullptr : anchor,
                                nullptr, inst, nullptr);
-    ApplyDwmChrome(dlg, kDlgBg, kDlgText, RGB(205, 211, 219), false);
+    ApplyDwmChrome(dlg, kDlgBg, kDlgText, RGB(216, 219, 224), false,
+                   1);  // square corners (clearMax v1.46)
     return dlg;
 }
 
@@ -9066,8 +9068,9 @@ static void ShowFileInfoDialog(const std::wstring& path) {
         d.fields[i] = CreateWindowExW(
             WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
-                (lyrics ? (ES_MULTILINE | ES_AUTOVSCROLL |
-                           WS_VSCROLL | ES_WANTRETURN)
+                ES_MULTILINE |
+                (lyrics ? (ES_AUTOVSCROLL | WS_VSCROLL |
+                           ES_WANTRETURN)
                         : 0),
             S(134), S(y), S(cw - 154), S(h), dlg,
             (HMENU)(intptr_t)(7110 + i), inst, nullptr);
@@ -14503,8 +14506,9 @@ static void StartWhisperForFiles(HWND owner,
     };
     ui->label = mk(L"STATIC", L"", 0, 20, 16, cw - 40, 58);
     // File row: current selection + pick / playing-file buttons.
-    ui->fileEdit = mk(L"EDIT", L"", ES_READONLY | ES_AUTOHSCROLL, 20, 82,
-                      340, 32, 0, WS_EX_CLIENTEDGE);
+    ui->fileEdit = mk(L"EDIT", L"",
+                      ES_READONLY | ES_AUTOHSCROLL | ES_MULTILINE, 20,
+                      82, 340, 32, 0, WS_EX_CLIENTEDGE);
     ui->pickBtn = mk(L"BUTTON", L"파일 바꾸기…",
                      WS_TABSTOP | BS_PUSHBUTTON, 368, 82, 124, 32,
                      ID_WHISPER_PICK);
@@ -16374,6 +16378,22 @@ static LRESULT CALLBACK UrlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+// The URL edit is ES_MULTILINE for vertical centering, which
+// makes it swallow Enter; route Enter/Esc to the buttons.
+static LRESULT CALLBACK UrlEditSubclassProc(HWND hwnd, UINT msg,
+                                            WPARAM wp, LPARAM lp,
+                                            UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN && (wp == VK_RETURN || wp == VK_ESCAPE)) {
+        SendMessageW(GetParent(hwnd), WM_COMMAND,
+                     wp == VK_RETURN ? 1 : 2, 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE))
+        return 0;  // no beep / newline
+    if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(hwnd, UrlEditSubclassProc, 21);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
 static void OpenUrlDialog() {
     if (g_urlWin && IsWindow(g_urlWin)) {
         ShowWindow(g_urlWin, SW_RESTORE);
@@ -16411,8 +16431,10 @@ static void OpenUrlDialog() {
     };
     mk(L"STATIC", L"재생할 스트림 주소 (http/https/rtsp):", 0, 20, 16, 520,
        20, 0);
-    HWND edit = mk(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 20,
-                   42, 520, 32, 3);
+    HWND edit = mk(L"EDIT", L"",
+                   WS_BORDER | ES_AUTOHSCROLL | ES_MULTILINE |
+                       WS_TABSTOP,
+                   20, 42, 520, 32, 3);  // multiline: vertical centering (UiTheme)
     mk(L"STATIC", L"", 0, 20, 88, 336, 20, 4);
     mk(L"BUTTON", L"열기", BS_DEFPUSHBUTTON | WS_TABSTOP, 364, 84, 84, 34, 1);
     mk(L"BUTTON", L"취소", BS_PUSHBUTTON | WS_TABSTOP, 456, 84, 84, 34, 2);
@@ -16430,6 +16452,7 @@ static void OpenUrlDialog() {
     ShowWindow(g_urlWin, SW_SHOW);
     SetForegroundWindow(g_urlWin);
     SetFocus(edit);
+    SetWindowSubclass(edit, UrlEditSubclassProc, 21, 0);
     SendMessageW(edit, EM_SETSEL, 0, -1);
 }
 
@@ -19076,42 +19099,23 @@ static void OpenCaptionSettingsUi(HWND owner) {
     }).detach();
 }
 
-// Settings tab item (v2.0.29): navigation-style row -- soft blue
-// pill + accent bar when selected, semibold label. Shared with the
-// selftest design capture.
+// Settings tab item (clearMax v1.46, v2.0.70): white surface,
+// selected tab bold with no background pill, a pale separator
+// line between items, unselected labels in secondary gray.
+// Shared with the selftest design capture.
 static void DrawSettingsTabItem(HDC dc, const RECT& rc,
                                 const wchar_t* text, bool sel, int dpi,
                                 HFONT font, HFONT fontSemi) {
-    FillRect(dc, &rc, EasyPlayer::UiTheme::LightGrayBrush());
-    RECT pill = rc;
-    InflateRect(&pill, -DpiScale(2, dpi), -DpiScale(2, dpi));
-    if (sel) {
-        HBRUSH sb = CreateSolidBrush(kDlgSelBg);
-        HPEN op = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
-        HBRUSH ob = (HBRUSH)SelectObject(dc, sb);
-        RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom,
-                  DpiScale(8, dpi), DpiScale(8, dpi));
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        DeleteObject(sb);
-        RECT bar{pill.left + DpiScale(4, dpi),
-                 pill.top + DpiScale(7, dpi),
-                 pill.left + DpiScale(7, dpi),
-                 pill.bottom - DpiScale(7, dpi)};
-        HBRUSH ab = CreateSolidBrush(kDlgAccent);
-        HPEN op2 = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
-        HBRUSH ob2 = (HBRUSH)SelectObject(dc, ab);
-        RoundRect(dc, bar.left, bar.top, bar.right, bar.bottom,
-                  DpiScale(3, dpi), DpiScale(3, dpi));
-        SelectObject(dc, ob2);
-        SelectObject(dc, op2);
-        DeleteObject(ab);
-    }
+    FillRect(dc, &rc, EasyPlayer::UiTheme::WhiteBrush());
+    RECT sep{rc.left, rc.bottom - 1, rc.right, rc.bottom};
+    HBRUSH sb = CreateSolidBrush(RGB(229, 231, 235));
+    FillRect(dc, &sep, sb);
+    DeleteObject(sb);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, kDlgText);
+    SetTextColor(dc, sel ? kDlgText : kDlgMuted);
     if (sel && fontSemi) SelectObject(dc, fontSemi);
     else if (font) SelectObject(dc, font);
-    RECT tr = pill;
+    RECT tr = rc;
     tr.left += DpiScale(16, dpi);
     tr.top += 1;
     DrawTextW(dc, text, -1, &tr,
@@ -19155,7 +19159,7 @@ static void ShowSettingsTab(int tab) {
     }
     if (g_setTabList)
         SendMessageW(g_setTabList, LB_SETCURSEL, tab, 0);
-    // clearMax v1.39 style (v2.0.69): blue 확인, white secondary
+    // clearMax v1.46 style (v2.0.70): blue 확인, white secondary
     // buttons; re-applied here because tabs are built lazily.
     if (g_settingsWnd && IsWindow(g_settingsWnd))
         EasyPlayer::UiTheme::ApplyDialogTheme(g_settingsWnd, SID_OK);
@@ -20320,8 +20324,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     switch (msg) {
     case WM_CTLCOLORLISTBOX:
         if ((HWND)lp == g_setTabList) {
-            SetBkColor((HDC)wp, EasyPlayer::UiTheme::kLightGray);
-            return (LRESULT)EasyPlayer::UiTheme::LightGrayBrush();
+            SetBkColor((HDC)wp, EasyPlayer::UiTheme::kBackground);
+            SetTextColor((HDC)wp, kDlgText);
+            return (LRESULT)EasyPlayer::UiTheme::WhiteBrush();
         }
         return DialogCtlColor(msg, wp, lp);
     case WM_CTLCOLORSTATIC:
@@ -20530,7 +20535,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (dis->CtlID != SID_TABS) return FALSE;
         if (dis->itemID == (UINT)-1) {
             FillRect(dis->hDC, &dis->rcItem,
-                     EasyPlayer::UiTheme::LightGrayBrush());
+                     EasyPlayer::UiTheme::WhiteBrush());
             return TRUE;
         }
         wchar_t buf[128] = {};
@@ -22592,7 +22597,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.69", std::wstring(kAppVersion) == L"2.0.69",
+    all &= check("version is 2.0.70", std::wstring(kAppVersion) == L"2.0.70",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -22991,7 +22996,8 @@ static int RunSelfTest(const std::wstring& file) {
                 DeleteDC(dc);
             }
             g_iconSetIndex = IconSetIndexFromName(g_set.iconSet);
-            // settings tab rows capture + selection pill pixel
+            // settings tab rows capture: selected row stays white
+            // (bold only, clearMax v1.46) with a separator line
             {
                 const int W = 220, H = 36 * 6;
                 BITMAPINFO bi{};
@@ -23012,8 +23018,12 @@ static int RunSelfTest(const std::wstring& file) {
                 }
                 unsigned char* b =
                     (unsigned char*)bits + ((size_t)(36 + 18) * W + 60) * 4;
+                unsigned char* sep =
+                    (unsigned char*)bits + ((size_t)(36 + 35) * W + 60) * 4;
                 designOk = designOk &&
-                           RGB(b[2], b[1], b[0]) == kDlgSelBg;
+                           RGB(b[2], b[1], b[0]) == kDlgBg &&
+                           RGB(sep[2], sep[1], sep[0]) ==
+                               RGB(229, 231, 235);
                 if (writeBmp(L"D:\\tmp\\easyplayer_design_settings_tabs.bmp",
                              bits, W, H))
                     captures++;
@@ -31057,6 +31067,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
                  (msg.hwnd == g_subEditUi->dlg ||
                   IsChild(g_subEditUi->dlg, msg.hwnd)))
             dlg = g_subEditUi->dlg;
+        else if (g_urlWin && IsWindow(g_urlWin) &&
+                 (msg.hwnd == g_urlWin || IsChild(g_urlWin, msg.hwnd)))
+            dlg = g_urlWin;  // Enter=열기, Esc=취소, Tab 이동
         if (dlg && IsDialogMessageW(dlg, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
