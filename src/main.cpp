@@ -72,7 +72,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.70";
+static const wchar_t* kAppVersion = L"2.0.71";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -22597,7 +22597,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.70", std::wstring(kAppVersion) == L"2.0.70",
+    all &= check("version is 2.0.71", std::wstring(kAppVersion) == L"2.0.71",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install

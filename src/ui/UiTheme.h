@@ -793,22 +793,33 @@ namespace UiTheme
             RoundedRect(dc, glyph, 2, fill, border);
             if (checked)
             {
-                int penW = MulDiv(2, (int)dpi, 96);
-                if (penW < 2) penW = 2;
-                HPEN pen = CreatePen(
-                    PS_SOLID, penW,
-                    enabled ? RGB(255, 255, 255) : kDisabledText);
-                HGDIOBJ oldPen = SelectObject(dc, pen);
-                POINT pts[3] = {
-                    {glyph.left + box * 22 / 100,
-                     glyph.top + box * 52 / 100},
-                    {glyph.left + box * 42 / 100,
-                     glyph.top + box * 72 / 100},
-                    {glyph.left + box * 78 / 100,
-                     glyph.top + box * 28 / 100}};
-                Polyline(dc, pts, 3);
-                SelectObject(dc, oldPen);
-                DeleteObject(pen);
+                // Check mark: Windows glyph (Segoe MDL2 Assets
+                // CheckMark U+E73E), not a hand-drawn polyline.
+                HFONT glyphFont = CreateFontW(
+                    -box, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH | FF_DONTCARE,
+                    L"Segoe MDL2 Assets");
+                if (glyphFont)
+                {
+                    HGDIOBJ oldFont = SelectObject(dc, glyphFont);
+                    int oldBk = SetBkMode(dc, TRANSPARENT);
+                    COLORREF oldColor = SetTextColor(
+                        dc, enabled ? RGB(255, 255, 255)
+                                    : kDisabledText);
+                    const wchar_t* mark =
+                        state == BST_INDETERMINATE ? L"\uE73C"
+                                                   : L"\uE73E";
+                    RECT markRc = glyph;
+                    DrawTextW(dc, mark, 1, &markRc,
+                              DT_CENTER | DT_VCENTER |
+                                  DT_SINGLELINE | DT_NOPREFIX);
+                    SetTextColor(dc, oldColor);
+                    SetBkMode(dc, oldBk);
+                    SelectObject(dc, oldFont);
+                    DeleteObject(glyphFont);
+                }
             }
         }
         wchar_t text[512] = {};

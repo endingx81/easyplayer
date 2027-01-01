@@ -2853,3 +2853,22 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   무음 no-op 확인), programs 병합 업로드(EasyPlayer 항목만,
   구 v2.0.69 서버 파일 삭제, 라이브 200·크기·해시 확인).
   설치는 사용자 몫.
+
+### v2.0.71 보조 창 체크박스 체크 글리프 교체 (2027-01-01)
+- 체크 모양을 손으로 그린 흰 선(Polyline)으로 그리지 말 것. 파란 채움은
+  유지하고 Segoe MDL2 Assets CheckMark(U+E73E, 중간 상태는 U+E73C)를
+  흰색·박스 중앙·CLEARTYPE으로 그린다. 구현은 src/ui/UiTheme.h
+  PaintCheckBox. 라디오 원 점은 그대로 둔다.
+- 보조 창만 변경. 본체 무변경: 메인 영상/재생 컨트롤·탐색바/전체화면
+  바/자막 오버레이/우클릭 메뉴/숨은 크롬 창/재생·자막 로직/재생목록
+  창 전부 그대로. main.cpp diff는 버전 문자열(kAppVersion/selftest
+  검사)뿐, easyplayer.rc 버전 2.0.70 -> 2.0.71.
+- 검증: Release 빌드 오류/경고 0, exe 1,394,688 bytes v2.0.71.0,
+  selftest(ep_sample.mp4) 104 PASS/0 FAIL, SELFTEST OK.
+  staging 실앱 설정 창 캡처·확대본으로 글리프 모양 직접 확인,
+  settings.ini 해시 무변화 복원, --register 무음 no-op 확인
+  (--unregister 정리 유지, 파일 연결 임의 등록 없음).
+- 배포: dist Setup.exe 125,357,219 / Setup.zip 123,896,236
+  (2개만, staging 입력, -Register opt-in 유지). programs 병합
+  배포(EasyPlayer 항목만, 구 v2.0.70 서버 파일 삭제, 수동 파일
+  보존, 라이브 200·크기·해시 확인). 설치는 사용자 몫.
