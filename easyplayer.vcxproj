@@ -78,6 +78,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\main.cpp" />
+    <ClInclude Include="src\ui\UiTheme.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="easyplayer.rc" />

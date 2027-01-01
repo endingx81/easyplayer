@@ -41,6 +41,7 @@
 #include <thread>
 #include <vector>
 #include "../../common/AiOpenUpdater.h"
+#include "ui/UiTheme.h"  // clearMax v1.39 style, auxiliary windows only (v2.0.69)
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -71,7 +72,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.68";
+static const wchar_t* kAppVersion = L"2.0.69";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -167,43 +168,40 @@ static void DialogOuterSize(int clientW96, int clientH96, int dpi,
 // One spacing/radius/type scale for every window. 96-DPI units:
 // margin 20, gap 8/12, control height 32-36, radius 8-10, body 14px,
 // small 13px, semibold for primary labels/buttons. Dialogs use the
-// light palette below on top of the themed (Common Controls v6)
+// white palette below on top of the themed (Common Controls v6)
 // stock controls; the main bar/playlist use the skin palettes.
+// v2.0.69 (clearMax v1.39 style, auxiliary windows only): pure
+// white background, blue primary buttons (src/ui/UiTheme.h),
+// white list/edit surfaces, light gray disabled/progress/border
+// elements. Player body and playlist skin are untouched.
 // Root cause of the old look: the manifest had no Common Controls
 // v6 dependency, so every stock button/checkbox/combo/edit rendered
 // in the Windows-classic style. Fixed in easyplayer.manifest.
-static const COLORREF kDlgBg = RGB(247, 248, 250);
+static const COLORREF kDlgBg = RGB(255, 255, 255);
 static const COLORREF kDlgText = RGB(27, 31, 36);
 static const COLORREF kDlgMuted = RGB(95, 105, 117);
 static const COLORREF kDlgAccent = RGB(0, 103, 192);
-static const COLORREF kDlgSelBg = RGB(219, 234, 248);
+static const COLORREF kDlgSelBg = RGB(233, 235, 239);  // #E9EBEF selected tab (v2.0.69)
 static HBRUSH DialogBrush() {
     static HBRUSH b = CreateSolidBrush(kDlgBg);
     return b;
 }
-static HBRUSH DialogWhiteBrush() {
-    static HBRUSH b = CreateSolidBrush(RGB(255, 255, 255));
-    return b;
-}
-// WM_CTLCOLOR* for light dialogs: statics/checkboxes/group boxes sit
-// on kDlgBg, editable surfaces stay white.
-static LRESULT DialogCtlColor(UINT msg, WPARAM wp) {
-    HDC dc = (HDC)wp;
-    SetTextColor(dc, kDlgText);
-    if (msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX) {
-        SetBkColor(dc, RGB(255, 255, 255));
-        return (LRESULT)DialogWhiteBrush();
-    }
-    SetBkMode(dc, TRANSPARENT);
-    SetBkColor(dc, kDlgBg);
-    return (LRESULT)DialogBrush();
+// WM_CTLCOLOR* for auxiliary windows: opaque white everywhere
+// (statics/checkboxes/group boxes/trackbars draw their background
+// from this brush; read-only edits arrive as WM_CTLCOLORSTATIC).
+// See src/ui/UiTheme.h.
+static LRESULT DialogCtlColor(UINT msg, WPARAM wp, LPARAM lp) {
+    return (LRESULT)EasyPlayer::UiTheme::HandleCtlColor(msg, wp, lp);
 }
 #define EP_DLG_CTLCOLOR_CASES                                          \
     case WM_CTLCOLORSTATIC:                                            \
     case WM_CTLCOLORBTN:                                               \
     case WM_CTLCOLOREDIT:                                              \
     case WM_CTLCOLORLISTBOX:                                           \
-        return DialogCtlColor(msg, wp);
+        return DialogCtlColor(msg, wp, lp);                            \
+    case WM_DRAWITEM:                                                  \
+        if (EasyPlayer::UiTheme::HandleDrawItem(lp)) return TRUE;      \
+        break;
 // DWM window finish: rounded corners + caption/border colors that
 // match the window body instead of the default gray frame (Win11;
 // older Windows ignores unknown attributes).
@@ -8523,6 +8521,7 @@ static void ShowModelessText(TextWindow& tw, const wchar_t* title,
         SendMessageW(tw.edit, WM_SETFONT, (WPARAM)tw.font, TRUE);
         SendMessageW(closeBtn, WM_SETFONT, (WPARAM)tw.font, TRUE);
     }
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, IDCANCEL);
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
     UpdateWindow(dlg);
 }
@@ -9091,6 +9090,7 @@ static void ShowFileInfoDialog(const std::wstring& path) {
         S(ch - 52), S(104), S(34), dlg, (HMENU)(intptr_t)IDCANCEL,
         inst, nullptr);
     setFont(closeBtn);
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, 7101);
     FillFileInfoDlg();
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
     UpdateWindow(dlg);
@@ -12227,6 +12227,7 @@ static bool StartSubTranslateDialog(
         }
         if (ui->dlg) PostMessageW(ui->dlg, WM_APP_SUBTRANSLATE, 0, 0);
     });
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_PROGRESS_HIDE);
     // No activation: keyboard focus stays on the player/settings, so
     // space/arrows keep controlling playback (v2.0.18).
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
@@ -14571,6 +14572,7 @@ static void StartWhisperForFiles(HWND owner,
     if (ui->font)
         for (HWND c : fontCtls)
             if (c) SendMessageW(c, WM_SETFONT, (WPARAM)ui->font, TRUE);
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_WHISPER_START);
     SetTimer(dlg, 1, 1000, nullptr);
     WhisperUiRefreshFiles(*ui);
     WhisperUiSyncControls(*ui, modelOverride);
@@ -15436,6 +15438,7 @@ static void OpenSubtitleEditor(HWND owner) {
         SubEditSetStatus(&ui, L"자막 " +
                                   std::to_wstring(ui.cues.size()) +
                                   L"줄을 불러왔습니다.");
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_SUBEDIT_SAVE_SMI);
     // Modeless (v2.0.18) + in front of the video until the user
     // clicks the video to raise it (v2.0.27).
     BringModelessToFront(dlg);
@@ -15733,6 +15736,7 @@ static void StartBatchTranslate(HWND owner,
         }
         if (ui->dlg) PostMessageW(ui->dlg, WM_APP_BATCH, 0, 0);
     });
+    EasyPlayer::UiTheme::ApplyDialogTheme(dlg, ID_PROGRESS_HIDE);
     // Modeless + no activation (v2.0.18).
     ShowWindow(dlg, SW_SHOWNOACTIVATE);
     UpdateWindow(dlg);
@@ -16422,6 +16426,7 @@ static void OpenUrlDialog() {
         }
         CloseClipboard();
     }
+    EasyPlayer::UiTheme::ApplyDialogTheme(g_urlWin, 1);
     ShowWindow(g_urlWin, SW_SHOW);
     SetForegroundWindow(g_urlWin);
     SetFocus(edit);
@@ -19077,7 +19082,7 @@ static void OpenCaptionSettingsUi(HWND owner) {
 static void DrawSettingsTabItem(HDC dc, const RECT& rc,
                                 const wchar_t* text, bool sel, int dpi,
                                 HFONT font, HFONT fontSemi) {
-    FillRect(dc, &rc, DialogBrush());
+    FillRect(dc, &rc, EasyPlayer::UiTheme::LightGrayBrush());
     RECT pill = rc;
     InflateRect(&pill, -DpiScale(2, dpi), -DpiScale(2, dpi));
     if (sel) {
@@ -19150,6 +19155,10 @@ static void ShowSettingsTab(int tab) {
     }
     if (g_setTabList)
         SendMessageW(g_setTabList, LB_SETCURSEL, tab, 0);
+    // clearMax v1.39 style (v2.0.69): blue 확인, white secondary
+    // buttons; re-applied here because tabs are built lazily.
+    if (g_settingsWnd && IsWindow(g_settingsWnd))
+        EasyPlayer::UiTheme::ApplyDialogTheme(g_settingsWnd, SID_OK);
 }
 static void UpdateSliderLabels() {
     auto setVal = [](HWND label, HWND slider, const wchar_t* unit) {
@@ -20311,14 +20320,14 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     switch (msg) {
     case WM_CTLCOLORLISTBOX:
         if ((HWND)lp == g_setTabList) {
-            SetBkColor((HDC)wp, kDlgBg);
-            return (LRESULT)DialogBrush();
+            SetBkColor((HDC)wp, EasyPlayer::UiTheme::kLightGray);
+            return (LRESULT)EasyPlayer::UiTheme::LightGrayBrush();
         }
-        return DialogCtlColor(msg, wp);
+        return DialogCtlColor(msg, wp, lp);
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN:
     case WM_CTLCOLOREDIT:
-        return DialogCtlColor(msg, wp);
+        return DialogCtlColor(msg, wp, lp);
     case WM_CREATE: {
         g_settingsTiming.clear();
         long long tMark = QpcNowUs();
@@ -20516,10 +20525,12 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return FALSE;
     }
     case WM_DRAWITEM: {
+        if (EasyPlayer::UiTheme::HandleDrawItem(lp)) return TRUE;
         auto* dis = (DRAWITEMSTRUCT*)lp;
         if (dis->CtlID != SID_TABS) return FALSE;
         if (dis->itemID == (UINT)-1) {
-            FillRect(dis->hDC, &dis->rcItem, DialogBrush());
+            FillRect(dis->hDC, &dis->rcItem,
+                     EasyPlayer::UiTheme::LightGrayBrush());
             return TRUE;
         }
         wchar_t buf[128] = {};
@@ -22581,7 +22592,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.68", std::wstring(kAppVersion) == L"2.0.68",
+    all &= check("version is 2.0.69", std::wstring(kAppVersion) == L"2.0.69",
                  WideToUtf8(kAppVersion));
     // Association exe-path refresh (v2.0.62 update-loop fix):
     // a stale ProgID command pointing at an older test install
@@ -22862,7 +22873,15 @@ static int RunSelfTest(const std::wstring& file) {
             };
             bool designOk = ContrastRatio(kDlgText, kDlgBg) >= 10 &&
                             ContrastRatio(kDlgMuted, kDlgBg) >= 4.5 &&
-                            ContrastRatio(kDlgAccent, kDlgBg) >= 4.5;
+                            ContrastRatio(kDlgAccent, kDlgBg) >= 4.5 &&
+                            kDlgBg == RGB(255, 255, 255) &&
+                            ContrastRatio(
+                                RGB(255, 255, 255),
+                                EasyPlayer::UiTheme::kPrimary) >= 4.5 &&
+                            ContrastRatio(
+                                EasyPlayer::UiTheme::kDisabledText,
+                                EasyPlayer::UiTheme::kDisabledFill) >=
+                                2.0;
             int captures = 0;
             HFONT font = MakeUiFont(96, 14, FW_NORMAL);
             HFONT semi = MakeUiFont(96, 14, FW_SEMIBOLD);
