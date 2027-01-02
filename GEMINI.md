@@ -2966,3 +2966,19 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
 - 검증: 빌드 0/0, selftest 209 PASS. dist Setup.exe
   126,255,543 / Setup.zip 124,788,249 (staging, uninstall.exe
   제외 주의 — 섞이면 크기 2배). programs 수동 배포.
+
+### v2.0.75 (2027-01-03) — v2.0.74 Setup에 구버전 exe가 든 사고 수정
+- 실수: v2.0.74 패키징 때 staging\EasyPlayer.exe가
+  v2.0.73인 채로 들어가, 업데이트해도 자막 설정창·토글이
+  그대로 안 됐다(사용자 실기 발견). 검증은 bin exe로 해서
+  통과해 보였다. 자막만 나온 건 검증 때 주입된 페이지
+  세션 쿠키가 프로필에 남아 있었기 때문.
+- 방지: package_dist.ps1에 메인 exe FileVersion이 패키징
+  버전과 다르면 중단하는 가드 추가. 패키징 전 staging
+  exe를 새 빌드로 교체하고 해시 일치를 확인할 것.
+- 검증: 빌드 0/0, selftest 209 PASS, 실기 토글 켜기/끄기/
+  다시 켜기 버블 캡처, 크롬 자막 설정 창 전체화면 열림
+  캡처, 닫으면 ghost 복귀. settings.ini 복원.
+- 배포: dist Setup.exe 126,255,542 / Setup.zip
+  124,788,332 (staging, -Register opt-in, 가드 통과),
+  programs 수동 배포 라이브 200·크기·해시 확인.
