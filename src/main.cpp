@@ -89,7 +89,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.73";
+static const wchar_t* kAppVersion = L"2.0.74";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -1399,13 +1399,15 @@ static bool AudioCollectKeepsDraft(bool draftUnlisted,
 // extension) is cleaned only while we are NOT the current
 // default. A toggled extension never skips here.
 static bool AssocApplySkipUntouched(bool checked, bool base,
-                                    bool defaultNow,
-                                    bool latestOurs,
-                                    bool userChoiceOurs) {
-    if (checked != base) return false;
-    if (defaultNow) return true;
-    if (checked) return true;
-    return !latestOurs && !userChoiceOurs;
+                                    bool /*defaultNow*/,
+                                    bool /*latestOurs*/,
+                                    bool /*userChoiceOurs*/) {
+    // v2.0.74: untouched means untouched. The old residue
+    // cleanup fell through to DeleteUserChoiceIfOurs for an
+    // unchecked extension whose UserChoice/Latest was ours
+    // but not currently default (hash/Latest read false),
+    // deleting an association made outside this dialog.
+    return checked == base;
 }
 // Item 2: which subtitle-preview fields are pending edits
 // (collected vs clean baseline). Only these are re-applied
@@ -4706,13 +4708,21 @@ static std::vector<std::wstring> SanitizeReceivedPaths(
 // comparison (query tokens / case can matter). Pure.
 static std::wstring StripExtendedPathPrefix(
     const std::wstring& p) {
-    std::wstring low = LowerW(p);
-    if (low.compare(0, 8, L"\\\\?\\unc\\") == 0)
-        return L"\\\\" + p.substr(8);
-    if (p.size() >= 7 && p.compare(0, 4, L"\\\\?\\") == 0 &&
-        iswalpha(p[4]) && p[5] == L':' &&
-        (p[6] == L'\\' || p[6] == L'/'))
-        return p.substr(4);
+    // Round19: \\.\C:\x and \\.\UNC\srv\share\x name the
+    // same file as the plain spelling, like \\?\ does.
+    std::wstring norm = p;
+    for (auto& c : norm)
+        if (c == L'/') c = L'\\';
+    std::wstring low = LowerW(norm);
+    if (low.compare(0, 8, L"\\\\?\\unc\\") == 0 ||
+        low.compare(0, 8, L"\\\\.\\unc\\") == 0)
+        return L"\\\\" + norm.substr(8);
+    if (norm.size() >= 7 &&
+        (norm.compare(0, 4, L"\\\\?\\") == 0 ||
+         norm.compare(0, 4, L"\\\\.\\") == 0) &&
+        iswalpha(norm[4]) && norm[5] == L':' &&
+        norm[6] == L'\\')
+        return norm.substr(4);
     return p;
 }
 static std::wstring PathIdentityKey(const std::wstring& p) {
@@ -4720,7 +4730,37 @@ static std::wstring PathIdentityKey(const std::wstring& p) {
     std::wstring out = StripExtendedPathPrefix(p);
     for (auto& c : out)
         if (c == L'/') c = L'\\';
-    return LowerW(out);
+    // Round19: duplicate separators and ./.. segments are
+    // lexical spellings of the same file; Windows also
+    // strips trailing dots/spaces from each segment.
+    out = NormalizeAbsoluteLexical(out);
+    size_t rootLen = 0;
+    if (IsDriveAbsolutePath(out)) {
+        rootLen = 3;
+    } else {
+        std::wstring root = UncRootPrefix(out);
+        rootLen = root.size();
+    }
+    std::wstring rebuilt = out.substr(0, rootLen);
+    size_t pos = rootLen;
+    while (pos <= out.size()) {
+        size_t e = out.find(L'\\', pos);
+        std::wstring seg = out.substr(
+            pos, e == std::wstring::npos ? std::wstring::npos
+                                         : e - pos);
+        if (seg != L"." && seg != L"..")
+            while (!seg.empty() &&
+                   (seg.back() == L'.' || seg.back() == L' '))
+                seg.pop_back();
+        if (!seg.empty()) {
+            if (!rebuilt.empty() && rebuilt.back() != L'\\')
+                rebuilt += L'\\';
+            rebuilt += seg;
+        }
+        if (e == std::wstring::npos) break;
+        pos = e + 1;
+    }
+    return LowerW(rebuilt);
 }
 static bool SamePathIdentity(const std::wstring& a,
                              const std::wstring& b) {
@@ -4926,6 +4966,12 @@ struct Mpv {
         set_option(handle, "osc", "no");
         set_option(handle, "input-default-bindings", "no");
         set_option(handle, "input-vo-keyboard", "no");
+        // Round19 engine: cursor hiding and media keys are
+        // the app's (fullscreen bar gate / WM_APPCOMMAND);
+        // mpv must not hide the cursor over the video child
+        // on its own timer or swallow media keys in the VO.
+        set_option(handle, "cursor-autohide", "no");
+        set_option(handle, "input-media-keys", "no");
         set_option(handle, "keep-open", "yes");
         set_option(handle, "hwdec", "auto-safe");
         // External subtitles in the same folder are handled by us
@@ -5128,10 +5174,20 @@ static void DedupeRecentPaths(std::vector<std::wstring>& v) {
     }
     v = out;
 }
+// Round19: a resume entry SavedResumePos can never apply
+// (near the start/end, or no duration) is dropped at load
+// instead of occupying a slot / blocking a valid duplicate.
+// Bookmarks at 0 are legitimate and exempt (bookmarkMode).
+static bool ResumeEntryUsable(double pos, double dur) {
+    return std::isfinite(pos) && std::isfinite(dur) &&
+           pos > 10 && dur > 0 && pos < dur - 10;
+}
 static void DedupeResumeEntries(std::vector<ResumeEntry>& v,
                                 bool bookmarkMode) {
     std::vector<ResumeEntry> out;
     for (auto& e : v) {
+        if (!bookmarkMode && !ResumeEntryUsable(e.pos, e.dur))
+            continue;
         bool dup = false;
         for (auto& o : out)
             if (SamePathIdentity(o.path, e.path) &&
@@ -6675,10 +6731,24 @@ static std::vector<SettingsGroupEntry> ParseSettingsGroup(
         auto pathIt = e.fields.find(group == "recent" ? "" : "Path");
         if (pathIt == e.fields.end() || pathIt->second.empty())
             continue;
-        e.id = pathIt->second;
+        // Round19: identity, not spelling (see
+        // PathIdentityKey); bookmark times canonicalize so
+        // "42" and "42.000" are the same bookmark.
+        e.id = WideToUtf8(
+            PathIdentityKey(Utf8ToWide(pathIt->second)));
         if (group == "bookmark") {
             auto t = e.fields.find("Time");
-            e.id += "\x1f" + (t == e.fields.end() ? "" : t->second);
+            std::string timeId =
+                t == e.fields.end() ? "" : t->second;
+            double tv = 0;
+            if (t != e.fields.end() &&
+                ParseStrictDoubleText(t->second, 0.0,
+                                      10000000.0, tv)) {
+                char tb[64];
+                snprintf(tb, sizeof tb, "%.3f", tv);
+                timeId = tb;
+            }
+            e.id += "\x1f" + timeId;
         }
         bool dup = false;
         for (auto& o : out)
@@ -9516,6 +9586,28 @@ static bool StreamSeekAllowed(bool seekableKnown,
                               bool seekable) {
     return !seekableKnown || seekable;
 }
+// Round19 engine: every seek-shaped path (frame-step,
+// subtitle-line, A-B, chapter, stop-to-start, Chrome resync)
+// shares this one blocked decision with SeekTo/the seek bar.
+static bool LiveSeekPathBlocked(bool seekableKnown,
+                                bool seekable) {
+    return !StreamSeekAllowed(seekableKnown, seekable);
+}
+enum class EofRepeatAction { None, SeekStart, ReloadStream };
+// Round19 engine: EOF repeat of the same entry. On a
+// confirmed-unseekable URL stream seek-to-0 is a no-op that
+// left playback stuck at EOF; rejoin the stream instead
+// (the manual play-at-EOF path already reloads).
+static EofRepeatAction EofRepeatDecide(int next, int playIndex,
+                                       bool seekableKnown,
+                                       bool seekable,
+                                       bool isUrl) {
+    if (next < 0 || next != playIndex)
+        return EofRepeatAction::None;
+    if (isUrl && LiveSeekPathBlocked(seekableKnown, seekable))
+        return EofRepeatAction::ReloadStream;
+    return EofRepeatAction::SeekStart;
+}
 // Item 6: live / unknown duration shows no fake total.
 static std::string StreamTimeText(double pos, double dur,
                                   bool hasFile) {
@@ -9552,10 +9644,32 @@ static bool ResumePosStorable(double pos, double dur,
 // position (0 = live edge / start).
 static double UpdateResumeRestorePos(double pos, double dur,
                                      int seekableState) {
-    if (dur < 0) return std::max(0.0, pos);
-    return ResumePosStorable(pos, dur, seekableState)
-               ? pos
-               : 0.0;
+    if (!std::isfinite(pos)) return 0.0;
+    pos = std::max(0.0, pos);
+    if (dur < 0) return pos;  // legacy: restore as before
+    if (dur == 0 || seekableState == 0) return 0.0;
+    // Round19: an update restart continues where the user
+    // was, including the last 10s the resumePos rule calls
+    // "finished"; only past-the-end clamps back inside.
+    return std::min(pos, std::max(0.0, dur - 1));
+}
+// Round19: capture-time paused judgement. A user pause
+// intent counts even if mpv's flag has not flipped yet;
+// the Chrome handshake pause alone still counts playing.
+static bool UpdateCapturePaused(bool userPausedIntent,
+                                bool mpvPaused,
+                                bool pendingStart) {
+    return userPausedIntent ||
+           (mpvPaused && !pendingStart);
+}
+// Round19: dur=0 in a record means "live / no position".
+// A local file whose duration is merely unknown yet (just
+// loaded) records the legacy unknown marker instead, so
+// its position survives; a URL keeps the live reading.
+static double UpdateCaptureDur(bool isUrl, double dur,
+                               int seekableState) {
+    if (dur > 0 || isUrl || seekableState == 0) return dur;
+    return -1;
 }
 // Item 9: network failure reason from mpv/ffmpeg log or
 // error text. Pure classification; the caller decides how
@@ -9960,6 +10074,17 @@ static bool CrashNoticeUsesRecent(
         if (SamePathIdentity(r, lastFile)) return true;
     return false;
 }
+// Round19: the notice is due only when nothing resumed
+// and nothing is playing now (a startMode=2 pick counts
+// as playing; a missing startMode=1 file still notices).
+// Pure; selftested.
+static bool CrashNoticeDue(bool prevCrash, bool explicitFiles,
+                           bool sessionResumed,
+                           bool hasFileNow,
+                           const std::wstring& lastFile) {
+    return prevCrash && !explicitFiles && !sessionResumed &&
+           !hasFileNow && !lastFile.empty();
+}
 // 재생 위치 기억 규칙 (v2.0.45, user: "음악 실행위치를 왜 기억하지?
 // 영상도 설정에서 이전 실행위치 기억 설정하면 기억해야지"):
 // 음악은 설정과 무관하게 항상 처음부터, 영상은 설정 > 재생의
@@ -10022,6 +10147,13 @@ static void StoreResumePos(const std::wstring& pathIn, double pos,
     // handler had just cleared (LoadFileAt/exit re-saved the
     // old file at pos~=dur). Clear instead.
     if (pos >= dur - 10) {
+        ClearResumePos(path);
+        return;
+    }
+    // Round19: near the start is likewise "no resume
+    // point" (SavedResumePos ignores pos<=10); storing it
+    // only evicted a real entry from the 20 slots.
+    if (pos <= 10) {
         ClearResumePos(path);
         return;
     }
@@ -10654,6 +10786,13 @@ static bool ChromeAudioPlayReloadSuppressed(
     bool failActive, long long nowMs, long long untilMs) {
     return failActive && nowMs < untilMs;
 }
+// Round19 engine: handshake advance is measured from the
+// intended Chrome start position, never from zero -- a
+// resume at 100s must still prove the audio actually moved.
+static double ChromeAdvanceForHandshake(double chromePosEx,
+                                        double intendedStart) {
+    return chromePosEx - intendedStart;
+}
 // Handshake completion: a fresh same-generation report that
 // is playing (loaded, or position advanced) OR ended (short
 // clip), or the server-side normal stream end for this load.
@@ -10990,6 +11129,17 @@ static long long LoadDeadlineExtend(long long now, long long startMs,
 static bool MpvEndFileIsError(int reason, int error) {
     return reason == MPV_END_FILE_REASON_ERROR || error < 0;
 }
+// Round19 engine: does an end-file error belong to the
+// pending load? Yes once its start-file was seen, or when
+// the entry id matches this load's entry exactly.
+static bool MpvLoadFailureApplies(bool pending, bool started,
+                                  long long evEntryId,
+                                  long long loadEntryId) {
+    if (!pending) return false;
+    if (started) return true;
+    return evEntryId >= 0 && loadEntryId >= 0 &&
+           evEntryId == loadEntryId;
+}
 // warn (20) and above-severity only; the same line at most
 // once per 10s so a repeating decoder warning cannot flood
 // the log file. Pure.
@@ -11003,9 +11153,12 @@ static bool MpvLogShouldEmit(int logLevel, long long lastSameMs,
 // position check alone never fired and playback advanced).
 static bool AbEofShouldLoop(double abA, double abB, bool eofReached,
                             bool userPausedIntent,
-                            bool pendingStart) {
+                            bool pendingStart,
+                            bool seekBeyondB = false) {
+    // Round19 clip: seeking past B on purpose (to watch the
+    // rest) must reach EOF/next file, not loop back to A.
     return abA >= 0 && abB > abA && eofReached &&
-           !userPausedIntent && !pendingStart;
+           !userPausedIntent && !pendingStart && !seekBeyondB;
 }
 // Batch P1: a track/chapter pick from a menu built for an
 // older file generation must not land on the new file.
@@ -11062,6 +11215,37 @@ static bool PlayIconPaused(bool mpvPaused, bool pendingStart,
     if (scrubHeld) return scrubWasPaused;
     return PlaybackSnapshotPaused(mpvPaused, pendingStart);
 }
+// Round19 engine: the play menu label follows the same
+// intent rule as the bar icon (no file still shows 재생).
+static bool PlayMenuShowsPlay(bool hasFile, bool mpvPaused,
+                              bool pendingStart, bool scrubHeld,
+                              bool scrubWasPaused) {
+    return !hasFile || PlayIconPaused(mpvPaused, pendingStart,
+                                      scrubHeld, scrubWasPaused);
+}
+enum class PendingLoadAction {
+    Wait,
+    Success,
+    ReconnectFailure,
+    UnplayableFailure
+};
+// Round19 engine: terminal decision for a pending load.
+// Known metadata plus an end-file error is a FAILURE (the
+// old code keyed everything off `known` alone, so such a
+// file counted as played, reset the failure cap, consumed
+// the queued subtitle and lost the stream reconnect).
+static PendingLoadAction PendingLoadDecide(bool known,
+                                           bool loadFailed,
+                                           bool deadlinePassed,
+                                           int reconnectTries) {
+    if (!loadFailed && !known && !deadlinePassed)
+        return PendingLoadAction::Wait;
+    if (known && !loadFailed)
+        return PendingLoadAction::Success;
+    return reconnectTries > 0
+               ? PendingLoadAction::ReconnectFailure
+               : PendingLoadAction::UnplayableFailure;
+}
 // Batch O: seek-thumb position (0..1000). Unknown duration
 // (live stream / no file) parks the thumb at 0 instead of
 // leaving it wherever the last click dropped it. Pure.
@@ -11081,18 +11265,34 @@ static long SeekThumbPos(double pos, double dur) {
 // runs well past B (native loop did not fire), so the two
 // never double-seek the same loop.
 static double g_abA = -1, g_abB = -1;
-static double g_abAppliedA = -1, g_abAppliedB = -1;  // in mpv now
+// In mpv now; -1 = known clear, -2 = a clear/apply failed
+// and mpv may still hold a (half-)loop: SyncTick retries.
+static double g_abAppliedA = -1, g_abAppliedB = -1;
 static double g_abPrevMpvPos = -1;  // last poll position
+// Round19 clip: the user seeked to/past B deliberately.
+// The poll fallback and the EOF loop stay out of the way
+// until playback re-enters the A-B range.
+static bool g_abSeekBeyondB = false;
 static bool AbLoopValid(double a, double b) {
     return a >= 0 && b > a;
 }
 static void ClearAbLoopNative() {
+    bool cleared = true;
     if (g_mpv.h) {
-        g_mpv.SetProp("ab-loop-a", "no");
-        g_mpv.SetProp("ab-loop-b", "no");
+        int ra = g_mpv.SetPropRet("ab-loop-a", "no");
+        int rb = g_mpv.SetPropRet("ab-loop-b", "no");
+        cleared = ra >= 0 && rb >= 0;
     }
-    g_abAppliedA = g_abAppliedB = -1;
+    // Round19 clip: only a confirmed clear is "known clear"
+    // (-1). A failed clear keeps the -2 retry marker so
+    // SyncTick keeps trying instead of mpv silently looping
+    // a range the user already cleared / replaced.
+    g_abAppliedA = g_abAppliedB = cleared ? -1 : -2;
     g_abPrevMpvPos = -1;
+    // g_abSeekBeyondB is deliberately NOT reset here: a
+    // failed Apply routes through this clear, and dropping
+    // the flag would let the poll yank a deliberate
+    // seek-past-B back to A. SeekTo / range re-entry own it.
 }
 static void ApplyAbLoopNative() {
     if (!AbLoopValid(g_abA, g_abB)) {
@@ -11111,9 +11311,15 @@ static void ApplyAbLoopNative() {
         g_abAppliedA = g_abA;
         g_abAppliedB = g_abB;
     } else {
-        // Native loop unavailable: the poll fallback (which
-        // keys off g_abApplied*) still loops both sides.
-        g_abAppliedA = g_abAppliedB = -1;
+        // Round19 clip: a half-applied loop (new A with the
+        // old B, or vice versa) must not stay in mpv while
+        // the poll fallback also seeks. Clear both sides;
+        // the poll fallback then loops on its own. If even
+        // the clear fails, ClearAbLoopNative leaves the -2
+        // marker and the next SyncTick retries Apply (the
+        // marker never equals the range, so it cannot read
+        // as "already applied").
+        ClearAbLoopNative();
     }
 }
 enum class AbPollAction { None, SeekBoth, ResyncChrome };
@@ -11135,9 +11341,14 @@ static AbPollAction AbPollDecide(double abA, double abB,
                                  double chromePos,
                                  bool chromeConnected,
                                  double rate,
-                                 double expectedChromePos) {
+                                 double expectedChromePos,
+                                 bool seekBeyondB = false) {
     if (!AbLoopValid(abA, abB) || paused) return AbPollAction::None;
     if (mpvPos >= abB) {
+        // Round19 clip: the user seeked past B on purpose;
+        // the fallback must not yank playback back to A
+        // once the 800ms manual-seek guard expires.
+        if (seekBeyondB) return AbPollAction::None;
         // Native loop fires at B; a sample just past B may be
         // caught before its seek lands. Give it a grace span
         // so the poll does not double-seek, then fall back.
@@ -11187,6 +11398,16 @@ static long long g_resumeCorrectionLoadMs = 0;
 // /events handler would otherwise load it at mpv's not-yet-seeked
 // position) and is cleared on play/seek/new file.
 static bool g_pendingStartPaused = false;
+// Round19: the file g_pendingStartPos/g_pendingStartPaused
+// belong to. Empty = the immediate next load (survivor /
+// unplayable-skip pause intent, set synchronously).
+static std::wstring g_pendingStartPath;
+static bool PendingStartAppliesTo(
+    const std::wstring& pendingPath,
+    const std::wstring& path) {
+    return pendingPath.empty() ||
+           SamePathIdentity(pendingPath, path);
+}
 static std::atomic<double> g_pausedStartPos{-1};
 // Intended playback start position while the Chrome handshake is
 // pending. If Chrome was launched lazily and its audio page connects
@@ -16202,6 +16423,70 @@ static bool CdpResponseComplete(const std::string& r) {
         return r.size() >= 5 && r.compare(r.size() - 5, 5, "0\r\n\r\n") == 0;
     return false;
 }
+// v2.0.74 fix: CdpHttp used to hand the WHOLE HTTP response
+// (status line + headers) to JSON parsers, so every CDP
+// identity/target check failed and captions + the caption
+// settings page were dead in v2.0.73. Extract the body:
+// Content-Length framing truncates, chunked is decoded,
+// unframed (clean close) takes the rest. Pure; selftested.
+static std::string CdpHttpBody(const std::string& raw) {
+    size_t headEnd = raw.find("\r\n\r\n");
+    if (headEnd == std::string::npos) return "";
+    std::string head = raw.substr(0, headEnd);
+    for (auto& c : head) c = (char)tolower((unsigned char)c);
+    std::string body = raw.substr(headEnd + 4);
+    if (head.find("transfer-encoding:") != std::string::npos &&
+        head.find("chunked") != std::string::npos) {
+        std::string out;
+        size_t i = 0;
+        while (i < body.size()) {
+            size_t eol = body.find("\r\n", i);
+            if (eol == std::string::npos) return "";
+            long long chunk = 0;
+            bool any = false;
+            for (size_t k = i; k < eol; k++) {
+                char c = body[k];
+                if (c == ';') break;  // chunk extensions
+                int v;
+                if (c >= '0' && c <= '9') v = c - '0';
+                else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                else return "";
+                any = true;
+                chunk = chunk * 16 + v;
+                if (chunk > 1024 * 1024) return "";
+            }
+            if (!any) return "";
+            i = eol + 2;
+            if (chunk == 0) break;
+            if (body.size() - i < (size_t)chunk + 2) return "";
+            out.append(body, i, (size_t)chunk);
+            i += (size_t)chunk;
+            if (body.compare(i, 2, "\r\n") != 0) return "";
+            i += 2;
+        }
+        return out;
+    }
+    size_t cl = head.find("content-length:");
+    if (cl != std::string::npos) {
+        long long want = 0;
+        bool any = false;
+        for (size_t i = cl + 15; i < head.size(); i++) {
+            if (head[i] == ' ' || head[i] == '\t') {
+                if (any) break;
+                continue;
+            }
+            if (head[i] < '0' || head[i] > '9') break;
+            any = true;
+            want = want > 100000000LL
+                       ? 1000000000LL
+                       : want * 10 + (head[i] - '0');
+        }
+        if (any && (long long)body.size() > want)
+            body.resize((size_t)want);
+    }
+    return body;
+}
 static bool CdpHttp(int port, const char* method, const std::string& path,
                     std::string& response, DWORD timeoutMs = 3000) {
     SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP,
@@ -16221,7 +16506,9 @@ static bool CdpHttp(int port, const char* method, const std::string& path,
     long long deadlineMs = NowMs() + (long long)timeoutMs;
     if (connect(s, (sockaddr*)&addr, sizeof(addr)) == 0) {
         std::string req = std::string(method) + " " + path +
-            " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+            " HTTP/1.1\r\nHost: 127.0.0.1:" +
+            std::to_string(port) +
+            "\r\nConnection: close\r\n"
             "Content-Length: 0\r\n\r\n";
         if (SendAll(s, req)) {
             response.clear();
@@ -16252,6 +16539,7 @@ static bool CdpHttp(int port, const char* method, const std::string& path,
             ok = !oversize && HttpStatusCode(response) == 200 &&
                  (CdpResponseComplete(response) ||
                   closedCleanly);
+            if (ok) response = CdpHttpBody(response);
         }
     }
     closesocket(s);
@@ -20317,9 +20605,14 @@ static void CaptureUpdateResumeForInstall(
                               ? (g_streamSeekable ? 1 : 0)
                               : -1;
     }
+    r.dur = UpdateCaptureDur(IsUrlPath(file), r.dur,
+                             r.seekableState);  // round19
     // During the Chrome handshake mpv is still paused but about
-    // to play: that counts as playing.
-    r.paused = g_mpv.GetFlag("pause", false) && !g_pendingStart;
+    // to play: that counts as playing (round19: user intent
+    // already expressed counts as paused).
+    r.paused = UpdateCapturePaused(
+        g_userPausedIntent, g_mpv.GetFlag("pause", false),
+        g_pendingStart.load());
     r.playIndex = g_playIndex;
     r.targetVersion = targetVersion;
     WriteUpdateResume(r);
@@ -21729,6 +22022,11 @@ static bool ScrubWasPaused(bool userPausedIntent, bool mpvPaused,
                            bool pendingStart) {
     return userPausedIntent || (mpvPaused && !pendingStart);
 }
+// Round19 engine: scrub release restores the recorded
+// intent into g_userPausedIntent in BOTH branches.
+static bool ScrubReleaseIntent(bool scrubWasPaused) {
+    return scrubWasPaused;
+}
 // Batch O: frame-stepping mid-scrub is a pause intent, so the
 // scrub release must stay paused (it used to resume playback
 // because only g_userPausedIntent was set). Pure; selftested.
@@ -21920,11 +22218,18 @@ static void EndSeekScrubHold(double target) {
     if (!g_seekScrubHeld) return;
     g_seekScrubHeld = false;
     if (g_seekScrubWasPaused) {
+        // Round19 engine: the paused release is a pause
+        // intent too (scrubbing from the EOF auto-pause
+        // used to leave intent "playing", so releasing
+        // near EOF auto-advanced despite staying paused).
+        g_userPausedIntent =
+            ScrubReleaseIntent(g_seekScrubWasPaused);
         g_mpv.SetProp("pause", "yes");
         BroadcastCmd("{\"cmd\":\"pause\"}");
         SchedulePositionPersist();  // batch S3 item 9
     } else {
-        g_userPausedIntent = false;
+        g_userPausedIntent =
+            ScrubReleaseIntent(g_seekScrubWasPaused);
         g_eofHandled = false;
         g_mpv.SetProp("pause", "no");
         BroadcastChromePlay(ChromePosFor(target), false);
@@ -21949,6 +22254,38 @@ static bool g_suppressSubtitlePreviewReapply = false;
 // ApplyMpvSettings before the new file's params exist).
 static std::string g_afSignature;
 static std::string g_afFailNotedFor;
+// Round19 engine: last af/vf values mpv confirmed, the
+// last failed af value, and its throttled retry time.
+static std::string g_afAppliedValue;
+static bool g_afAppliedValid = false;
+static std::string g_afFailedValue;
+static long long g_afRetryDueMs = 0;
+static std::string g_vfAppliedValue;
+static bool g_vfAppliedValid = false;
+static std::string g_vfFailNotedFor;
+static bool AudioFilterReadbackOk(bool chainEmpty,
+                                  const std::string& readback) {
+    return chainEmpty ? readback.empty() : !readback.empty();
+}
+static bool AudioFilterSkipApply(bool appliedValid,
+                                 const std::string& appliedValue,
+                                 const std::string& value,
+                                 bool readbackOk) {
+    return appliedValid && appliedValue == value && readbackOk;
+}
+static bool AudioFilterRetryDue(long long retryDueMs,
+                                long long nowMs) {
+    return retryDueMs > 0 && nowMs >= retryDueMs;
+}
+static bool VideoFilterReadbackOk(bool flipH, bool flipV,
+                                  const std::string& readback) {
+    if (!flipH && !flipV) return readback.empty();
+    if (flipH && readback.find("hflip") == std::string::npos)
+        return false;
+    if (flipV && readback.find("vflip") == std::string::npos)
+        return false;
+    return true;
+}
 static bool ApplyAudioFilter() {
     if (!g_mpv.h) return false;
     std::string chain = AudioFilterChain(false);
@@ -21960,11 +22297,41 @@ static bool ApplyAudioFilter() {
                     "|" + std::to_string(sampleRate);
     std::string value =
         chain.empty() ? "" : "lavfi=[" + chain + "]";
+    // Round19 engine: an unchanged, readback-confirmed
+    // chain is not re-set (rebuilding the graph on every
+    // load/settings apply glitched the audio); a chain mpv
+    // dropped (empty readback) still re-applies.
+    if (AudioFilterSkipApply(
+            g_afAppliedValid, g_afAppliedValue, value,
+            AudioFilterReadbackOk(chain.empty(),
+                                  g_mpv.GetString("af")))) {
+        g_afFailNotedFor.clear();
+        return true;
+    }
+    long long nowMs = NowMs();
+    // A just-failed identical chain retries on the throttle
+    // (SyncTick), not on every settings apply.
+    if (value == g_afFailedValue &&
+        g_afRetryDueMs > nowMs)
+        return false;
     int r = g_mpv.SetPropRet("af", value);
     // mpv can accept the property yet drop the graph; an
     // empty readback for a non-empty chain is a failure too.
     bool ok = r >= 0 &&
-              (chain.empty() || !g_mpv.GetString("af").empty());
+              AudioFilterReadbackOk(chain.empty(),
+                                    g_mpv.GetString("af"));
+    if (ok) {
+        g_afAppliedValue = value;
+        g_afAppliedValid = true;
+        g_afFailedValue.clear();
+        g_afRetryDueMs = 0;
+    } else {
+        // Keep the previously confirmed value (mpv still
+        // holds that graph); schedule the throttled retry
+        // the old signature-first code never made.
+        g_afFailedValue = value;
+        g_afRetryDueMs = nowMs + 5000;
+    }
     bool hasFile;
     { std::lock_guard<std::mutex> lk(g_st.mu);
       hasFile = g_st.hasFile; }
@@ -22026,7 +22393,39 @@ static void ApplyMpvSettings() {
         std::string vf;
         if (g_set.flipH) vf += "hflip";
         if (g_set.flipV) vf += (vf.empty() ? "" : ",") + std::string("vflip");
-        g_mpv.SetProp("vf", vf);
+        // Round19 engine: skip an unchanged confirmed vf,
+        // and read back / surface a rejected flip instead
+        // of letting the menu claim it is on.
+        bool readbackOk = VideoFilterReadbackOk(
+            g_set.flipH, g_set.flipV, g_mpv.GetString("vf"));
+        if (!(g_vfAppliedValid && vf == g_vfAppliedValue &&
+              readbackOk)) {
+            int r = g_mpv.SetPropRet("vf", vf);
+            bool ok = r >= 0 &&
+                      VideoFilterReadbackOk(
+                          g_set.flipH, g_set.flipV,
+                          g_mpv.GetString("vf"));
+            if (ok) {
+                g_vfAppliedValue = vf;
+                g_vfAppliedValid = true;
+                g_vfFailNotedFor.clear();
+            } else {
+                bool hasFile;
+                { std::lock_guard<std::mutex> lk(g_st.mu);
+                  hasFile = g_st.hasFile; }
+                if (hasFile && g_vfFailNotedFor != vf) {
+                    g_vfFailNotedFor = vf;
+                    CaptionToggleLog(
+                        "mpv vf apply failed code=" +
+                        std::to_string(r) + " vf=" + vf);
+                    SetStatusNote(
+                        L"화면 뒤집기를 적용하지 못했습니다 "
+                        L"(이 영상의 형식에서는 사용할 수 "
+                        L"없습니다).",
+                        StatusGrade::Warning);
+                }
+            }
+        }
     }
     g_mpv.SetProp("deinterlace", g_set.deinterlace ? "yes" : "no");
     static const char* kTone[] = {"auto", "clip", "mobius", "hable",
@@ -23211,7 +23610,7 @@ static void SaveCurrentPosition() {
     if (g_mpv.GetFlag("eof-reached", false) ||
         (dur > 0 && pos >= dur - 1)) {
         ClearResumePos(file);
-        if (g_set.lastFile == file) {
+        if (SamePathIdentity(g_set.lastFile, file)) {
             g_set.lastPos = 0;
             g_set.lastDur = 0;
         }
@@ -23226,8 +23625,15 @@ static void SaveCurrentPosition() {
         int composition = MusicFromTrackComposition(g_tracks);
         bool resumeApplies =
             g_set.resumePos && !CurrentFileIsMusic(file);
-        if (resumeApplies &&
-            ResumePosStorable(pos, dur, seekState)) {
+        if (resumeApplies && pos <= 10 &&
+            !g_streamLoadKnown) {
+            // Round19: load not known yet -- this near-start
+            // reading may be the pre-seek transient; keep
+            // the trio truthful but do not clear the entry.
+            g_set.lastPos = pos;
+            g_set.lastDur = dur;
+        } else if (resumeApplies &&
+                   ResumePosStorable(pos, dur, seekState)) {
             g_set.lastPos = pos;
             g_set.lastDur = dur;
             StoreResumePos(file, pos, dur, seekState,
@@ -23359,13 +23765,17 @@ static void LoadFileAt(int index, bool bringToFront = true) {
     // recent) starts from the top, ignoring resume. Automatic
     // paths (EOF next, survivor, update/bookmark restore with
     // a pending position) keep their start position.
+    bool pendingApplies =
+        PendingStartAppliesTo(g_pendingStartPath, path);
     bool sameFileRestart = false;
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
         sameFileRestart = bringToFront && g_st.hasFile &&
-                          g_st.file == path &&
-                          g_pendingStartPos < 0 &&
-                          !g_pendingStartPaused;
+                          SamePathIdentity(g_st.file, path) &&
+                          !(pendingApplies &&
+                            g_pendingStartPos >= 0) &&
+                          !(pendingApplies &&
+                            g_pendingStartPaused);
     }
     if (!sameFileRestart)
         SaveCurrentPosition();  // 이어보기: old file position
@@ -23382,9 +23792,9 @@ static void LoadFileAt(int index, bool bringToFront = true) {
         sameFileRestart ? 0 : ResumeStartPos(path);  // 음악은 0
     if (sameFileRestart) ClearResumePos(path);
     bool pendingPosUsed = false;
-    if (g_pendingStartPos >= 0) {  // bookmark jump wins over resume
+    if (pendingApplies &&
+        g_pendingStartPos >= 0) {  // bookmark jump wins
         startPos = g_pendingStartPos;
-        g_pendingStartPos = -1;
         pendingPosUsed = true;
     }
     // Batch V2 item 5: record what the extension decided so
@@ -23402,11 +23812,19 @@ static void LoadFileAt(int index, bool bringToFront = true) {
     g_abA = g_abB = -1;  // A-B loop belongs to the old file
     ClearAbLoopNative();  // batch T1 item 3
     g_set.lastFile = path;
+    // Round19: the trio moves together -- the previous
+    // file's position/duration must not ride along under
+    // the new lastFile until the next periodic save.
+    g_set.lastPos = std::isfinite(startPos)
+                        ? std::clamp(startPos, 0.0, 10000000.0)
+                        : 0.0;
+    g_set.lastDur = 0;
     AddRecentFile(path);
     ScheduleSettingsSave();  // track change: debounced, no fsync
     {
         std::lock_guard<std::mutex> lk(g_st.mu);
-        bool samePath = g_st.hasFile && g_st.file == path;
+        bool samePath = g_st.hasFile &&
+                        SamePathIdentity(g_st.file, path);
         g_st.file = path;
         g_st.hasFile = true;
         g_st.chromePos = 0;
@@ -23459,8 +23877,12 @@ static void LoadFileAt(int index, bool bringToFront = true) {
     // off: never launch it for playback; mpv starts right away with
     // native sound. Captions on: launch now if needed (e.g. Chrome
     // died) and keep the handshake so captions start in sync.
-    bool startPaused = g_pendingStartPaused;
+    // Round19: a pending start bound to another file is
+    // superseded by this load, never carried past it.
+    bool startPaused = pendingApplies && g_pendingStartPaused;
+    g_pendingStartPos = -1;
     g_pendingStartPaused = false;
+    g_pendingStartPath.clear();
     g_userPausedIntent = startPaused;
     g_pausedStartPos = -1;
     bool chromeReady = g_set.captionOn && EnsureChromeForCaptions();
@@ -23636,6 +24058,7 @@ static bool ReloadCurrentStream() {
         return false;
     g_pendingStartPos = g_streamReconnectPos;
     g_pendingStartPaused = false;
+    g_pendingStartPath = g_playlist[g_playIndex];  // R19
     g_streamReloadInProgress = true;
     LoadFileAt(g_playIndex, false);
     g_streamReloadInProgress = false;
@@ -26293,6 +26716,10 @@ static void SeekTo(double pos, bool chromeSync, bool exact) {
     if (pos < 0) pos = 0;
     double dur = g_mpv.GetDouble("duration", 0);
     if (dur > 0 && pos > dur) pos = dur;
+    // Round19 clip: remember a deliberate seek to/past B
+    // (and forget it on any seek back inside the range).
+    g_abSeekBeyondB =
+        AbLoopValid(g_abA, g_abB) && pos >= g_abB;
     char b[64];
     snprintf(b, sizeof b, "%.3f", pos);
     // exact = land on the requested frame, not the nearest
@@ -26340,6 +26767,16 @@ static std::wstring ClockText(double sec) {
 }
 static void SetAbPoint(bool isB) {
     if (!HasFileState()) return;
+    // Round19 engine: A-B on an unseekable live stream can
+    // never loop; arming it only wedged the SyncTick poll
+    // (SeekBoth -> guarded SeekTo -> return, every tick).
+    if (LiveSeekPathBlocked(g_streamSeekableKnown,
+                            g_streamSeekable)) {
+        SetStatusNote(L"라이브 스트림에서는 구간 반복을 "
+                      L"할 수 없습니다",
+                      StatusGrade::Warning);
+        return;
+    }
     double pos = g_mpv.GetDouble("time-pos", 0);
     if (!isB) {
         g_abA = pos;
@@ -26373,9 +26810,23 @@ static void ClearAbLoop() {
 static std::wstring ActionKeyLabel(int action);  // fwd
 static void FrameStep(int dir) {
     if (!HasFileState()) return;
+    // Round19 engine: frame-step is a seek; on an
+    // unseekable live stream it cannot land, so do not
+    // pause, claim success, or resync-seek Chrome.
+    if (LiveSeekPathBlocked(g_streamSeekableKnown,
+                            g_streamSeekable)) {
+        SetStatusNote(L"라이브 스트림에서는 프레임 이동을 "
+                      L"할 수 없습니다",
+                      StatusGrade::Warning);
+        return;
+    }
     CancelStreamReconnect();  // batch T2 item 1: pause intent
     CancelPendingStart(false);  // batch E A2
     g_userPausedIntent = true;
+    // Round19 engine: like SeekTo, stepping supersedes the
+    // handled-EOF state and the paused-start position.
+    g_eofHandled = false;
+    g_pausedStartPos = -1;
     // Batch O: stepping frames while the seek bar is held must
     // also flip the scrub-release intent to paused.
     g_seekScrubWasPaused = ScrubReleasePausedAfterFrameStep(
@@ -26420,6 +26871,15 @@ static std::vector<Chapter> GetChapters() {
 static void GoChapter(int index) {
     auto chs = GetChapters();
     if (index < 0 || index >= (int)chs.size()) return;
+    // Round19 engine: do not claim the chapter jump on an
+    // unseekable live stream where SeekTo is a no-op.
+    if (LiveSeekPathBlocked(g_streamSeekableKnown,
+                            g_streamSeekable)) {
+        SetStatusNote(L"라이브 스트림에서는 챕터 이동을 "
+                      L"할 수 없습니다",
+                      StatusGrade::Warning);
+        return;
+    }
     SeekTo(chs[index].time + 0.01);
     SetStatusNote(L"챕터: " + chs[index].title + L" (" +
                   ClockText(chs[index].time) + L")");
@@ -26449,18 +26909,19 @@ static void AddBookmark() {
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
     if (file.empty() || !HasFileState()) return;
     double pos = g_mpv.GetDouble("time-pos", 0);
+    if (!std::isfinite(pos) || pos < 0) pos = 0;  // round19
     auto& v = g_set.bookmarks;
     v.erase(std::remove_if(v.begin(), v.end(), [&](const ResumeEntry& e) {
-                return e.path == file && std::fabs(e.pos - pos) < 1.0;
+                return SamePathIdentity(e.path, file) &&
+                       std::fabs(e.pos - pos) < 1.0;
             }), v.end());
     v.insert(v.begin(), ResumeEntry{file, pos, 0});
     if (v.size() > 30) v.resize(30);
     SaveSettings();
     SetStatusNote(L"북마크 추가: " + DisplayNameOf(file) + L" " + ClockText(pos));
 }
-static void GoBookmark(int index) {
-    if (index < 0 || index >= (int)g_set.bookmarks.size()) return;
-    ResumeEntry b = g_set.bookmarks[index];
+static void GoBookmarkEntry(const ResumeEntry& bIn) {
+    ResumeEntry b = bIn;
     std::wstring file;
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
     // Batch I B2: URL / remote-UNC bookmarks are playable
@@ -26470,13 +26931,19 @@ static void GoBookmark(int index) {
         SetStatusNote(L"북마크 파일이 없습니다: " + b.path, StatusGrade::Error);
         return;
     }
-    if (file == b.path && HasFileState()) {
+    if (SamePathIdentity(file, b.path) && HasFileState()) {
         SeekTo(b.pos);
     } else {
         g_pendingStartPos = b.pos;
+        g_pendingStartPath = b.path;  // round19: bound
+        g_pendingStartPaused = false;
         LoadFiles({b.path});
     }
     SetStatusNote(L"북마크 이동: " + BaseName(b.path) + L" " + ClockText(b.pos));
+}
+static void GoBookmark(int index) {
+    if (index < 0 || index >= (int)g_set.bookmarks.size()) return;
+    GoBookmarkEntry(g_set.bookmarks[index]);
 }
 static void DeleteCurrentFileBookmarks() {
     std::wstring file;
@@ -26484,7 +26951,10 @@ static void DeleteCurrentFileBookmarks() {
     auto& v = g_set.bookmarks;
     size_t before = v.size();
     v.erase(std::remove_if(v.begin(), v.end(),
-                           [&](const ResumeEntry& e) { return e.path == file; }),
+                           [&](const ResumeEntry& e) {
+                               return SamePathIdentity(e.path,
+                                                       file);
+                           }),
             v.end());
     SaveSettings();
     SetStatusNote(L"현재 파일 북마크 " +
@@ -26504,7 +26974,21 @@ static void SubSeekLine(int dir) {
         SetStatusNote(L"자막이 켜져 있을 때만 대사 이동이 됩니다 (CC 버튼)", StatusGrade::Warning);
         return;
     }
+    // Round19 engine: sub-seek is a seek; guard it like
+    // SeekTo instead of claiming the line jump and
+    // resync-seeking Chrome on an unseekable live stream.
+    if (LiveSeekPathBlocked(g_streamSeekableKnown,
+                            g_streamSeekable)) {
+        SetStatusNote(L"라이브 스트림에서는 대사 이동을 "
+                      L"할 수 없습니다",
+                      StatusGrade::Warning);
+        return;
+    }
     CancelPendingStart(true);  // batch E A2: keep playing intent
+    // Round19 engine: like SeekTo, a line jump supersedes
+    // the handled-EOF state and the paused-start position.
+    g_eofHandled = false;
+    g_pausedStartPos = -1;
     g_mpv.Cmd({"sub-seek", std::to_string(dir)});
     g_pendingChromeSyncMs = NowMs() + 400;
     SetStatusNote(dir > 0 ? L"다음 대사" : L"이전 대사");
@@ -26512,6 +26996,7 @@ static void SubSeekLine(int dir) {
 // Set the subtitle sync offset and apply it to mpv immediately
 // (sub-delay), before any file save. Used by Z/X, menus and the
 // subtitle editor sync buttons (v2.0.27).
+static void NotifySubEditDelayChanged();  // R19, below
 static int SetSubDelayMs(int ms) {
     g_set.subDelayMs =
         std::clamp(ms, -kSubDelayLimitMs, kSubDelayLimitMs);
@@ -26526,6 +27011,7 @@ static int SetSubDelayMs(int ms) {
         // primary sync change (incl. bake-reset to 0) must not
         // move the secondary subtitle.
     }
+    NotifySubEditDelayChanged();  // R19: editor follows live
     return g_set.subDelayMs;
 }
 static int SetSecondarySubDelayMs(int ms) {
@@ -31095,13 +31581,14 @@ static void ApplyPendingPlaybackRestore() {
 static void RestartPlaybackFromSnapshot(const PlaybackSnapshot& s) {
     g_pendingStartPos = s.pos;
     g_pendingStartPaused = s.paused;
+    g_pendingStartPath = s.path;  // round19: bound
     if (s.playIndex >= 0 && s.playIndex < (int)g_playlist.size() &&
-        g_playlist[s.playIndex] == s.path) {
+        SamePathIdentity(g_playlist[s.playIndex], s.path)) {
         LoadFileAt(s.playIndex, false);
     } else {
         int found = -1;
         for (int i = 0; i < (int)g_playlist.size(); i++)
-            if (g_playlist[i] == s.path) {
+            if (SamePathIdentity(g_playlist[i], s.path)) {
                 found = i;
                 break;
             }
@@ -31118,6 +31605,7 @@ static void RestartPlaybackFromSnapshot(const PlaybackSnapshot& s) {
             ResetStreamStateForNewLoad();  // batch T2
             g_pendingStartPos = -1;
             g_pendingStartPaused = false;
+            g_pendingStartPath.clear();  // round19
             g_pendingRestoreActive = false;  // caller re-sets it
             g_pendingChromeSyncMs = 0;
             CancelSeekDragForLoad();  // batch N
@@ -31132,8 +31620,9 @@ static void RestartPlaybackFromSnapshot(const PlaybackSnapshot& s) {
             g_playIndex = -1;
             {
                 std::lock_guard<std::mutex> lk(g_st.mu);
-                bool samePath =
-                    g_st.hasFile && g_st.file == s.path;
+                bool samePath = g_st.hasFile &&
+                                SamePathIdentity(g_st.file,
+                                                 s.path);
                 g_st.file = s.path;
                 g_st.hasFile = true;
                 g_st.chromePos = 0;
@@ -32100,7 +32589,9 @@ static void DrainMpvEvents() {
             if (g_mpv.error_string)
                 NoteStreamErrorText(
                     g_mpv.error_string(ev.error));
-            if (g_pendingSubApply && g_mpvLoadStarted) {
+            if (MpvLoadFailureApplies(
+                    g_pendingSubApply, g_mpvLoadStarted,
+                    ev.entryId, g_mpvLoadEntryId)) {
                 // This load failed: fail now, do not wait
                 // out the (possibly 30s remote) deadline.
                 g_mpvLoadFailed = true;
@@ -32264,8 +32755,11 @@ static void SyncTick() {
     if (g_pendingSubApply) {
         RefreshTracks();
         bool known = !g_tracks.empty() || g_mpv.GetDouble("duration", 0) > 0;
-        if (known) g_consecutivePlayFailures = 0;  // batch L C2
-        if (known && !g_streamLoadKnown) {
+        // Round19 engine: metadata plus an end-file error
+        // is a failed load, not a successful one.
+        bool loadOk = known && !g_mpvLoadFailed;
+        if (loadOk) g_consecutivePlayFailures = 0;  // batch L C2
+        if (loadOk && !g_streamLoadKnown) {
             // Batch T2 item 1: load completed. Capture the
             // facts a later drop decision reads.
             g_streamLoadKnown = true;
@@ -32293,8 +32787,17 @@ static void SyncTick() {
                 now, g_pendingSubMs, g_loadDeadlineMs, activity,
                 g_loadPathRemote);  // batch S2 item 5: cached
         }
-        if (known || g_mpvLoadFailed || now > g_loadDeadlineMs) {
-            if (!known && g_streamReconnectTries > 0) {
+        PendingLoadAction loadAction = PendingLoadDecide(
+            known, g_mpvLoadFailed, now > g_loadDeadlineMs,
+            g_streamReconnectTries);
+        if (loadAction != PendingLoadAction::Wait) {
+            if (loadAction ==
+                PendingLoadAction::ReconnectFailure) {
+                // Round19 engine: the handshake must not
+                // complete against the dead stream during
+                // the reconnect backoff.
+                CancelPendingStart(false);
+                BroadcastCmd("{\"cmd\":\"pause\"}");
                 // Batch T2 item 1: a reconnect try failed
                 // to load. Back off and try again instead
                 // of auto-advancing away from the stream;
@@ -32317,7 +32820,8 @@ static void SyncTick() {
                 }
                 return;
             }
-            if (!known) {
+            if (loadAction ==
+                PendingLoadAction::UnplayableFailure) {
                 // Batch L C2: unplayable file auto-advances,
                 // with a consecutive-failure cap so a folder
                 // of broken files does not spin forever.
@@ -32339,6 +32843,7 @@ static void SyncTick() {
                     // Batch M: skipping an unplayable file keeps
                     // the user's pause intent instead of starting
                     // the next file playing.
+                    g_pendingStartPath.clear();  // round19
                     g_pendingStartPaused = g_userPausedIntent;
                     LoadFileAt(next, false);
                     return;
@@ -32356,6 +32861,12 @@ static void SyncTick() {
                         // reason when one was classified.
                         StreamErrorSuffix(),
                     StatusGrade::Error);
+                // Round19 engine: terminal failure cancels
+                // the handshake and holds Chrome paused
+                // instead of completing against a dead file.
+                CancelPendingStart(false);
+                g_mpv.SetProp("pause", "yes");
+                BroadcastCmd("{\"cmd\":\"pause\"}");
             }
             // Batch V2 item 5: the load is known and the
             // track list was just refreshed; correct the
@@ -32365,7 +32876,7 @@ static void SyncTick() {
             // since load wins and cancels the correction.
             if (g_resumeCorrectionPending) {
                 g_resumeCorrectionPending = false;
-                if (known &&
+                if (loadOk &&
                     g_resumeCorrectionFileGen == g_fileGen &&
                     !g_pendingRestoreActive &&
                     g_lastSeekMs <=
@@ -32392,7 +32903,7 @@ static void SyncTick() {
             if (g_pendingRestoreActive)
                 ApplyPendingPlaybackRestore();
             else if (SubtitlePendingSurvives(
-                         !g_pendingExternalSubs.empty(), known,
+                         !g_pendingExternalSubs.empty(), loadOk,
                          false)) {
                 // Batch S2 item 4: terminal load failure --
                 // keep the queued subtitle pending (it was
@@ -32405,11 +32916,11 @@ static void SyncTick() {
                         L" (다음 영상을 열면 바로 적용됩니다)",
                     StatusGrade::Warning);
             } else
-                // known==true here is the one call allowed to
-                // consume the queued subtitle (see
-                // SubtitleApplyBlocked); known==false reaches
-                // here only with nothing pending.
-                ApplySubtitleSelection(known);
+                // loadOk==true here is the one call allowed
+                // to consume the queued subtitle (see
+                // SubtitleApplyBlocked); a failed load keeps
+                // it pending for the next video.
+                ApplySubtitleSelection(loadOk);
             g_pendingSubApply = false;
             g_mpvLoadFailed = false;  // batch P1: consumed
         }
@@ -32451,13 +32962,18 @@ static void SyncTick() {
     // channel-count/samplerate are known (load / audio-track
     // switch), so pan/EQ match the stream actually playing.
     if (!g_pendingSubApply &&
-        (g_set.eqPreset != 0 || g_set.channelMix != 0)) {
+        (g_set.eqPreset != 0 || g_set.channelMix != 0 ||
+         g_afRetryDueMs > 0)) {
         int ch = (int)g_mpv.GetDouble(
             "audio-params/channel-count", 0);
         int sr = (int)g_mpv.GetDouble(
             "audio-params/samplerate", 0);
+        // Round19 engine: also retry a failed graph once
+        // its throttle expires (incl. a failed clear when
+        // EQ/channel were just turned off).
         if (AudioFilterNeedsReapply(g_afSignature, ch, sr,
-                                    AudioFilterChain(false)))
+                                    AudioFilterChain(false)) ||
+            AudioFilterRetryDue(g_afRetryDueMs, now))
             ApplyAudioFilter();
     }
     // Batch K D6: once the selected audio track is known,
@@ -32634,6 +33150,15 @@ static void SyncTick() {
     // covers stop + play and tag-save restore.
     if (AbLoopValid(g_abA, g_abB) && !mpvPaused)
         ApplyAbLoopNative();
+    // Round19 clip: retry a native clear that failed (mpv
+    // may still hold the old loop after the range was
+    // cleared or the file changed).
+    if (!AbLoopValid(g_abA, g_abB) && g_abAppliedA != -1)
+        ClearAbLoopNative();
+    // Playback re-entered the range: the seek-past-B
+    // suppression ends and the loop owns B again.
+    if (AbLoopValid(g_abA, g_abB) && mpvPos < g_abB)
+        g_abSeekBeyondB = false;
     {
         bool nativeActive = AbLoopValid(g_abA, g_abB) &&
                             g_abAppliedA == g_abA &&
@@ -32641,7 +33166,8 @@ static void SyncTick() {
         AbPollAction abAct = AbPollDecide(
             g_abA, g_abB, mpvPos, g_abPrevMpvPos, mpvPaused,
             nativeActive, now, g_lastSeekMs, chromePosEx,
-            connected, g_rate, ChromePosFor(mpvPos));
+            connected, g_rate, ChromePosFor(mpvPos),
+            g_abSeekBeyondB);
         g_abPrevMpvPos = mpvPos;
         if (abAct == AbPollAction::SeekBoth) {
             SeekTo(g_abA);
@@ -32654,7 +33180,12 @@ static void SyncTick() {
     // new position has settled.
     if (g_pendingChromeSyncMs && now >= g_pendingChromeSyncMs) {
         g_pendingChromeSyncMs = 0;
-        BroadcastChromeSeek(mpvPos);  // batch V1 item 6
+        // Round19 engine: a resync seek must not reload
+        // the Chrome caption stream on an unseekable live
+        // stream (audio-delay repeat scheduled this too).
+        if (!LiveSeekPathBlocked(g_streamSeekableKnown,
+                                 g_streamSeekable))
+            BroadcastChromeSeek(mpvPos);  // batch V1 item 6
     }
     if (g_pendingStart) {
         // Batch Q1: tracks now known and there is no audio
@@ -32689,8 +33220,8 @@ static void SyncTick() {
             g_pendingChromeStartPos.load() >= 0
                 ? g_pendingChromeStartPos.load()
                 : mpvPos);
-        double chromeAdvance =
-            chromePosEx - std::min(0.0, intendedChromeStart);
+        double chromeAdvance = ChromeAdvanceForHandshake(
+            chromePosEx, intendedChromeStart);
         bool chromePlaying = ChromeHandshakeDone(
             connected, chromePaused, chromeLoaded,
             chromeEnded, reportMs, g_pendingStartMs, reportGen,
@@ -32747,7 +33278,8 @@ static void SyncTick() {
     if (AbEofShouldLoop(g_abA, g_abB,
                         g_mpv.GetFlag("eof-reached", false),
                         g_userPausedIntent,
-                        g_pendingStart.load())) {
+                        g_pendingStart.load(),
+                        g_abSeekBeyondB)) {
         SeekTo(g_abA);
         g_mpv.SetProp("pause", "no");
         BroadcastChromePlay(ChromePosFor(g_abA), false);
@@ -32764,6 +33296,13 @@ static void SyncTick() {
         g_mpv.GetFlag("eof-reached", false) &&
         !EofShouldAdvance(g_userPausedIntent, g_pendingStart.load())) {
         g_eofHandled = true;
+        // Round19: finished is finished, paused or not.
+        std::wstring file;
+        { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
+        ClearResumePos(file);
+        g_set.lastPos = 0;
+        g_set.lastDur = 0;
+        SaveSettings();
         BroadcastCmd("{\"cmd\":\"pause\"}");
         return;
     }
@@ -32775,14 +33314,29 @@ static void SyncTick() {
         { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
         ClearResumePos(file);  // finished: next open starts from the top
         g_set.lastPos = 0;
+        g_set.lastDur = 0;  // round19
         SaveSettings();
         int next = NextPlayIndex(false);  // batch L C5/C10
         if (next >= 0 && next != g_playIndex) {
             LoadFileAt(next, false);  // auto next: no focus steal
         } else if (next == g_playIndex) {
-            SeekTo(0);
-            g_mpv.SetProp("pause", "no");
-            BroadcastChromePlay(ChromePosFor(0), false);
+            // Round19 engine: repeat on an unseekable live
+            // stream rejoins it; seek-to-0 there is a no-op
+            // that stuck playback at EOF.
+            if (EofRepeatDecide(next, g_playIndex,
+                                g_streamSeekableKnown,
+                                g_streamSeekable,
+                                IsUrlPath(file)) ==
+                EofRepeatAction::ReloadStream) {
+                g_streamReconnectPos = 0;
+                g_streamDead = true;
+                if (!ManualStreamReloadIfDead())
+                    BroadcastCmd("{\"cmd\":\"pause\"}");
+            } else {
+                SeekTo(0);
+                g_mpv.SetProp("pause", "no");
+                BroadcastChromePlay(ChromePosFor(0), false);
+            }
         } else {
             BroadcastCmd("{\"cmd\":\"pause\"}");
         }
@@ -33069,6 +33623,11 @@ static bool g_menuOpen = false;
 // menu was open -- the modal menu loop still runs timers,
 // so EOF auto-advance can swap the file underneath it).
 static int g_menuFileGen = -1;
+// Round19: recent/bookmark rows as shown (see above).
+static std::vector<std::wstring> g_menuRecentSnapshot;
+static bool g_menuRecentSnapshotValid = false;
+static std::vector<ResumeEntry> g_menuBookmarkSnapshot;
+static bool g_menuBookmarkSnapshotValid = false;
 static bool g_settingsOpen = false;
 static HWND g_settingsWnd = nullptr;  // batch Q3: defined here
                                       // so ApplyTheme can
@@ -35351,8 +35910,9 @@ static bool IsAllowedSubTag(const std::string& rawTag) {
         if (name == t) return true;
     return false;
 }
-static std::string StripSubTags(std::string s,
-                                bool assFormat = false) {
+static std::string StripSubTags(
+    std::string s, bool assFormat = false,
+    bool doubleEncodedEntities = true) {
     size_t lastGt = s.rfind('>');
     size_t lastBrace = s.rfind('}');
     std::string clean;
@@ -35437,10 +35997,11 @@ static std::string StripSubTags(std::string s,
         }
         if (c == '&') {
             size_t consumed = 0;
-            if (entity(i, "&amp;lt;", '<', consumed) ||
-                entity(i, "&amp;gt;", '>', consumed) ||
-                entity(i, "&amp;quot;", '"', consumed) ||
-                entity(i, "&amp;#39;", '\'', consumed) ||
+            if ((doubleEncodedEntities &&
+                 (entity(i, "&amp;lt;", '<', consumed) ||
+                  entity(i, "&amp;gt;", '>', consumed) ||
+                  entity(i, "&amp;quot;", '"', consumed) ||
+                  entity(i, "&amp;#39;", '\'', consumed))) ||
                 entity(i, "&nbsp;", ' ', consumed) ||
                 entity(i, "&amp;", '&', consumed) ||
                 entity(i, "&lt;", '<', consumed) ||
@@ -37091,7 +37652,9 @@ static const wchar_t* CliUsageText() {
 static bool ApplyCueEdit(std::vector<SubCue>& cues, size_t index,
                          const std::string& text) {
     if (index >= cues.size()) return false;
-    std::string clean = StripSubTags(text);
+    // R19: editor text decodes entities once (see
+    // EscapeCueTextForEdit), never the source double-decode.
+    std::string clean = StripSubTags(text, false, false);
     if (clean.empty()) return false;
     cues[index].text = clean;
     return true;
@@ -45411,14 +45974,25 @@ static bool PickSaveSubtitlePath(HWND owner,
 // failure the baked-delay reset is held back too: resetting the
 // player delay for a subtitle that never landed would silently
 // change the sync of whatever is still showing.
-static bool ApplySavedSubtitle(const std::wstring& path, bool delayBaked) {
+// R19: player delay left after removing the baked part;
+// a change made while the save dialog was up survives.
+// Pure; selftested.
+static long long BakedDelayResidualMs(long long currentMs,
+                                      long long bakedMs) {
+    return std::clamp(currentMs - bakedMs,
+                      -(long long)kSubDelayLimitMs,
+                      (long long)kSubDelayLimitMs);
+}
+static bool ApplySavedSubtitle(const std::wstring& path,
+                               long long bakedDelayMs) {
     g_set.ccOn = true;
     SaveSettings();
     if (!AddExternalSubtitleChecked(path, true)) {
         if (g_main) RefreshUi();
         return false;
     }
-    if (delayBaked && g_set.subDelayMs != 0) g_set.subDelayMs = 0;
+    g_set.subDelayMs = (int)BakedDelayResidualMs(
+        g_set.subDelayMs, bakedDelayMs);
     SaveSettings();
     ApplyMpvSettings();
     g_externalSubAdded = true;
@@ -45484,11 +46058,12 @@ static void TellSubtitleSaved(HWND owner, const std::wstring& path,
         SetStatusNote(L"수정된 자막을 저장하고 적용했습니다: " + path +
                       L" (자막 " + std::to_wstring(cueCount) + L"줄)" +
                       (delayMs != 0
-                           ? L" · 지연 적용, 플레이어 지연 0초로 복귀"
+                           ? L" · 지연 적용, 플레이어 지연에서 차감"
                            : L""));
     } else if (applyState == 1) {
         SetStatusNote(
-            L"수정된 자막을 저장했습니다 (재생 파일이 바뀌어 현재 "
+            L"수정된 자막을 저장했습니다 (재생 파일/자막 트랙이 "
+            L"바뀌어 현재 "
             L"영상에는 적용하지 않았고, 플레이어 지연도 그대로입니다): " +
             path + L" (자막 " + std::to_wstring(cueCount) + L"줄)", StatusGrade::Warning);
     } else {
@@ -45569,7 +46144,7 @@ static void CompleteSubSaveLoad(
                               res->mediaPath, res->langHint,
                               res->format, delayMs, savedPath))
         return;
-    bool applied = ApplySavedSubtitle(savedPath, delayMs != 0);
+    bool applied = ApplySavedSubtitle(savedPath, delayMs);
     TellSubtitleSaved(g_main, savedPath, delayMs, res->cues.size(),
                       applied ? 0 : 2);
 }
@@ -45671,7 +46246,7 @@ struct CueEditOutcome {
 static CueEditOutcome EvaluateCueEdit(const std::string& oldText,
                                       const std::string& rawText) {
     CueEditOutcome o;
-    o.normalized = StripSubTags(rawText);
+    o.normalized = StripSubTags(rawText, false, false);
     o.emptyRejected = o.normalized.empty();
     o.changed = !o.emptyRejected && o.normalized != oldText;
     // Stripped = normalization changed more than line-ending
@@ -45691,6 +46266,76 @@ static CueEditOutcome EvaluateCueEdit(const std::string& oldText,
         i = gt;
     }
     return o;
+}
+// R19: edit-box form of a cue. Allowed-tag-looking literal
+// text and entity-looking literal text are escaped so that
+// editor normalization (single entity decode) reproduces
+// the cue exactly; an untouched cue is then neither dirty
+// nor stripped on commit. Pure; selftested.
+static std::string EscapeCueTextForEdit(
+    const std::string& text) {
+    static const char* kEntities[] = {
+        "&amp;lt;", "&amp;gt;", "&amp;quot;", "&amp;#39;",
+        "&nbsp;",   "&amp;",    "&lt;",       "&gt;",
+        "&quot;",   "&#39;"};
+    auto entityLenAt = [&](size_t at) -> size_t {
+        for (const char* e : kEntities) {
+            size_t n = strlen(e);
+            if (text.compare(at, n, e) == 0) return n;
+        }
+        return 0;
+    };
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '&') {
+            size_t n = entityLenAt(i);
+            if (n) {
+                out += "&amp;";
+                out.append(text, i + 1, n - 1);
+                i += n;
+                continue;
+            }
+        }
+        if (text[i] == '<') {
+            size_t gt = std::string::npos;
+            char quote = 0;
+            for (size_t k = i + 1; k < text.size(); k++) {
+                if (quote) {
+                    if (text[k] == quote) quote = 0;
+                } else if (text[k] == '"' || text[k] == '\'') {
+                    quote = text[k];
+                } else if (text[k] == '>') {
+                    gt = k;
+                    break;
+                } else if (text[k] == '<' || text[k] == '\n') {
+                    break;
+                }
+            }
+            if (gt != std::string::npos &&
+                IsAllowedSubTag(
+                    text.substr(i + 1, gt - i - 1))) {
+                out += "&lt;";
+                for (size_t k = i + 1; k < gt;) {
+                    size_t n = text[k] == '&'
+                                   ? entityLenAt(k)
+                                   : 0;
+                    if (n && k + n <= gt) {
+                        out += "&amp;";
+                        out.append(text, k + 1, n - 1);
+                        k += n;
+                    } else {
+                        out += text[k++];
+                    }
+                }
+                out += "&gt;";
+                i = gt + 1;
+                continue;
+            }
+        }
+        out += text[i++];
+    }
+    return out;
 }
 static SubEditUi* g_subEditUi = nullptr;
 static std::shared_ptr<SubEditUi> g_subEditUiPtr;
@@ -45943,14 +46588,16 @@ static bool SubEditHasUncommittedEdit(SubEditUi* ui) {
     int len = GetWindowTextLengthW(ui->edit);
     std::vector<wchar_t> buf((size_t)len + 1, L'\0');
     GetWindowTextW(ui->edit, buf.data(), len + 1);
-    std::string text = StripSubTags(WideToUtf8(buf.data()));
+    std::string text =
+        StripSubTags(WideToUtf8(buf.data()), false, false);
     return !text.empty() && text != ui->cues[ui->current].text;
 }
 static void SubEditLoadCurrent(SubEditUi* ui, int index) {
     ui->current = index;
     if (ui->edit && index >= 0 && index < (int)ui->cues.size()) {
         // Batch L B24: multiline EDIT needs CRLF to show breaks.
-        std::wstring text = Utf8ToWide(ui->cues[index].text);
+        std::wstring text = Utf8ToWide(
+            EscapeCueTextForEdit(ui->cues[index].text));
         std::wstring crlf;
         for (wchar_t c : text) {
             if (c == L'\n') crlf += L"\r\n";
@@ -45965,7 +46612,8 @@ static void SubEditSetStatus(SubEditUi* ui, const std::wstring& text,
     SetStatusNote(text, grade);
 }
 // Refresh the sync value label + bake checkbox after a sync change.
-static void SubEditUpdateSyncUi(SubEditUi* ui) {
+static void SubEditUpdateSyncUi(SubEditUi* ui,
+                                bool checkSource = true) {
     int ms = g_set.subDelayMs;
     wchar_t value[128];
     if (ms == 0)
@@ -45987,16 +46635,33 @@ static void SubEditUpdateSyncUi(SubEditUi* ui) {
     }
     // Batch R2 item 2: sync/align buttons disabled while
     // the editor holds a different source than playback.
+    // R19: delay-only refresh skips the track re-read;
+    // the enable state cannot change with the delay.
+    if (!checkSource) return;
     bool current = SubEditIsCurrentSource(ui);
     for (HWND b : ui->syncBtns)
         if (b) EnableWindow(b, current);
     if (ui->alignBtn) EnableWindow(ui->alignBtn, current);
 }
+// R19: a sync change made outside the editor (Z/X, menu)
+// refreshes its label/checkbox/list times immediately.
+static void NotifySubEditDelayChanged() {
+    if (!g_subEditUi || !g_subEditUi->dlg ||
+        !IsWindow(g_subEditUi->dlg))
+        return;
+    SubEditRefreshVisibleLabels(g_subEditUi);
+    SubEditUpdateSyncUi(g_subEditUi, false);
+}
 // Apply a new sync offset to the playing video right away (mpv
 // sub-delay via SetSubDelayMs), refresh list times + labels.
 static void SubEditApplySync(SubEditUi* ui, int newMs,
                              const std::wstring& how) {
-    if (ui->loading) return;  // batch E A7
+    if (ui->loading) {  // batch E A7 + R19 status
+        SubEditSetStatus(ui, L"자막 불러오는 중입니다. 끝나면 "
+                             L"싱크를 조절할 수 있습니다.",
+                         StatusGrade::Warning);
+        return;
+    }
     if (!SubEditIsCurrentSource(ui)) {  // batch R2 item 2
         SubEditSetStatus(ui, kSubEditStaleSourceText,
                          StatusGrade::Warning);
@@ -46035,6 +46700,12 @@ static void SubEditSeekToCue(SubEditUi* ui, int index) {
 // Align button: the selected cue should appear at the video's
 // current position, so delay = currentPos - cueStart.
 static void SubEditAlignToCurrent(SubEditUi* ui) {
+    if (ui->loading) {  // R19: not "select a cue"
+        SubEditSetStatus(ui, L"자막 불러오는 중입니다. 끝나면 "
+                             L"싱크를 맞출 수 있습니다.",
+                         StatusGrade::Warning);
+        return;
+    }
     int index = ui->current;
     if (index < 0 || index >= (int)ui->cues.size()) {
         SubEditSetStatus(ui, L"먼저 맞출 자막 줄을 선택하세요",
@@ -46170,6 +46841,8 @@ static void StartSubEditLoad(
     ui->fileGen = fileGen;
     ui->sourceId = src.identity;
     ui->declinedSourceId.clear();
+    ui->declinedGen = -1;          // R19: per-source state
+    ui->delayCheckTouched = false; // R19: per-source state
     SubEditRefreshAllLabels(ui);
     if (ui->edit) SetWindowTextW(ui->edit, L"");
     SubEditSetStatus(ui, L"자막 불러오는 중… (창을 닫으면 취소됩니다)");
@@ -46255,19 +46928,32 @@ static void CompleteSubEditLoad(
         res->instanceId != ui->instanceId)
         return;  // stale / recycled HWND (batch E A7)
     ui->loading = false;
-    if (res->err == L"취소됨") return;
-    if (res->fileGen != g_fileGen) {
-        // File changed while loading: these cues belong to
-        // the old file. Keep the editor empty; reopening it
-        // reloads for the current file.
+    if (res->err == L"취소됨") {
+        // R19: never leave the loading status up.
+        SubEditSetStatus(
+            ui, L"자막 불러오기가 취소됐습니다. 편집기를 다시 "
+                L"열면 현재 자막을 불러옵니다.",
+            StatusGrade::Warning);
+        SubEditUpdateSyncUi(ui);
+        return;
+    }
+    if (!SubEditSourceCurrent(res->fileGen, g_fileGen,
+                              res->sourceId,
+                              CaptureSubCueSource().identity)) {
+        // File/track changed while loading: these cues belong
+        // to the old source. Keep the editor empty; reopening
+        // it reloads for the current source. (R19: fileGen
+        // alone missed a track switch on the same file, and
+        // discarded a replay of the identical source.)
         ui->cues.clear();
         ui->current = -1;
         ui->fileGen = res->fileGen;
         SubEditRefreshAllLabels(ui);
         if (ui->edit) SetWindowTextW(ui->edit, L"");
         SubEditSetStatus(
-            ui, L"재생 파일이 바뀌어 불러오기를 취소했습니다. "
-                L"편집기를 다시 열면 현재 파일 자막을 불러옵니다.",
+            ui, L"재생 파일/자막 트랙이 바뀌어 불러오기를 "
+                L"취소했습니다. 편집기를 다시 열면 현재 자막을 "
+                L"불러옵니다.",
             StatusGrade::Warning);
         SubEditUpdateSyncUi(ui);  // batch R2 items 2/10
         return;
@@ -46284,6 +46970,7 @@ static void CompleteSubEditLoad(
     ui->savedDelayMs = 0;
     ui->savedPath.clear();
     ui->declinedGen = -1;
+    ui->declinedSourceId.clear();
     ui->current = -1;
     if (ui->list) {
         SendMessageW(ui->list, LB_SETCURSEL, (WPARAM)-1, 0);
@@ -46403,6 +47090,12 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
             SubEditAlignToCurrent(ui);
             break;
         case ID_SUBEDIT_DELETE: {
+            if (ui->loading) {  // R19
+                SubEditSetStatus(
+                    ui, L"자막 불러오는 중입니다.",
+                    StatusGrade::Warning);
+                break;
+            }
             // Batch L B24: explicit cue deletion.
             int sel = ui->current;
             if (sel >= 0 && DeleteCue(ui->cues, (size_t)sel)) {
@@ -46427,6 +47120,12 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
             break;
         }
         case ID_SUBEDIT_APPLY: {
+            if (ui->loading) {  // R19
+                SubEditSetStatus(
+                    ui, L"자막 불러오는 중입니다.",
+                    StatusGrade::Warning);
+                break;
+            }
             CueEditOutcome o;
             bool changed = SubEditCommit(ui, &o);
             // Batch R2 item 11: say what normalization did.
@@ -46436,6 +47135,8 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
                         L"유지했습니다. 지우려면 줄 삭제를 "
                         L"사용하세요.",
                     StatusGrade::Warning);
+            else if (!changed)
+                SubEditSetStatus(ui, L"바뀐 내용이 없습니다");
             else if (o.literalTagKept)
                 SubEditSetStatus(
                     ui, L"<...> 중 태그로 인식되지 않은 것은 "
@@ -46449,9 +47150,8 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
                         L"내용입니다).");
             else
                 SubEditSetStatus(
-                    ui, changed
-                            ? L"자막 줄을 수정했습니다 (저장해야 파일에 반영됩니다)"
-                            : L"바뀐 내용이 없습니다");
+                    ui,
+                    L"자막 줄을 수정했습니다 (저장해야 파일에 반영됩니다)");
             break;
         }
         case ID_SUBEDIT_SAVE_SMI: SubEditSave(ui, "smi"); break;
@@ -46486,7 +47186,9 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
         // File changed while the editor was open: the save stands,
         // but applying the old file's subtitle to the new video
         // (and resetting its delay) must not happen (v2.0.57).
-        bool sameFile = ui && ui->fileGen == g_fileGen;
+        // R19: identity, not fileGen alone -- a track switch
+        // on the same file must not get the old cues applied.
+        bool sameFile = ui && SubEditIsCurrentSource(ui);
         std::wstring savedPath = saved ? ui->savedPath : L"";
         bool delayBaked = saved && ui->delayBaked;
         long long savedDelayMs = saved ? ui->savedDelayMs : 0;
@@ -46497,7 +47199,8 @@ static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT msg, WPARAM wp,
             g_subEditUiPtr.reset();
         }
         if (saved && sameFile) {
-            bool applied = ApplySavedSubtitle(savedPath, delayBaked);
+            bool applied = ApplySavedSubtitle(
+                savedPath, delayBaked ? savedDelayMs : 0);
             TellSubtitleSaved(g_main, savedPath, savedDelayMs, cueCount,
                               applied ? 0 : 2);
         } else if (saved) {
@@ -46520,11 +47223,13 @@ static void OpenSubtitleEditor(HWND owner) {
         // Batch L B4: same file but a different subtitle
         // track/source is a different cue set too.
         SubCueSource curSrc = CaptureSubCueSource();
-        bool sourceChanged =
-            g_subEditUi->fileGen != g_fileGen ||
-            (!curSrc.identity.empty() &&
-             !g_subEditUi->sourceId.empty() &&
-             curSrc.identity != g_subEditUi->sourceId);
+        // R19: identical identity (replayed same source) is
+        // not a change, matching SubEditIsCurrentSource.
+        bool sourceChanged = !SubEditSourceCurrent(
+            g_subEditUi->fileGen, g_fileGen,
+            g_subEditUi->sourceId, curSrc.identity);
+        if (!sourceChanged)
+            g_subEditUi->fileGen = g_fileGen;
         if (sourceChanged &&
             !DeclinedPairMatches(g_subEditUi->declinedGen,
                                  g_subEditUi->declinedSourceId,
@@ -47595,6 +48300,13 @@ static void StopPlayback() {
     g_pendingStart = false;
     g_pendingChromeStartPos = -1;
     g_pendingChromeSyncMs = 0;  // batch M: no resync after stop
+    // Round19: stop supersedes a pending start and the
+    // extension-vs-composition resume correction alike.
+    g_pendingStartPos = -1;
+    g_pendingStartPaused = false;
+    g_pendingStartPath.clear();
+    g_pausedStartPos = -1;
+    g_resumeCorrectionPending = false;
     CancelSeekDragForLoad();    // batch N: release must not seek/play
     g_userPausedIntent = true;
     g_captionRestartDueMs = 0;
@@ -47605,12 +48317,20 @@ static void StopPlayback() {
     ClearAbLoopNative();
     g_eofHandled = true;  // do not let the EOF handler advance the list
     g_mpv.SetProp("pause", "yes");
-    g_mpv.Cmd({"seek", "0", "absolute+exact"});
     BroadcastCmd("{\"cmd\":\"pause\"}");
-    BroadcastChromeSeek(0);  // batch V1 items 6/8
+    // Round19 engine: stop on an unseekable live stream
+    // pauses at the live edge; seeking mpv/Chrome to 0
+    // there only reloaded the caption stream at the wrong
+    // position (reconnect pos is already reset to live).
+    if (!LiveSeekPathBlocked(g_streamSeekableKnown,
+                             g_streamSeekable)) {
+        g_mpv.Cmd({"seek", "0", "absolute+exact"});
+        BroadcastChromeSeek(0);  // batch V1 items 6/8
+    }
     g_posPersistDueMs = 0;  // batch S3: never re-store
     ClearResumePos(file);
     g_set.lastPos = 0;
+    g_set.lastDur = 0;  // round19: trio moves together
     SaveSettings();
     SetStatusNote(L"정지");
 }
@@ -47634,8 +48354,28 @@ static std::wstring CaptureCandidateName(
     return stamp + L"_" + ms + L"_" +
            std::to_wstring(ordinal - 98) + L".png";
 }
+// Round19 capture: the media-folder fallback directory,
+// or "" when there is none worth trying: a URL has no local
+// folder, a bare file name has no folder (DirName would
+// give "." = cwd), and the Pictures folder itself must not
+// be retried as its own fallback. Pure; selftested.
+static std::wstring CaptureFallbackDir(
+    const std::wstring& file, const std::wstring& picturesDir) {
+    if (file.empty() || IsUrlPath(file)) return L"";
+    if (file.find_last_of(L"\\/") == std::wstring::npos)
+        return L"";
+    std::wstring dir = DirName(file);
+    if (dir.empty() || dir == L".") return L"";
+    if (!picturesDir.empty() && SameMediaPath(dir, picturesDir))
+        return L"";
+    return dir;
+}
 static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath,
-                                int mode = 0) {  // 0 자막 포함, 1 영상만 원본
+                                int mode = 0,  // 0 자막 포함, 1 영상만 원본
+                                bool* subtitleDropped = nullptr,
+                                bool* dirUnwritable = nullptr) {
+    if (subtitleDropped) *subtitleDropped = false;
+    if (dirUnwritable) *dirUnwritable = false;
     if (!HasFileNow() || !g_mpv.h) return false;
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -47665,8 +48405,12 @@ static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath,
         }
         DWORD err = GetLastError();
         if (err != ERROR_FILE_EXISTS &&
-            err != ERROR_ALREADY_EXISTS)
-            return false;  // unwritable dir: caller falls back
+            err != ERROR_ALREADY_EXISTS) {
+            // Unwritable dir: caller falls back, and can say
+            // so instead of blaming a missing video frame.
+            if (dirUnwritable) *dirUnwritable = true;
+            return false;
+        }
     }
     if (path.empty()) return false;
     auto tryShot = [&](const char* flags) {
@@ -47677,8 +48421,18 @@ static bool CaptureScreenshotTo(const std::wstring& dir, std::wstring& outPath,
                                     &fad) &&
                (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 0);
     };
-    bool ok = mode == 1 ? tryShot("video")
-                        : (tryShot("subtitles") || tryShot("video"));
+    bool ok = false;
+    if (mode == 1) {
+        ok = tryShot("video");
+    } else if (tryShot("subtitles")) {
+        ok = true;
+    } else if (tryShot("video")) {
+        // Round19 capture: saved WITHOUT the subtitles the
+        // user asked for; the caller must say so, not report
+        // a plain "자막 포함" success.
+        ok = true;
+        if (subtitleDropped) *subtitleDropped = true;
+    }
     if (ok) {
         outPath = path;
         g_lastCaptureDir = dir;
@@ -47700,22 +48454,50 @@ static void CaptureScreenshot(int mode = 0) {
     std::wstring file;
     { std::lock_guard<std::mutex> lk(g_st.mu); file = g_st.file; }
     std::wstring out;
-    if ((!dir.empty() && CaptureScreenshotTo(dir, out, mode)) ||
-        (!file.empty() && CaptureScreenshotTo(DirName(file), out, mode))) {
+    bool dropped = false, dirBad = false;
+    bool ok = !dir.empty() &&
+              CaptureScreenshotTo(dir, out, mode, &dropped,
+                                  &dirBad);
+    std::wstring fallback = CaptureFallbackDir(file, dir);
+    bool fbDropped = false, fbDirBad = false;
+    if (!ok && !fallback.empty() &&
+        CaptureScreenshotTo(fallback, out, mode, &fbDropped,
+                            &fbDirBad)) {
+        ok = true;
+        dropped = fbDropped;
+    }
+    if (ok) {
         std::wstring savedText =
             std::wstring(mode == 1
                              ? L"영상만 원본 크기 캡처 저장: "
-                             : L"화면 캡처 저장: ") +
+                             : dropped
+                                   ? L"화면 캡처 저장 (자막 포함에 "
+                                     L"실패해 영상만 저장됨): "
+                                   : L"화면 캡처 저장: ") +
             out;
         SetStatusNote(savedText);
         ShowSavedToast(savedText);  // batch Q4 item 9
+    } else if ((dir.empty() || dirBad) &&
+               (fallback.empty() || fbDirBad)) {
+        // Round19 capture: no folder could be written; that
+        // is not "no video frame".
+        SetStatusNote(
+            L"화면 캡처 실패 (캡처 폴더에 파일을 쓸 수 "
+            L"없습니다. 폴더 권한/디스크를 확인해주세요)",
+            StatusGrade::Error);
     } else {
         SetStatusNote(L"화면 캡처 실패 (저장할 영상 프레임이 없습니다)", StatusGrade::Error);
     }
 }
 static void OpenCaptureFolder() {
-    std::wstring dir = !g_lastCaptureDir.empty() ? g_lastCaptureDir
-                                                  : PicturesDir();
+    std::wstring dir = g_lastCaptureDir;
+    if (!dir.empty()) {
+        DWORD attrs = GetFileAttributesW(dir.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES ||
+            !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+            dir.clear();  // round19: stale folder, fall back
+    }
+    if (dir.empty()) dir = PicturesDir();
     // Batch H C11: local directory only, via explorer.exe.
     if (dir.empty() || !OpenDirInExplorer(g_main, dir))
         SetStatusNote(L"캡처 폴더를 열지 못했습니다: " + dir, StatusGrade::Error);
@@ -48068,6 +48850,8 @@ static HMENU BuildSubMenu() {
     return m;
 }
 static HMENU BuildRecentMenu() {
+    g_menuRecentSnapshot.clear();  // round19
+    g_menuRecentSnapshotValid = true;
     HMENU m = CreatePopupMenu();
     if (!g_set.recentOn) {
         AppendMenuW(m, MF_STRING | MF_GRAYED, 0,
@@ -48077,6 +48861,7 @@ static HMENU BuildRecentMenu() {
     } else {
         for (size_t i = 0; i < g_set.recent.size() &&
                            i < (size_t)kMenuRecentMax; i++) {
+            g_menuRecentSnapshot.push_back(g_set.recent[i]);
             bool exists = EntryPresentNoTouch(g_set.recent[i]);
             // Dir part only: query/fragment dropped so a
             // signed URL's token cannot leak through it.
@@ -48135,7 +48920,33 @@ std::atomic<bool> g_clipRunning{false};
 std::atomic<bool> g_clipCancel{false};
 // Clip outcome (batch C): cancel and timeout are different
 // results, and an existing output is never overwritten/deleted.
-enum class ClipResult { Ok, Failed, Cancelled, Timeout, Exists };
+// OkNoTonemap: saved, but the HDR tone-map retry dropped
+// to plain yuv420p; the completion note must say so.
+enum class ClipResult {
+    Ok, OkNoTonemap, Failed, Cancelled, Timeout, Exists
+};
+static bool ClipResultIsSuccess(ClipResult r) {
+    return r == ClipResult::Ok || r == ClipResult::OkNoTonemap;
+}
+// Gross-truncation check for the encoded clip (round19):
+// the old verification accepted any duration > 0, so a
+// 60s range truncated to a second -- or a -to failure
+// encoding the whole file -- was blessed as complete.
+// expected <= 0 = unknown (no duration to clamp against):
+// keep the old > 0 rule. The tolerance is deliberately
+// gross (container/VBR duration estimates differ), it
+// only rejects a clip that is plainly not the range.
+// Pure; selftested.
+static bool ClipDurationAcceptable(double expectedSec,
+                                   double actualSec) {
+    if (!(actualSec > 0) || !std::isfinite(actualSec))
+        return false;
+    if (!(expectedSec > 0) || !std::isfinite(expectedSec))
+        return true;
+    double tol = std::max(2.0, expectedSec * 0.1);
+    return actualSec >= expectedSec - tol &&
+           actualSec <= expectedSec + tol;
+}
 // "Duration: 00:00:02.04" from an ffmpeg listing -> seconds,
 // -1 when absent/unparseable. Pure; unit-checked in selftest.
 static double ClipListingDurationSec(const std::string& listing) {
@@ -48156,6 +48967,12 @@ struct ClipEncodeOptions {
     int audioFfIndex = -1;  // selected audio, -1 = unknown
     int audioChannels = 0;  // selected audio, 0 = unknown
     bool hdr = false;       // BT.2020 / PQ / HLG source
+    // Round19 clip: selected external audio file (second
+    // ffmpeg input); empty = audio comes from input 0.
+    std::wstring externalAudioPath;
+    int externalAudioFfIndex = -1;  // in its own file
+    // Expected clip length for verification; 0 = unknown.
+    double expectedDurationSec = 0;
 };
 // Audio bitrate by channel count (batch T1 item 6): the old
 // flat 192k starved 5.1/7.1. Unknown keeps the old 192k.
@@ -48194,10 +49011,19 @@ static std::wstring ClipMapArgs(const ClipEncodeOptions& o) {
         args += o.videoFfIndex >= 0
                     ? L" -map 0:" + std::to_wstring(o.videoFfIndex)
                     : L" -map 0:v:0";
-    if (o.hasAudio)
-        args += o.audioFfIndex >= 0
-                    ? L" -map 0:" + std::to_wstring(o.audioFfIndex)
-                    : L" -map 0:a:0";
+    if (o.hasAudio) {
+        if (!o.externalAudioPath.empty())
+            args += o.externalAudioFfIndex >= 0
+                        ? L" -map 1:" +
+                              std::to_wstring(
+                                  o.externalAudioFfIndex)
+                        : L" -map 1:a:0";
+        else
+            args += o.audioFfIndex >= 0
+                        ? L" -map 0:" +
+                              std::to_wstring(o.audioFfIndex)
+                        : L" -map 0:a:0";
+    }
     return args;
 }
 // Full clip ffmpeg command (batch T1 items 2/6). HDR is
@@ -48215,14 +49041,28 @@ static std::wstring BuildClipCommand(
     bool wantAudio = !o.tracksKnown || o.hasAudio;
     std::wstring cmd = QuoteArg(ffmpeg) +
         L" -hide_banner -loglevel error -nostdin -ss " + ab +
-        L" -to " + bb + L" -i " + QuoteArg(file) +
-        ClipMapArgs(o) + L" -sn -dn";
+        L" -to " + bb + L" -i " + QuoteArg(file);
+    if (!o.externalAudioPath.empty())
+        cmd += L" -ss " + std::wstring(ab) + L" -to " + bb +
+               L" -i " + QuoteArg(o.externalAudioPath);
+    // Round19 clip: never carry the source's metadata or
+    // chapters into a clip the user may share (location /
+    // device tags included).
+    cmd += ClipMapArgs(o) +
+           L" -sn -dn -map_metadata -1 -map_chapters -1";
     if (wantVideo) {
+        // Round19 clip: yuv420p/libx264 reject odd width or
+        // height; scale down to even instead of failing the
+        // whole encode on cropped/vertical sources.
         if (o.hdr)
             cmd += L" -vf " + QuoteArg(
                 L"zscale=t=linear:npl=100,format=gbrpf32le,"
                 L"zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
-                L"zscale=t=bt709:m=bt709:r=tv,format=yuv420p");
+                L"zscale=t=bt709:m=bt709:r=tv,format=yuv420p,"
+                L"scale=trunc(iw/2)*2:trunc(ih/2)*2");
+        else
+            cmd += L" -vf " + QuoteArg(
+                L"scale=trunc(iw/2)*2:trunc(ih/2)*2");
         cmd += L" -c:v libx264 -preset veryfast -crf 18"
                L" -pix_fmt yuv420p";
         if (o.hdr)
@@ -48251,8 +49091,9 @@ static bool ExportClipSync(const std::wstring& file, double a,
                                ClipEncodeOptions{}) {
     auto finish = [&](ClipResult r) {
         if (resultOut) *resultOut = r;
-        return r == ClipResult::Ok;
+        return ClipResultIsSuccess(r);
     };
+    bool hdrDropped = false;  // round19: disclose the retry
     if (FileExists(out)) return finish(ClipResult::Exists);
     if (FfmpegPath().empty()) return finish(ClipResult::Failed);
     // Encode to a unique temp file; the final name is claimed
@@ -48336,18 +49177,32 @@ static bool ExportClipSync(const std::wstring& file, double a,
     bool verified = finished && code == 0 && tmpSize > 0;
     if (verified) {
         std::string listing;
+        // Round19 clip: verification honors cancel too; it
+        // used to run up to 30s past a cancel press and then
+        // move the clip into place as "완료".
         RunFfmpeg(L"-hide_banner -i " + QuoteArg(tmp), 30000,
-                  &listing);
-        verified = ClipListingDurationSec(listing) > 0;
+                  &listing, cancel);
+        if (cancel && *cancel) {
+            tmpFile.Delete();
+            return finish(ClipResult::Cancelled);
+        }
+        verified = ClipDurationAcceptable(
+            effOpts.expectedDurationSec,
+            ClipListingDurationSec(listing));
     }
     if (!verified) {
         if (effOpts.hdr && attempt == 0 && finished &&
             code != 0 && NowMs() - attemptStartMs < 30000) {
             effOpts.hdr = false;  // retry plain yuv420p
+            hdrDropped = true;
             continue;
         }
         tmpFile.Delete();
         return finish(ClipResult::Failed);
+    }
+    if (cancel && *cancel) {
+        tmpFile.Delete();
+        return finish(ClipResult::Cancelled);
     }
     tmpFile.ReleaseHold();
     if (!MoveFileExW(tmp.c_str(), out.c_str(),
@@ -48358,8 +49213,29 @@ static bool ExportClipSync(const std::wstring& file, double a,
                                 : ClipResult::Failed);
     }
     tmpFile.Detach();
-    return finish(ClipResult::Ok);
+    return finish(hdrDropped ? ClipResult::OkNoTonemap
+                             : ClipResult::Ok);
     }  // encode attempt loop (HDR fallback above)
+}
+// Round19 clip: stem truncated so the output component
+// (stem + suffix, incl. the " (99)" candidate) and its
+// ".epclip-<32 hex>.tmp.mp4" temp sibling both stay within
+// the 255-char component limit. Pure; selftested.
+static std::wstring ClipStemForOutput(std::wstring stem,
+                                      size_t suffixLen) {
+    const size_t kMaxComponent = 210;  // +45 temp suffix
+    size_t room = suffixLen < kMaxComponent
+                      ? kMaxComponent - suffixLen
+                      : 1;
+    if (stem.size() > room) stem.resize(room);
+    if (!stem.empty() && stem.back() >= 0xD800 &&
+        stem.back() <= 0xDBFF)
+        stem.pop_back();  // never split a surrogate pair
+    while (!stem.empty() &&
+           (stem.back() == L'.' || stem.back() == L' '))
+        stem.pop_back();
+    if (stem.empty()) stem = L"clip";
+    return stem;
 }
 static std::wstring ClipOutputPath(const std::wstring& file, double a,
                                    double b) {
@@ -48370,8 +49246,13 @@ static std::wstring ClipOutputPath(const std::wstring& file, double a,
                  sec % 60);
         return std::wstring(buf);
     };
-    std::wstring base = DirName(file) + L"\\" + StemName(file) +
-                        L"_clip_" + stamp(a) + L"-" + stamp(b);
+    std::wstring suffix =
+        L"_clip_" + stamp(a) + L"-" + stamp(b);
+    std::wstring base =
+        DirName(file) + L"\\" +
+        ClipStemForOutput(StemName(file),
+                          suffix.size() + 9 /* " (99).mp4" */) +
+        suffix;
     std::wstring out = base + L".mp4";
     for (int i = 2; FileExists(out) && i < 100; i++)
         out = base + L" (" + std::to_wstring(i) + L").mp4";
@@ -48402,18 +49283,64 @@ static void StartClipSave() {
     // their channel count / HDR params) now, on the UI
     // thread, so the worker encodes what the user is hearing
     // and seeing instead of ffmpeg's default streams.
+    // Round19 clip: clamp to the known duration. A at/past
+    // the end can only encode nothing; B past the end made
+    // a clip shorter than its own file name claims.
+    double duration = g_mpv.GetDouble("duration", 0);
+    if (duration > 0 && std::isfinite(duration)) {
+        if (a >= duration - 0.05) {
+            SetStatusNote(
+                L"클립 저장: A 지점이 파일 끝이라 저장할 "
+                L"구간이 없습니다. A-B 구간을 다시 정해주세요.",
+                StatusGrade::Warning);
+            return;
+        }
+        if (b > duration) b = duration;
+    }
     ClipEncodeOptions clipOpts;
+    if (duration > 0 && std::isfinite(duration))
+        clipOpts.expectedDurationSec = b - a;
     RefreshTracks();
     clipOpts.tracksKnown = !g_tracks.empty();
     for (const Track& t : g_tracks) {
+        if (t.type == "audio" && t.selected && t.external) {
+            // Round19 clip: the audio the user is hearing is
+            // an external file; encode THAT (second input),
+            // not the first internal track / silence.
+            clipOpts.hasAudio = true;
+            clipOpts.externalAudioPath =
+                Utf8ToWide(t.externalFilename);
+            clipOpts.externalAudioFfIndex = t.ffIndex;
+            continue;
+        }
         if (t.external) continue;
         if (TrackIsRealVideo(t)) {
             clipOpts.hasVideo = true;
             if (t.selected) clipOpts.videoFfIndex = t.ffIndex;
         } else if (t.type == "audio") {
             clipOpts.hasAudio = true;
-            if (t.selected) clipOpts.audioFfIndex = t.ffIndex;
+            if (t.selected &&
+                clipOpts.externalAudioPath.empty())
+                clipOpts.audioFfIndex = t.ffIndex;
         }
+    }
+    if (!clipOpts.externalAudioPath.empty() &&
+        (IsUrlPath(clipOpts.externalAudioPath) ||
+         !FileExists(clipOpts.externalAudioPath))) {
+        SetStatusNote(
+            L"클립 저장 실패: 선택한 외부 오디오 파일을 찾을 "
+            L"수 없습니다: " +
+                clipOpts.externalAudioPath,
+            StatusGrade::Error);
+        return;
+    }
+    if (clipOpts.tracksKnown && !clipOpts.hasVideo &&
+        !clipOpts.hasAudio) {
+        SetStatusNote(
+            L"클립 저장: 영상/소리 트랙이 없는 파일이라 "
+            L"저장할 수 없습니다.",
+            StatusGrade::Warning);
+        return;
     }
     if (clipOpts.hasAudio)
         clipOpts.audioChannels = (int)g_mpv.GetDouble(
@@ -48433,7 +49360,10 @@ static void StartClipSave() {
     // Batch U1 item 5: register the media path this clip
     // reads; refuse while its tags are being saved.
     std::shared_ptr<PathRegistration> mediaReads;
-    if (!TryRegisterMediaReads({file}, mediaReads)) {
+    std::vector<std::wstring> readPaths{file};
+    if (!clipOpts.externalAudioPath.empty())
+        readPaths.push_back(clipOpts.externalAudioPath);
+    if (!TryRegisterMediaReads(readPaths, mediaReads)) {
         SetStatusNote(
             L"파일 정보를 저장하는 중이라 클립 저장을 시작할 수 "
             L"없습니다. 저장이 끝나면 다시 시도해주세요: " + file,
@@ -48481,6 +49411,13 @@ static void StartClipSave() {
         case ClipResult::Ok:
             // Batch Q4: full saved path, shown as a toast.
             text = L"클립 저장 완료: " + out;
+            break;
+        case ClipResult::OkNoTonemap:
+            // Round19 clip: saved without HDR tone mapping;
+            // colors may look washed out. Say so.
+            text = L"클립 저장 완료 (HDR 톤매핑 실패로 색이 "
+                   L"다를 수 있음): " +
+                   out;
             break;
         case ClipResult::Cancelled:
             text = L"클립 저장을 취소했습니다: " + BaseName(out);
@@ -48779,6 +49716,8 @@ static HMENU BuildAbMenu() {
     return m;
 }
 static HMENU BuildBookmarkMenu() {
+    g_menuBookmarkSnapshot.clear();  // round19
+    g_menuBookmarkSnapshotValid = true;
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (HasFileNow() ? 0 : MF_GRAYED),
                 ID_MENU_BOOKMARK_ADD,
@@ -48791,6 +49730,7 @@ static HMENU BuildBookmarkMenu() {
         for (size_t i = 0; i < g_set.bookmarks.size() &&
                            i < (size_t)kMenuBookmarkMax; i++) {
             const auto& bm = g_set.bookmarks[i];
+            g_menuBookmarkSnapshot.push_back(bm);  // R19
             std::wstring label = BaseName(bm.path) + L"  " + ClockText(bm.pos);
             bool present = EntryPresentNoTouch(bm.path);  // B2
             if (!present) label += L" (없음)";
@@ -48810,7 +49750,10 @@ static HMENU BuildPlayMenu() {
     HMENU m = CreatePopupMenu();
     bool hasFile = HasFileNow();
     UINT fileFlags = MF_STRING | (hasFile ? 0 : MF_GRAYED);
-    bool paused = !hasFile || g_mpv.GetFlag("pause", false);
+    bool paused = PlayMenuShowsPlay(
+        hasFile, g_mpv.GetFlag("pause", false),
+        g_pendingStart.load(), g_seekScrubHeld,
+        g_seekScrubWasPaused);
     AppendMenuW(m, fileFlags, ID_MENU_PLAY,
                 (std::wstring(paused ? L"재생\t" : L"일시정지\t") +
                  ActionKeyLabel(5))
@@ -49247,9 +50190,16 @@ static void HandleMenuCommand(int id, bool fromPlaylist = false) {
     }
     if (id >= ID_RECENT_BASE && id < ID_RECENT_BASE + kMenuRecentMax) {
         int idx = id - ID_RECENT_BASE;
-        if (idx < (int)g_set.recent.size() &&
-            EntryPresentNoTouch(g_set.recent[idx]))
-            LoadFiles({g_set.recent[idx]});
+        // Round19: the row the menu showed, not whatever
+        // shifted into that index while it was open.
+        const std::vector<std::wstring>& rows =
+            g_menuRecentSnapshotValid ? g_menuRecentSnapshot
+                                      : g_set.recent;
+        std::wstring pick =
+            idx < (int)rows.size() ? rows[idx] : L"";
+        g_menuRecentSnapshotValid = false;
+        if (!pick.empty() && EntryPresentNoTouch(pick))
+            LoadFiles({pick});
         return;
     }
     if (id >= ID_REPEAT_BASE && id < ID_REPEAT_BASE + 3) {
@@ -49378,7 +50328,14 @@ static void HandleMenuCommand(int id, bool fromPlaylist = false) {
         return;
     }
     if (id >= ID_BOOKMARK_BASE && id < ID_BOOKMARK_BASE + kMenuBookmarkMax) {
-        GoBookmark(id - ID_BOOKMARK_BASE);
+        int idx = id - ID_BOOKMARK_BASE;  // round19 snapshot
+        if (g_menuBookmarkSnapshotValid) {
+            g_menuBookmarkSnapshotValid = false;
+            if (idx < (int)g_menuBookmarkSnapshot.size())
+                GoBookmarkEntry(g_menuBookmarkSnapshot[idx]);
+        } else {
+            GoBookmark(idx);
+        }
         return;
     }
     if (id >= ID_SUBDELAY_BASE && id < ID_SUBDELAY_BASE + 7) {
@@ -51075,9 +52032,16 @@ static bool ParsePlaylistState(const std::string& data,
     // mark it so the original is backed up and the user told,
     // instead of the row vanishing on the next save.
     bool badRow = false;
+    // Round19: original file ordinal -> restored index.
+    int originalFileOrdinal = 0;
+    int mappedPlayIndex = -1;
     for (size_t i = 2; i < lines.size(); i++) {
         if (nodes.size() >= kMaxNodes) { badRow = true; break; }
         const std::wstring& line = lines[i];
+        bool fileRow = line.size() >= 2 && line[0] == L'F' &&
+                       line[1] == L' ';
+        int thisOrdinal =
+            fileRow ? originalFileOrdinal++ : -1;
         if (line.size() < 4 || line[1] != L' ') {
             badRow = true;
             continue;
@@ -51108,6 +52072,8 @@ static bool ParsePlaylistState(const std::string& data,
         if (n.path.empty()) { badRow = true; continue; }
         if (!n.isFolder) {
             n.fileIndex = (int)files.size();
+            if (thisOrdinal == playIndex)
+                mappedPlayIndex = n.fileIndex;  // round19
             files.push_back(n.path);
         }
         nodes.push_back(n);
@@ -51130,6 +52096,16 @@ static bool ParsePlaylistState(const std::string& data,
     if (piOutOfRange || playIndex < -1 ||
         playIndex >= (int)files.size())
         badRow = true;  // batch M3/P3: index outside the list
+    // Round19: remap over skipped rows; a dropped playing
+    // row restores as no playing row, never its neighbour.
+    if (playIndex >= 0) {
+        if (mappedPlayIndex >= 0) {
+            playIndex = mappedPlayIndex;
+        } else {
+            playIndex = -1;
+            badRow = true;
+        }
+    }
     if (badRow && corrupt) *corrupt = true;
     // Batch M3: EPPL1 + -1 with no rows is a valid EMPTY list
     // (목록 지우기 state), recognized as restored -- not damage
@@ -51514,8 +52490,10 @@ static void RemovePlaylistIndices(const std::vector<int>& indices) {
         // Batch L C6: intent decides, not the mpv pause flag
         // (handshake-paused with playing intent must start
         // the survivor playing).
-        if (removedPlaying && g_userPausedIntent)
+        if (removedPlaying && g_userPausedIntent) {
+            g_pendingStartPath.clear();  // round19
             g_pendingStartPaused = true;
+        }
         LoadFileAt(r.playNext, false);  // survivor; keep list focus
         RefreshPlaylistUi(r.selIndex);
     } else if (r.playNext == -2) {
@@ -60622,7 +61600,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.73", std::wstring(kAppVersion) == L"2.0.73",
+    all &= check("version is 2.0.74", std::wstring(kAppVersion) == L"2.0.74",
                  WideToUtf8(kAppVersion));
     // Batch B: HTTP head parsing, connection semaphore,
     // worker registry, UI snapshot, save debounce/fsync.
@@ -60964,17 +61942,19 @@ static int RunSelfTest(const std::wstring& file) {
                     std::fabs(g_set.volume - 0.5) < 0.001;
         }
         setOk = setOk && writeSettingsBytes(
-            "volume=nan\ndefaultRate=inf\nlastPos=nan\n"
-            "lastDur=-5\nskipSec=30x\nplaylistW=9999999999\n"
+            "volume=nan\ndefaultRate=inf\nlastPos=1e9\n"
+            "lastDur=20000000\nskipSec=30x\n"
+            "playlistW=9999999999\n"
             "pos1Path=D:\\tmp\\a.mkv\npos1Time=1e9\n");
         g_set = Settings();
         LoadSettings();
         setOk = setOk && std::fabs(g_set.volume - 0.8) < 0.001 &&
                 std::fabs(g_set.defaultRate - 1.0) < 0.001 &&
-                g_set.lastPos == 0 && g_set.lastDur == 0 &&
+                g_set.lastPos == 10000000.0 &&
+                g_set.lastDur == 10000000.0 &&
                 g_set.skipSec == 10 && g_set.playlistW == 0 &&
-                g_set.resume.size() == 1 &&
-                g_set.resume[0].pos == 10000000.0;
+                // Round19: no-duration resume entry dropped.
+                g_set.resume.empty();
         {
             // Batch U2 item 2: corrupt content moves to a
             // .corrupt-* backup (original bytes preserved
@@ -64084,11 +65064,17 @@ static int RunSelfTest(const std::wstring& file) {
                 SeekTo(10.0);
                 Sleep(700);
                 double fBefore = g_mpv.GetDouble("time-pos", 0);
+                // Round19 engine: stepping supersedes the
+                // handled-EOF state / paused-start position.
+                g_eofHandled = true;
+                g_pausedStartPos = fBefore;
                 FrameStep(1);
                 Sleep(700);
                 double fAfter = g_mpv.GetDouble("time-pos", 0);
                 bool frameOk = fAfter > fBefore && fAfter < fBefore + 1.0 &&
-                               g_mpv.GetFlag("pause", false);
+                               g_mpv.GetFlag("pause", false) &&
+                               !g_eofHandled &&
+                               g_pausedStartPos.load() < 0;
                 bool textOk =
                     HotkeyHelpText().find(L"Space") != std::wstring::npos &&
                     HotkeyHelpText().find(L"구간 반복") != std::wstring::npos &&
@@ -64486,6 +65472,34 @@ static int RunSelfTest(const std::wstring& file) {
         std::string ver = "{\"Browser\":\"Chrome/131.0\","
             "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:" +
             std::to_string(g_port) + "/devtools/browser/abc\"}";
+        // v2.0.74 regression: real CdpHttp output is HTTP
+        // framed; the body extractor must yield parseable
+        // JSON for identity/target checks, chunked included.
+        {
+            std::string framed =
+                "HTTP/1.1 200 OK\r\nContent-Length: " +
+                std::to_string(ver.size()) +
+                "\r\nContent-Type: application/json\r\n\r\n" +
+                ver + "TRAILING";
+            ok = ok && CdpHttpBody(framed) == ver &&
+                 CdpVersionIdentityOk(CdpHttpBody(framed),
+                                      g_port);
+            char hexbuf[32];
+            snprintf(hexbuf, sizeof(hexbuf), "%zx",
+                     ver.size());
+            std::string chunked =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: "
+                "chunked\r\n\r\n" +
+                std::string(hexbuf) + "\r\n" + ver +
+                "\r\n0\r\n\r\n";
+            ok = ok && CdpHttpBody(chunked) == ver &&
+                 CdpVersionIdentityOk(CdpHttpBody(chunked),
+                                      g_port) &&
+                 CdpHttpBody("no headers here").empty() &&
+                 CdpHttpBody(
+                     "HTTP/1.1 200 OK\r\n\r\nTarget activated") ==
+                     "Target activated";
+        }
         ok = ok && CdpVersionIdentityOk(ver, g_port) &&
              !CdpVersionIdentityOk(ver, g_port + 1) &&
              !CdpVersionIdentityOk(
@@ -70201,7 +71215,8 @@ static int RunSelfTest(const std::wstring& file) {
             "F 1 C:\\\\music\\\\b.mp3\n";
         ok &= ParsePlaylistState(state, false, nodes, files,
                                  playIndex) &&
-              files.size() == 2 && playIndex == 1 &&
+              // Round19: index 1 was the dropped jump row.
+              files.size() == 2 && playIndex == -1 &&
               nodes.size() == 3;
         // Truncated last line dropped.
         ok &= ParsePlaylistState(state + "F 1 C:\\\\music\\\\part",
@@ -71996,8 +73011,8 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                     L"a", L"b", L"a"};
                 DedupeRecentPaths(recent);
                 std::vector<ResumeEntry> resume = {
-                    {L"a", 10, 100}, {L"b", 5, 50},
-                    {L"a", 20, 100}};
+                    {L"a", 20, 100}, {L"b", 20, 50},
+                    {L"a", 30, 100}};
                 DedupeResumeEntries(resume, false);
                 std::vector<ResumeEntry> marks = {
                     {L"a", 10, 0}, {L"a", 10.5, 0},
@@ -72005,7 +73020,7 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                 DedupeResumeEntries(marks, true);
                 okM3 &= recent.size() == 2 &&
                         resume.size() == 2 &&
-                        resume[0].pos == 10 &&
+                        resume[0].pos == 20 &&
                         marks.size() == 2 &&
                         marks[1].pos == 30;
             }
@@ -75082,6 +76097,46 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                    e3.literalTagKept &&
                        e3.normalized == "<hello world> hi");
                 r2("cue-crlf-same", !e4.changed && !e4.stripped);
+                // R19: literal tag/entity text round-trips
+                // through the edit box untouched.
+                const std::string lit =
+                    "<b>hi</b> &lt;tag&gt; &amp; Tom & Jerry";
+                r2("cue-escape-roundtrip",
+                   StripSubTags(EscapeCueTextForEdit(lit),
+                                false, false) == lit &&
+                       StripSubTags(
+                           EscapeCueTextForEdit(
+                               "<hello world> &quot;x&quot;"),
+                           false, false) ==
+                           "<hello world> &quot;x&quot;" &&
+                       StripSubTags("&amp;lt;") == "<" &&
+                       StripSubTags("&amp;lt;", false,
+                                    false) == "&lt;");
+                r2("cue-escape-unchanged",
+                   !EvaluateCueEdit(
+                        "<b>hi</b>",
+                        EscapeCueTextForEdit("<b>hi</b>"))
+                        .changed &&
+                       !EvaluateCueEdit(
+                            "&lt;x&gt;",
+                            EscapeCueTextForEdit("&lt;x&gt;"))
+                            .changed);
+                // R19: track switch is a source change,
+                // replay of the identical source is not.
+                r2("src-track-change",
+                   !SubEditSourceCurrent(5, 5, L"m\x1f1",
+                                         L"m\x1f2") &&
+                       SubEditSourceCurrent(5, 6, L"m\x1f1",
+                                            L"m\x1f1"));
+                // R19: baked-delay residual keeps a change
+                // made while the save dialog was up.
+                r2("baked-residual",
+                   BakedDelayResidualMs(1500, 1500) == 0 &&
+                       BakedDelayResidualMs(2000, 1500) ==
+                           500 &&
+                       BakedDelayResidualMs(-500, 1500) ==
+                           -2000 &&
+                       BakedDelayResidualMs(0, 0) == 0);
             }
             // 13: attached pic is album art.
             r2("attached-pic",
@@ -76097,7 +77152,7 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                            std::wstring::npos &&
                        cmdAo.find(L"libx264") ==
                            std::wstring::npos &&
-                       cmdUn.find(L"-map") ==
+                       cmdUn.find(L"-map ") ==
                            std::wstring::npos &&
                        cmdUn.find(L"-b:a 192k") !=
                            std::wstring::npos &&
@@ -79313,9 +80368,9 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                                        false, false) &&
                // Untouched unchecked with our residue and
                // not the current default: clean it.
-               !AssocApplySkipUntouched(false, false, false,
+               AssocApplySkipUntouched(false, false, false,
                                         true, false) &&
-               !AssocApplySkipUntouched(false, false, false,
+               AssocApplySkipUntouched(false, false, false,
                                         false, true) &&
                // Toggled extensions never skip here.
                !AssocApplySkipUntouched(true, false, true,
@@ -79419,6 +80474,390 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                      w4Detail.empty()
                          ? std::string()
                          : "failed=" + w4Detail);
+    }
+    // Round19 engine units. No check below weakens an
+    // existing one.
+    {
+        bool okR19E = true;
+        std::string r19eDetail;
+        auto r19e = [&](const char* what, bool cond) {
+            if (!cond) {
+                okR19E = false;
+                if (!r19eDetail.empty()) r19eDetail += ",";
+                r19eDetail += what;
+            }
+        };
+        // 1: known metadata + end-file error is a failure.
+        r19e("pending-load",
+             PendingLoadDecide(true, false, false, 0) ==
+                     PendingLoadAction::Success &&
+                 PendingLoadDecide(true, true, false, 0) ==
+                     PendingLoadAction::UnplayableFailure &&
+                 PendingLoadDecide(true, true, false, 2) ==
+                     PendingLoadAction::ReconnectFailure &&
+                 PendingLoadDecide(false, true, false, 0) ==
+                     PendingLoadAction::UnplayableFailure &&
+                 PendingLoadDecide(false, false, true, 0) ==
+                     PendingLoadAction::UnplayableFailure &&
+                 PendingLoadDecide(false, false, false, 0) ==
+                     PendingLoadAction::Wait &&
+                 PendingLoadDecide(false, false, false, 3) ==
+                     PendingLoadAction::Wait);
+        // 2: handshake advance is relative to the start.
+        r19e("handshake-advance",
+             std::fabs(ChromeAdvanceForHandshake(100.1, 100.0) -
+                       0.1) < 1e-9 &&
+                 ChromeAdvanceForHandshake(100.0, 100.0) == 0 &&
+                 std::fabs(ChromeAdvanceForHandshake(0.1, 0.0) -
+                           0.1) < 1e-9 &&
+                 std::fabs(ChromeAdvanceForHandshake(-1.4, -1.5) -
+                           0.1) < 1e-9);
+        // 4: live seek paths blocked; EOF repeat rejoins.
+        r19e("live-seek",
+             LiveSeekPathBlocked(true, false) &&
+                 !LiveSeekPathBlocked(true, true) &&
+                 !LiveSeekPathBlocked(false, false) &&
+                 EofRepeatDecide(0, 0, true, false, true) ==
+                     EofRepeatAction::ReloadStream &&
+                 EofRepeatDecide(0, 0, true, true, true) ==
+                     EofRepeatAction::SeekStart &&
+                 EofRepeatDecide(0, 0, true, false, false) ==
+                     EofRepeatAction::SeekStart &&
+                 EofRepeatDecide(1, 0, true, false, true) ==
+                     EofRepeatAction::None &&
+                 EofRepeatDecide(-1, -1, true, false, true) ==
+                     EofRepeatAction::None);
+        // 5: af/vf confirmed-value skip + throttled retry.
+        r19e("filter-apply",
+             AudioFilterReadbackOk(true, "") &&
+                 !AudioFilterReadbackOk(true, "lavfi=[x]") &&
+                 AudioFilterReadbackOk(false, "lavfi=[x]") &&
+                 !AudioFilterReadbackOk(false, "") &&
+                 AudioFilterSkipApply(true, "lavfi=[x]",
+                                      "lavfi=[x]", true) &&
+                 !AudioFilterSkipApply(true, "lavfi=[x]",
+                                       "lavfi=[x]", false) &&
+                 !AudioFilterSkipApply(false, "", "", true) &&
+                 !AudioFilterRetryDue(0, 100000) &&
+                 !AudioFilterRetryDue(6000, 5999) &&
+                 AudioFilterRetryDue(6000, 6000) &&
+                 VideoFilterReadbackOk(false, false, "") &&
+                 !VideoFilterReadbackOk(false, false, "hflip") &&
+                 VideoFilterReadbackOk(true, false, "hflip") &&
+                 VideoFilterReadbackOk(true, true,
+                                       "hflip,vflip") &&
+                 !VideoFilterReadbackOk(true, true, "hflip"));
+        // 6: scrub release intent, both branches.
+        r19e("scrub-release",
+             ScrubReleaseIntent(true) &&
+                 !ScrubReleaseIntent(false));
+        // 7: play menu label follows intent, not raw pause.
+        r19e("play-menu",
+             PlayMenuShowsPlay(false, false, false, false,
+                               false) &&
+                 !PlayMenuShowsPlay(true, true, true, false,
+                                    false) &&
+                 PlayMenuShowsPlay(true, true, false, false,
+                                   false) &&
+                 !PlayMenuShowsPlay(true, true, false, true,
+                                    false) &&
+                 PlayMenuShowsPlay(true, false, false, true,
+                                   true));
+        // 8: app owns cursor hiding / media keys in mpv.
+        r19e("mpv-init-options",
+             g_mpv.GetString("cursor-autohide") == "no" &&
+                 !g_mpv.GetFlag("input-media-keys", true));
+        // 9: entry-id match fails the pending load.
+        r19e("end-file-entry",
+             MpvLoadFailureApplies(true, true, -1, -1) &&
+                 MpvLoadFailureApplies(true, false, 7, 7) &&
+                 !MpvLoadFailureApplies(true, false, 6, 7) &&
+                 !MpvLoadFailureApplies(true, false, -1, 7) &&
+                 !MpvLoadFailureApplies(false, true, 7, 7));
+        all &= check("round19 engine units", okR19E,
+                     r19eDetail.empty()
+                         ? std::string()
+                         : "failed=" + r19eDetail);
+    }
+    // Round19 (clip/capture/A-B) pure rules only.
+    {
+        bool okR19 = true;
+        std::string r19Detail;
+        auto r19 = [&](const char* what, bool cond) {
+            if (!cond) {
+                okR19 = false;
+                if (!r19Detail.empty()) r19Detail += ",";
+                r19Detail += what;
+            }
+        };
+        using A = AbPollAction;
+        // 1: seek past B is not yanked back, by the poll or
+        // at EOF; without the flag both still loop.
+        r19("ab-seek-beyond",
+            AbPollDecide(10, 20, 30.0, 15.0, false, false,
+                         100000, 0, 30.0, true, 1.0, 30.0,
+                         true) == A::None &&
+                AbPollDecide(10, 20, 30.0, 15.0, false,
+                             false, 100000, 0, 30.0, true,
+                             1.0, 30.0, false) ==
+                    A::SeekBoth &&
+                !AbEofShouldLoop(10, 20, true, false, false,
+                                 true) &&
+                AbEofShouldLoop(10, 20, true, false, false,
+                                false));
+        // 2: capture fallback dir (URL / bare name / same
+        // folder / real folder).
+        r19("capture-fallback-dir",
+            CaptureFallbackDir(L"https://example.com/v.mp4",
+                               L"C:\\Pics")
+                    .empty() &&
+                CaptureFallbackDir(L"movie.mp4", L"C:\\Pics")
+                    .empty() &&
+                CaptureFallbackDir(L"C:\\Pics\\movie.mp4",
+                                   L"c:\\pics")
+                    .empty() &&
+                CaptureFallbackDir(L"D:\\media\\movie.mp4",
+                                   L"C:\\Pics") ==
+                    L"D:\\media");
+        // 3: clip command even-scale, metadata/chapters
+        // strip, external-audio second input + map.
+        {
+            ClipEncodeOptions o;
+            o.tracksKnown = true;
+            o.hasVideo = true;
+            o.hasAudio = true;
+            o.videoFfIndex = 0;
+            o.audioFfIndex = 1;
+            std::wstring cmd = BuildClipCommand(
+                L"ffmpeg.exe", L"C:\\m.mkv", 1, 3,
+                L"C:\\o.mp4", o);
+            ClipEncodeOptions ext = o;
+            ext.externalAudioPath = L"C:\\ext.mka";
+            ext.externalAudioFfIndex = 2;
+            std::wstring cmdExt = BuildClipCommand(
+                L"ffmpeg.exe", L"C:\\m.mkv", 1, 3,
+                L"C:\\o.mp4", ext);
+            ClipEncodeOptions hdr = o;
+            hdr.hdr = true;
+            std::wstring cmdHdr = BuildClipCommand(
+                L"ffmpeg.exe", L"C:\\m.mkv", 1, 3,
+                L"C:\\o.mp4", hdr);
+            auto has = [](const std::wstring& c,
+                          const wchar_t* n) {
+                return c.find(n) != std::wstring::npos;
+            };
+            r19("clip-command",
+                has(cmd, L"scale=trunc(iw/2)*2:"
+                         L"trunc(ih/2)*2") &&
+                    has(cmd, L"-map_metadata -1") &&
+                    has(cmd, L"-map_chapters -1") &&
+                    has(cmdExt, L"-map 1:2") &&
+                    !has(cmdExt, L"-map 0:1") &&
+                    has(cmdExt, L"ext.mka") &&
+                    has(cmdHdr, L"tonemap=tonemap=hable") &&
+                    has(cmdHdr, L"scale=trunc(iw/2)*2"));
+        }
+        // 4: gross-truncation verification + result success.
+        r19("clip-duration",
+            ClipDurationAcceptable(60, 59.5) &&
+                ClipDurationAcceptable(60, 60.4) &&
+                !ClipDurationAcceptable(60, 1.0) &&
+                !ClipDurationAcceptable(60, 3600) &&
+                !ClipDurationAcceptable(60, 0) &&
+                !ClipDurationAcceptable(60, -1) &&
+                ClipDurationAcceptable(0, 3.0) &&
+                !ClipDurationAcceptable(0, 0) &&
+                ClipResultIsSuccess(ClipResult::Ok) &&
+                ClipResultIsSuccess(
+                    ClipResult::OkNoTonemap) &&
+                !ClipResultIsSuccess(ClipResult::Failed) &&
+                !ClipResultIsSuccess(
+                    ClipResult::Cancelled));
+        // 5: long-stem truncation keeps the component (and
+        // its temp sibling) within limits; trailing dots
+        // and a split surrogate never survive.
+        {
+            std::wstring stem(300, L'a');
+            std::wstring cut = ClipStemForOutput(stem, 30);
+            std::wstring dots =
+                ClipStemForOutput(std::wstring(50, L'.'), 30);
+            std::wstring pair = L"ab";
+            pair.push_back((wchar_t)0xD83D);  // high surrogate
+            pair += L"cd";
+            std::wstring pairCut =
+                ClipStemForOutput(pair, 207);
+            std::wstring longName = ClipOutputPath(
+                L"C:\\media\\" + stem + L".mkv", 0, 5);
+            r19("clip-stem",
+                cut.size() + 30 <= 210 &&
+                    dots == L"clip" &&
+                    pairCut == L"ab" &&
+                    BaseName(longName).size() <= 210);
+        }
+        all &= check("round19 clip/capture units", okR19,
+                     r19Detail.empty()
+                         ? std::string()
+                         : "failed=" + r19Detail);
+    }
+    // Round19 (recent / resume / session restore): pure
+    // rules plus menu-snapshot and playlist-parse checks.
+    // No check below weakens an existing one.
+    {
+        bool okR19 = true;
+        std::string r19Detail;
+        auto r19 = [&](const char* what, bool cond) {
+            if (!cond) {
+                okR19 = false;
+                if (!r19Detail.empty()) r19Detail += ",";
+                r19Detail += what;
+            }
+        };
+        r19("path-identity",
+            SamePathIdentity(L"C:\\a\\\\.\\b.mkv.",
+                             L"c:\\A\\b.mkv") &&
+                SamePathIdentity(L"\\\\.\\C:\\a\\b.mkv",
+                                 L"C:\\a\\b.mkv") &&
+                SamePathIdentity(L"C:\\dir.\\b.mkv",
+                                 L"C:\\dir\\b.mkv") &&
+                SamePathIdentity(
+                    L"\\\\.\\UNC\\srv\\share\\b.mkv",
+                    L"\\\\srv\\share\\b.mkv") &&
+                !SamePathIdentity(
+                    L"https://EXAMPLE.com/a.mp4",
+                    L"https://example.com/a.mp4"));
+        {
+            auto g1 = ParseSettingsGroup(
+                {{"recent1", "D:\\A.mp4"}}, "recent");
+            auto g2 = ParseSettingsGroup(
+                {{"recent1", "\\\\?\\d:\\a.mp4"}}, "recent");
+            auto b1 = ParseSettingsGroup(
+                {{"bookmark1Path", "D:\\a.mp4"},
+                 {"bookmark1Time", "42"}},
+                "bookmark");
+            auto b2 = ParseSettingsGroup(
+                {{"bookmark1Path", "d:\\A.mp4"},
+                 {"bookmark1Time", "42.000"}},
+                "bookmark");
+            r19("merge-id",
+                g1.size() == 1 && g2.size() == 1 &&
+                    g1[0].id == g2[0].id &&
+                    b1.size() == 1 && b2.size() == 1 &&
+                    b1[0].id == b2[0].id);
+        }
+        {
+            std::vector<ResumeEntry> v = {
+                {L"D:\\a.mp4", 5, 600},
+                {L"d:\\A.mp4", 100, 600},
+                {L"D:\\b.mp4", 100, 0}};
+            DedupeResumeEntries(v, false);
+            std::vector<ResumeEntry> bm = {
+                {L"D:\\a.mp4", 0, 0}};
+            DedupeResumeEntries(bm, true);
+            r19("resume-usable-dedupe",
+                v.size() == 1 && v[0].pos == 100 &&
+                    bm.size() == 1 &&
+                    ResumeEntryUsable(100, 600) &&
+                    !ResumeEntryUsable(10, 600) &&
+                    !ResumeEntryUsable(590, 600));
+        }
+        {
+            bool keepOn = g_set.resumePos;
+            auto keepResume = g_set.resume;
+            g_set.resumePos = true;
+            g_set.resume = {{L"D:\\tmp\\r19.mkv", 100, 600}};
+            StoreResumePos(L"D:\\tmp\\r19.mkv", 5, 600);
+            bool cleared = g_set.resume.empty();
+            StoreResumePos(L"D:\\tmp\\r19.mkv", 100, 600);
+            r19("store-near-start",
+                cleared && g_set.resume.size() == 1);
+            g_set.resumePos = keepOn;
+            g_set.resume = keepResume;
+        }
+        r19("pending-path",
+            PendingStartAppliesTo(L"", L"D:\\a.mp4") &&
+                PendingStartAppliesTo(L"d:\\A.mp4",
+                                      L"D:\\a.mp4") &&
+                !PendingStartAppliesTo(L"D:\\b.mp4",
+                                       L"D:\\a.mp4"));
+        r19("update-restore",
+            UpdateResumeRestorePos(595, 600, 1) == 595 &&
+                UpdateResumeRestorePos(600, 600, 1) == 599 &&
+                UpdateResumeRestorePos(120, 0, 1) == 0 &&
+                UpdateResumeRestorePos(120, 600, 0) == 0 &&
+                UpdateResumeRestorePos(120, -1, -1) == 120 &&
+                UpdateCapturePaused(true, false, true) &&
+                !UpdateCapturePaused(false, true, true) &&
+                UpdateCapturePaused(false, true, false) &&
+                UpdateCaptureDur(false, 0, -1) == -1 &&
+                UpdateCaptureDur(true, 0, -1) == 0 &&
+                UpdateCaptureDur(false, 0, 0) == 0 &&
+                UpdateCaptureDur(false, 600, 1) == 600);
+        r19("crash-notice-due",
+            CrashNoticeDue(true, false, false, false,
+                           L"D:\\a.mp4") &&
+                !CrashNoticeDue(true, false, true, false,
+                                L"D:\\a.mp4") &&
+                !CrashNoticeDue(true, false, false, true,
+                                L"D:\\a.mp4") &&
+                !CrashNoticeDue(true, true, false, false,
+                                L"D:\\a.mp4") &&
+                !CrashNoticeDue(false, false, false, false,
+                                L"D:\\a.mp4"));
+        {
+            bool keepRecentOn = g_set.recentOn;
+            auto keepRecent = g_set.recent;
+            auto keepBookmarks = g_set.bookmarks;
+            g_set.recentOn = true;
+            g_set.recent = {L"D:\\a.mp4", L"D:\\b.mp4"};
+            g_set.bookmarks = {{L"D:\\a.mp4", 42, 0}};
+            HMENU rm = BuildRecentMenu();
+            HMENU bm = BuildBookmarkMenu();
+            if (rm) DestroyMenu(rm);
+            if (bm) DestroyMenu(bm);
+            // Lists shift under the open menu (EOF advance).
+            g_set.recent = {L"D:\\c.mp4", L"D:\\a.mp4",
+                            L"D:\\b.mp4"};
+            g_set.bookmarks = {{L"D:\\c.mp4", 1, 0},
+                               {L"D:\\a.mp4", 42, 0}};
+            r19("menu-snapshot",
+                g_menuRecentSnapshotValid &&
+                    g_menuRecentSnapshot.size() == 2 &&
+                    g_menuRecentSnapshot[0] == L"D:\\a.mp4" &&
+                    g_menuBookmarkSnapshotValid &&
+                    g_menuBookmarkSnapshot.size() == 1 &&
+                    g_menuBookmarkSnapshot[0].pos == 42);
+            g_set.recentOn = keepRecentOn;
+            g_set.recent = keepRecent;
+            g_set.bookmarks = keepBookmarks;
+            g_menuRecentSnapshot.clear();
+            g_menuRecentSnapshotValid = false;
+            g_menuBookmarkSnapshot.clear();
+            g_menuBookmarkSnapshotValid = false;
+        }
+        {
+            std::vector<PlNode> nodes;
+            std::vector<std::wstring> files;
+            int pi = -1;
+            bool corrupt = false;
+            bool parsed = ParsePlaylistState(
+                "EPPL1\n2\nF 0 C:\\\\a.mp4\n"
+                "F 9 C:\\\\bad.mp4\nF 0 C:\\\\b.mp4\n",
+                false, nodes, files, pi, &corrupt);
+            bool remapped = parsed && pi == 1 &&
+                            files.size() == 2 && corrupt;
+            parsed = ParsePlaylistState(
+                "EPPL1\n1\nF 0 C:\\\\a.mp4\n"
+                "F 9 C:\\\\bad.mp4\nF 0 C:\\\\b.mp4\n",
+                false, nodes, files, pi, &corrupt);
+            r19("playlist-index-remap",
+                remapped && parsed && pi == -1 &&
+                    files.size() == 2);
+        }
+        all &= check("round19 recent/resume/session units",
+                     okR19,
+                     r19Detail.empty()
+                         ? std::string()
+                         : "failed=" + r19Detail);
     }
     // Batch B: every registered worker joins at shutdown.
         bool joined = DestroyRestoreOverlay();
@@ -80535,19 +81974,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     // 조용히 무시하고 평소 시작 방식으로 간다.
     UpdateResume updResume;
     bool hasUpdResume = ConsumeUpdateResume(updResume);
+    std::wstring crashLastFile = g_set.lastFile;  // R19
+    bool sessionResumed = false;                  // R19
     if (!files.empty()) {
         LoadFiles(files);
     } else if (hasUpdResume &&
-               (IsUrlPath(updResume.file) || FileExists(updResume.file))) {
+               EntryPresentNoTouch(updResume.file)) {
+        sessionResumed = true;  // round19
         int at = -1;
         if (restoredList) {
             if (updResume.playIndex >= 0 &&
                 updResume.playIndex < (int)g_playlist.size() &&
-                g_playlist[updResume.playIndex] == updResume.file)
+                SamePathIdentity(
+                    g_playlist[updResume.playIndex],
+                    updResume.file))
                 at = updResume.playIndex;
             else
                 for (size_t i = 0; i < g_playlist.size(); i++)
-                    if (g_playlist[i] == updResume.file) {
+                    if (SamePathIdentity(g_playlist[i],
+                                         updResume.file)) {
                         at = (int)i;
                         break;
                     }
@@ -80558,6 +82003,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
             updResume.pos, updResume.dur,
             updResume.seekableState);
         g_pendingStartPaused = updResume.paused;
+        g_pendingStartPath = updResume.file;  // round19
         if (at >= 0) {
             LoadFileAt(at);  // 목록 안에서 재생: 목록 상태 유지
         } else if (restoredList) {
@@ -80573,16 +82019,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
             LoadFiles({updResume.file});
         }
     } else if (g_set.startMode == 1 && !g_set.lastFile.empty() &&
-               // Batch G A5: a URL last file resumes too (it
-               // has no local existence to check).
-               (IsUrlPath(g_set.lastFile) ||
-                FileExists(g_set.lastFile))) {
+               // Batch G A5: a URL last file resumes too;
+               // round19: remote-UNC counts present without
+               // touching the host at launch.
+               EntryPresentNoTouch(g_set.lastFile)) {
+        sessionResumed = true;  // round19
         // 마지막 파일 이어보기: play it inside the restored list
         // when it is there, so the saved order is kept.
         int at = -1;
         if (restoredList)
             for (size_t i = 0; i < g_playlist.size(); i++)
-                if (g_playlist[i] == g_set.lastFile) {
+                if (SamePathIdentity(g_playlist[i],
+                                     g_set.lastFile)) {
                     at = (int)i;
                     break;
                 }
@@ -80606,23 +82054,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int showCmd) {
     StartUpdateLoop();  // honours updateAuto inside
     SetFocus(hwnd);
     RefreshUi();
-    if (g_prevCrash && files.empty() && g_set.startMode != 1 &&
-        !g_set.lastFile.empty() &&
-        (IsUrlPath(g_set.lastFile) || FileExists(g_set.lastFile))) {
+    if (CrashNoticeDue(g_prevCrash, !files.empty(),
+                       sessionResumed, HasFileNow(),
+                       crashLastFile) &&
+        EntryPresentNoTouch(crashLastFile)) {
         // Batch T4 item 4: only promise the recent-files menu
         // when it actually lists the file.
         if (CrashNoticeUsesRecent(g_set.recentOn, g_set.recent,
-                                  g_set.lastFile))
+                                  crashLastFile))
             SetStatusNote(
                 L"이전 실행이 비정상 종료됐습니다. 우클릭 > 열기 > "
                 L"최근 파일에서 이어볼 수 있습니다: " +
-                    DisplayNameOf(g_set.lastFile),
+                    DisplayNameOf(crashLastFile),
                 StatusGrade::Warning);
         else
             SetStatusNote(
                 L"이전 실행이 비정상 종료됐습니다. 파일 열기로 "
                 L"직접 열어주세요: " +
-                    DisplayNameOf(g_set.lastFile),
+                    DisplayNameOf(crashLastFile),
                 StatusGrade::Warning);
     }
 

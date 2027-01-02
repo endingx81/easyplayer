@@ -2948,3 +2948,21 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   (2개만, staging 입력, -Register opt-in 유지), programs
   EasyPlayer만 수동 배포(카드 v2.0.73, versions.json, 구버전
   삭제, 라이브 200·크기·해시 확인). 설치는 사용자 몫.
+
+### v2.0.74 (2027-01-03) — 크롬 자막/설정 창/파일 연결 긴급 수정 + 라운드19
+- 실수: v2.0.73에서 CdpHttp가 HTTP 응답 전체(헤더 포함)를
+  JSON 파서에 넘기고 Host 헤더에 포트가 없어 CDP 신원 검증이
+  항상 실패 → 쿠키 주입 불가로 크롬 자막 안 뜸, 자막 설정
+  창도 안 열림. selftest는 헤더 없는 합성 JSON만 검사해 놓침.
+  방지: CdpHttp는 본문만 반환(Content-Length/chunked 처리),
+  Host에 포트 포함, 실제 HTTP 프레이밍 selftest 추가.
+  검증: 토글 시 page session injected 로그, 설정 창 열림,
+  탭 닫으면 Chrome 종료 실측.
+- 파일 연결: 미변경 확장자 잔재 청소가 외부에서 만든
+  UserChoice를 지울 수 있어 untouched는 무조건 skip으로 변경.
+  적용·재진입 유지 실측 후 원래 상태 복원.
+- 라운드19 31건+ 수정: 재생 엔진 9, 자막 편집기 6(높음 1),
+  클립·캡처 9, 최근 파일·이어보기·세션 13.
+- 검증: 빌드 0/0, selftest 209 PASS. dist Setup.exe
+  126,255,543 / Setup.zip 124,788,249 (staging, uninstall.exe
+  제외 주의 — 섞이면 크기 2배). programs 수동 배포.
