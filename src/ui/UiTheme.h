@@ -57,24 +57,95 @@ namespace UiTheme
     {
         // One brush per color, created once and kept for the
         // process lifetime (a handful of GDI objects, same
-        // pattern as a class brush).
+        // pattern as a class brush). UI thread only. The theme
+        // uses well under 64 colors; past that, returning a
+        // fresh brush would leak one GDI object per paint
+        // (callers never delete), so fall back to the stock
+        // DC brush -- BrushForDc sets its color on the DC.
         struct Entry { COLORREF color; HBRUSH brush; };
-        static Entry entries[16] = {};
+        static Entry entries[64] = {};
         static int count = 0;
         for (int i = 0; i < count; ++i)
         {
             if (entries[i].color == color) return entries[i].brush;
         }
+        if (count >= 64)
+            return (HBRUSH)GetStockObject(DC_BRUSH);
         HBRUSH brush = CreateSolidBrush(color);
-        if (count < 16)
-        {
-            entries[count++] = { color, brush };
-        }
+        if (!brush)
+            return (HBRUSH)GetStockObject(WHITE_BRUSH);
+        entries[count++] = { color, brush };
+        return brush;
+    }
+
+    // BrushFor with the DC at hand: when the cache is full the
+    // stock DC brush carries the color via SetDCBrushColor.
+    inline HBRUSH BrushForDc(HDC dc, COLORREF color)
+    {
+        HBRUSH brush = BrushFor(color);
+        if (brush == (HBRUSH)GetStockObject(DC_BRUSH) && dc)
+            SetDCBrushColor(dc, color);
         return brush;
     }
 
     inline HBRUSH WhiteBrush()     { return BrushFor(kBackground); }
     inline HBRUSH LightGrayBrush() { return BrushFor(kLightGray); }
+
+    // Batch W4 item 7: paint metrics follow the window's
+    // EFFECTIVE layout DPI (real DPI x accessibility text
+    // scale, possibly shrunk to fit the work area), not
+    // GetDpiForWindow alone -- with text scale or a fit
+    // shrink the two differ and fixed-pixel metrics (combo
+    // padding/arrow, checkbox box, group caption offsets,
+    // scrollbar thumb inset) drifted from the layout.
+    // ApplyDialogTheme / SetEffectiveDpiTree store it as a
+    // per-control prop; paint falls back to the real DPI.
+    inline const wchar_t* EffectiveDpiProp()
+    {
+        return L"EasyPlayerUiEffectiveDpi";
+    }
+    inline int ScaleMetric(int value, int dpi)
+    {
+        if (dpi <= 0) dpi = 96;
+        int scaled = MulDiv(value, dpi, 96);
+        if (value > 0 && scaled < 1) scaled = 1;
+        if (value < 0 && scaled > -1) scaled = -1;
+        return scaled;
+    }
+    inline int PaintDpi(HWND hWnd)
+    {
+        if (hWnd)
+        {
+            INT_PTR stored = reinterpret_cast<INT_PTR>(
+                GetPropW(hWnd, EffectiveDpiProp()));
+            if (stored > 0) return static_cast<int>(stored);
+            UINT real = GetDpiForWindow(hWnd);
+            if (real) return static_cast<int>(real);
+        }
+        return 96;
+    }
+    inline void SetEffectiveDpi(HWND hWnd, int dpi)
+    {
+        if (hWnd && dpi > 0)
+            SetPropW(hWnd, EffectiveDpiProp(),
+                     reinterpret_cast<HANDLE>(
+                         static_cast<INT_PTR>(dpi)));
+    }
+    inline BOOL CALLBACK SetEffectiveDpiProc(HWND hChild,
+                                             LPARAM lParam)
+    {
+        SetEffectiveDpi(hChild, static_cast<int>(lParam));
+        InvalidateRect(hChild, nullptr, FALSE);
+        return TRUE;
+    }
+    inline void SetEffectiveDpiTree(HWND hDlg, int dpi)
+    {
+        if (!hDlg || dpi <= 0) return;
+        SetEffectiveDpi(hDlg, dpi);
+        EnumChildWindows(hDlg, SetEffectiveDpiProc,
+                         static_cast<LPARAM>(dpi));
+        InvalidateRect(hDlg, nullptr, FALSE);
+    }
 
     inline bool ClassIs(HWND hWnd, const wchar_t* name)
     {
@@ -115,12 +186,12 @@ namespace UiTheme
 
     inline void FillColor(HDC dc, const RECT& rc, COLORREF color)
     {
-        FillRect(dc, &rc, BrushFor(color));
+        if (dc) FillRect(dc, &rc, BrushForDc(dc, color));
     }
 
     inline void FrameColor(HDC dc, const RECT& rc, COLORREF color)
     {
-        FrameRect(dc, &rc, BrushFor(color));
+        if (dc) FrameRect(dc, &rc, BrushForDc(dc, color));
     }
 
     // Rounded rectangle fill + border (GDI; the corners are a
@@ -136,12 +207,25 @@ namespace UiTheme
         if (radius * 2 > w) radius = w / 2;
         HBRUSH hFill = CreateSolidBrush(fill);
         HPEN hPen = CreatePen(PS_SOLID, 1, border);
+        if (!hFill || !hPen)
+        {
+            // GDI object creation failed (handle pressure):
+            // square fill + frame with cached brushes instead
+            // of painting with whatever was selected before.
+            FillColor(dc, rc, fill);
+            FrameColor(dc, rc, border);
+            if (hFill) DeleteObject(hFill);
+            if (hPen) DeleteObject(hPen);
+            return;
+        }
         HGDIOBJ oldBrush = SelectObject(dc, hFill);
         HGDIOBJ oldPen = SelectObject(dc, hPen);
         ::RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom,
                     radius * 2, radius * 2);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
+        if (oldBrush && oldBrush != HGDI_ERROR)
+            SelectObject(dc, oldBrush);
+        if (oldPen && oldPen != HGDI_ERROR)
+            SelectObject(dc, oldPen);
         DeleteObject(hFill);
         DeleteObject(hPen);
     }
@@ -159,8 +243,11 @@ namespace UiTheme
         HGDIOBJ oldFont = SelectControlFont(dc, hWnd);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, color);
+        // DT_NOPREFIX by default (batch P4): labels carry
+        // file names and metadata, where '&' is literal.
         DrawTextW(dc, text, -1, &rc,
-                  format | DT_SINGLELINE | DT_END_ELLIPSIS);
+                  format | DT_SINGLELINE | DT_END_ELLIPSIS |
+                      DT_NOPREFIX);
         if (oldFont) SelectObject(dc, oldFont);
     }
 
@@ -171,22 +258,35 @@ namespace UiTheme
     {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hWnd, &ps);
+        if (!dc) return;
         RECT rc;
         GetClientRect(hWnd, &rc);
         int w = rc.right - rc.left, h = rc.bottom - rc.top;
         if (w > 0 && h > 0)
         {
             HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
-            HGDIOBJ oldBmp = SelectObject(mem, bmp);
-            draw(mem, rc);
-            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
-                   ps.rcPaint.right - ps.rcPaint.left,
-                   ps.rcPaint.bottom - ps.rcPaint.top, mem,
-                   ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
-            SelectObject(mem, oldBmp);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            HBITMAP bmp =
+                mem ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+            if (mem && bmp)
+            {
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                draw(mem, rc);
+                BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+                       ps.rcPaint.right - ps.rcPaint.left,
+                       ps.rcPaint.bottom - ps.rcPaint.top, mem,
+                       ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+                if (oldBmp && oldBmp != HGDI_ERROR)
+                    SelectObject(mem, oldBmp);
+            }
+            else
+            {
+                // No memory DC/bitmap (GDI pressure): paint
+                // directly rather than leaving the control
+                // blank or painting into a null DC.
+                draw(dc, rc);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
         }
         EndPaint(hWnd, &ps);
     }
@@ -209,6 +309,17 @@ namespace UiTheme
         return true;
     }
 
+    // Every subclass proc calls this on WM_NCDESTROY: SetPropW
+    // registers a window-property atom, and without RemovePropW
+    // the atom (and the prop entry) outlives the control --
+    // one leak per themed control per window.
+    inline void RemoveSubclassProp(HWND hWnd, UINT_PTR id)
+    {
+        wchar_t prop[64];
+        wsprintfW(prop, L"EasyPlayerUiSub%u", (unsigned)id);
+        RemovePropW(hWnd, prop);
+    }
+
     // ---- Scrollbars: track #F4F5F7, thumb #D6DAE0 ----
     // Standard controls ignore scrollbar colors, so the
     // non-client area is painted directly. Thumb position/size
@@ -217,30 +328,41 @@ namespace UiTheme
     // untouched.
 
     inline void DrawArrow(HDC dc, const RECT& rc, int dir,
-                          bool enabled)
+                          bool enabled, int dpi = 96)
     {
         int cx = (rc.left + rc.right) / 2;
         int cy = (rc.top + rc.bottom) / 2;
+        int a = ScaleMetric(4, dpi);
+        int b = ScaleMetric(2, dpi);
+        int c = ScaleMetric(3, dpi);
         POINT pts[3];
-        if (dir == 0) { pts[0] = {cx - 4, cy + 2}; pts[1] = {cx + 4, cy + 2}; pts[2] = {cx, cy - 3}; }
-        else if (dir == 1) { pts[0] = {cx - 4, cy - 2}; pts[1] = {cx + 4, cy - 2}; pts[2] = {cx, cy + 3}; }
-        else if (dir == 2) { pts[0] = {cx + 2, cy - 4}; pts[1] = {cx + 2, cy + 4}; pts[2] = {cx - 3, cy}; }
-        else { pts[0] = {cx - 2, cy - 4}; pts[1] = {cx - 2, cy + 4}; pts[2] = {cx + 3, cy}; }
+        if (dir == 0) { pts[0] = {cx - a, cy + b}; pts[1] = {cx + a, cy + b}; pts[2] = {cx, cy - c}; }
+        else if (dir == 1) { pts[0] = {cx - a, cy - b}; pts[1] = {cx + a, cy - b}; pts[2] = {cx, cy + c}; }
+        else if (dir == 2) { pts[0] = {cx + b, cy - a}; pts[1] = {cx + b, cy + a}; pts[2] = {cx - c, cy}; }
+        else { pts[0] = {cx - b, cy - a}; pts[1] = {cx - b, cy + a}; pts[2] = {cx + c, cy}; }
         COLORREF color = enabled ? RGB(107, 118, 132) : kBorder;
         HBRUSH brush = CreateSolidBrush(color);
         HPEN pen = CreatePen(PS_SOLID, 1, color);
+        if (!brush || !pen)
+        {
+            if (brush) DeleteObject(brush);
+            if (pen) DeleteObject(pen);
+            return;
+        }
         HGDIOBJ oldBrush = SelectObject(dc, brush);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         Polygon(dc, pts, 3);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
+        if (oldBrush && oldBrush != HGDI_ERROR)
+            SelectObject(dc, oldBrush);
+        if (oldPen && oldPen != HGDI_ERROR)
+            SelectObject(dc, oldPen);
         DeleteObject(brush);
         DeleteObject(pen);
     }
 
     inline void PaintScrollBar(HDC dc, const RECT& bar,
                                const SCROLLBARINFO& sbi,
-                               bool vertical)
+                               bool vertical, int dpi = 96)
     {
         FillColor(dc, bar, kLightGray);
         int arrow = sbi.dxyLineButton;
@@ -259,27 +381,30 @@ namespace UiTheme
             last.left = last.right - arrow;
         }
         DrawArrow(dc, first, vertical ? 0 : 2,
-                  !(sbi.rgstate[1] & STATE_SYSTEM_UNAVAILABLE));
+                  !(sbi.rgstate[1] & STATE_SYSTEM_UNAVAILABLE),
+                  dpi);
         DrawArrow(dc, last, vertical ? 1 : 3,
-                  !(sbi.rgstate[5] & STATE_SYSTEM_UNAVAILABLE));
+                  !(sbi.rgstate[5] & STATE_SYSTEM_UNAVAILABLE),
+                  dpi);
         int thumbStart = sbi.xyThumbTop;
         int thumbEnd = sbi.xyThumbBottom;
         if (thumbEnd > thumbStart)
         {
             RECT thumb = bar;
+            int inset = ScaleMetric(2, dpi);
             if (vertical)
             {
                 thumb.top = bar.top + thumbStart;
                 thumb.bottom = bar.top + thumbEnd;
-                thumb.left += 2;
-                thumb.right -= 2;
+                thumb.left += inset;
+                thumb.right -= inset;
             }
             else
             {
                 thumb.left = bar.left + thumbStart;
                 thumb.right = bar.left + thumbEnd;
-                thumb.top += 2;
-                thumb.bottom -= 2;
+                thumb.top += inset;
+                thumb.bottom -= inset;
             }
             COLORREF color =
                 (sbi.rgstate[3] & STATE_SYSTEM_PRESSED)
@@ -287,6 +412,31 @@ namespace UiTheme
                     : kThumb;
             RoundedRect(dc, thumb, 2, color, color);
         }
+    }
+
+    // Batch O: the non-client area as up to 4 strips around
+    // the client rect (top/bottom full width, left/right
+    // between them). Painting strip bitmaps instead of a
+    // whole-window bitmap keeps NC paint allocation
+    // proportional to the border/scrollbar area, not the
+    // window area. Pure; selftested from main.cpp.
+    inline int NcStripRects(int w, int h, const RECT& client,
+                            RECT out[4])
+    {
+        int cl = client.left < 0 ? 0
+                                 : (client.left > w ? w : client.left);
+        int ct = client.top < 0 ? 0
+                                : (client.top > h ? h : client.top);
+        int cr = client.right > w ? w : client.right;
+        int cb = client.bottom > h ? h : client.bottom;
+        if (cr < cl) cr = cl;
+        if (cb < ct) cb = ct;
+        int n = 0;
+        if (ct > 0) out[n++] = RECT{0, 0, w, ct};
+        if (cb < h) out[n++] = RECT{0, cb, w, h};
+        if (cl > 0 && cb > ct) out[n++] = RECT{0, ct, cl, cb};
+        if (cr < w && cb > ct) out[n++] = RECT{cr, ct, w, cb};
+        return n;
     }
 
     inline void PaintNonClient(HWND hWnd)
@@ -304,14 +454,6 @@ namespace UiTheme
             clientOrigin.x - wr.left + (cr.right - cr.left),
             clientOrigin.y - wr.top + (cr.bottom - cr.top)};
 
-        HDC dc = GetWindowDC(hWnd);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
-        HGDIOBJ oldBmp = SelectObject(mem, bmp);
-        RECT whole{0, 0, w, h};
-        FillColor(mem, whole, kBackground);
-        FrameColor(mem, whole, kBorder);
-
         SCROLLBARINFO vInfo{};
         vInfo.cbSize = sizeof(vInfo);
         bool hasV =
@@ -324,38 +466,88 @@ namespace UiTheme
             GetScrollBarInfo(hWnd, OBJID_HSCROLL, &hInfo) &&
             !(hInfo.rgstate[0] &
               (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN));
-        if (hasV)
+
+        // Whole NC picture in window coordinates; each strip
+        // clips it to the strip (viewport origin shifted), so
+        // the result is pixel-identical to the old whole-window
+        // bitmap while allocating only strip-sized bitmaps.
+        int dpi = PaintDpi(hWnd);  // batch W4 item 7
+        auto paintInto = [&](HDC target) {
+            RECT whole{0, 0, w, h};
+            FillColor(target, whole, kBackground);
+            FrameColor(target, whole, kBorder);
+            if (hasV)
+            {
+                RECT bar{vInfo.rcScrollBar.left - wr.left,
+                         vInfo.rcScrollBar.top - wr.top,
+                         vInfo.rcScrollBar.right - wr.left,
+                         vInfo.rcScrollBar.bottom - wr.top};
+                PaintScrollBar(target, bar, vInfo, true, dpi);
+            }
+            if (hasH)
+            {
+                RECT bar{hInfo.rcScrollBar.left - wr.left,
+                         hInfo.rcScrollBar.top - wr.top,
+                         hInfo.rcScrollBar.right - wr.left,
+                         hInfo.rcScrollBar.bottom - wr.top};
+                PaintScrollBar(target, bar, hInfo, false, dpi);
+            }
+            if (hasV && hasH)
+            {
+                RECT corner{vInfo.rcScrollBar.left - wr.left,
+                            hInfo.rcScrollBar.top - wr.top,
+                            vInfo.rcScrollBar.right - wr.left,
+                            hInfo.rcScrollBar.bottom - wr.top};
+                FillColor(target, corner, kLightGray);
+            }
+        };
+
+        HDC dc = GetWindowDC(hWnd);
+        if (!dc) return;
+        RECT strips[4];
+        int stripCount = NcStripRects(w, h, clientInWindow, strips);
+        HDC mem = CreateCompatibleDC(dc);
+        for (int i = 0; i < stripCount; i++)
         {
-            RECT bar{vInfo.rcScrollBar.left - wr.left,
-                     vInfo.rcScrollBar.top - wr.top,
-                     vInfo.rcScrollBar.right - wr.left,
-                     vInfo.rcScrollBar.bottom - wr.top};
-            PaintScrollBar(mem, bar, vInfo, true);
+            const RECT& strip = strips[i];
+            int sw = strip.right - strip.left;
+            int sh = strip.bottom - strip.top;
+            if (sw <= 0 || sh <= 0) continue;
+            HBITMAP bmp =
+                mem ? CreateCompatibleBitmap(dc, sw, sh) : nullptr;
+            if (mem && bmp)
+            {
+                // Double-buffered per strip: compose off-screen,
+                // blit once, never expose an erased frame. The
+                // strip never overlaps the client area.
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                SetViewportOrgEx(mem, -strip.left, -strip.top,
+                                 nullptr);
+                paintInto(mem);
+                SetViewportOrgEx(mem, 0, 0, nullptr);
+                BitBlt(dc, strip.left, strip.top, sw, sh, mem, 0, 0,
+                       SRCCOPY);
+                if (oldBmp && oldBmp != HGDI_ERROR)
+                    SelectObject(mem, oldBmp);
+                DeleteObject(bmp);
+            }
+            else
+            {
+                // GDI failure: paint the strip directly, client
+                // area clipped out first.
+                int saved = SaveDC(dc);
+                ExcludeClipRect(dc, clientInWindow.left,
+                                clientInWindow.top,
+                                clientInWindow.right,
+                                clientInWindow.bottom);
+                IntersectClipRect(dc, strip.left, strip.top,
+                                  strip.right, strip.bottom);
+                paintInto(dc);
+                if (saved) RestoreDC(dc, saved);
+                if (bmp) DeleteObject(bmp);
+            }
         }
-        if (hasH)
-        {
-            RECT bar{hInfo.rcScrollBar.left - wr.left,
-                     hInfo.rcScrollBar.top - wr.top,
-                     hInfo.rcScrollBar.right - wr.left,
-                     hInfo.rcScrollBar.bottom - wr.top};
-            PaintScrollBar(mem, bar, hInfo, false);
-        }
-        if (hasV && hasH)
-        {
-            RECT corner{vInfo.rcScrollBar.left - wr.left,
-                        hInfo.rcScrollBar.top - wr.top,
-                        vInfo.rcScrollBar.right - wr.left,
-                        hInfo.rcScrollBar.bottom - wr.top};
-            FillColor(mem, corner, kLightGray);
-        }
-        // Never touch the client area.
-        ExcludeClipRect(dc, clientInWindow.left,
-                        clientInWindow.top, clientInWindow.right,
-                        clientInWindow.bottom);
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if (mem) DeleteDC(mem);
         ReleaseDC(hWnd, dc);
     }
 
@@ -374,7 +566,11 @@ namespace UiTheme
             return TRUE;
         }
         if (msg == WM_NCDESTROY)
+        {
+            RemovePropW(hWnd, EffectiveDpiProp());
+            RemoveSubclassProp(hWnd, 14);
             RemoveWindowSubclass(hWnd, ScrollSubclassProc, 14);
+        }
         return DefSubclassProc(hWnd, msg, wParam, lParam);
     }
 
@@ -431,7 +627,30 @@ namespace UiTheme
         SetBkMode(hdc, OPAQUE);
         SetBkColor(hdc, bg);
         SetTextColor(hdc, enabled ? kText : kDisabledText);
-        return reinterpret_cast<INT_PTR>(BrushFor(bg));
+        return reinterpret_cast<INT_PTR>(BrushForDc(hdc, bg));
+    }
+
+    // Batch U3 item 4: combo accessible name. A dropdown-list
+    // combo's window text is its selected item, so naming it
+    // through SetWindowText would fight the displayed value
+    // (and CB_SETCURSEL overwrites it). Instead the label is
+    // kept in a prop and WM_GETTEXT/WM_GETTEXTLENGTH answer
+    // with it -- that is what MSAA/UIA read as the control
+    // name -- while PaintCombo keeps drawing the selected
+    // item from CB_GETLBTEXT, so display and name never
+    // collide. The label pointer must outlive the control
+    // (callers pass string literals).
+    inline const wchar_t* ComboAccessNameProp()
+    {
+        return L"EasyPlayerComboAccessName";
+    }
+    inline void SetComboAccessibleName(HWND hWnd,
+                                       const wchar_t* name)
+    {
+        if (hWnd && name)
+            SetPropW(hWnd, ComboAccessNameProp(),
+                     reinterpret_cast<HANDLE>(
+                         const_cast<wchar_t*>(name)));
     }
 
     // ---- Combo box (closed state): light gray owner paint ----
@@ -456,26 +675,45 @@ namespace UiTheme
                 SendMessageW(hWnd, CB_GETLBTEXT, sel,
                              (LPARAM)text);
         }
-        if (!text[0]) GetWindowTextW(hWnd, text, _countof(text));
-        int btnW = GetSystemMetrics(SM_CXVSCROLL);
-        RECT textRc{rc.left + 6, rc.top, rc.right - btnW - 2,
+        // No window-text fallback: WM_GETTEXT answers with
+        // the accessible label (U3 item 4), which must never
+        // be painted as if it were the selected value.
+        int dpi = PaintDpi(hWnd);  // batch W4 item 7
+        UINT realDpi = GetDpiForWindow(hWnd);
+        if (!realDpi) realDpi = 96;
+        int btnW = MulDiv(GetSystemMetrics(SM_CXVSCROLL), dpi,
+                          static_cast<int>(realDpi));
+        if (btnW < ScaleMetric(12, dpi))
+            btnW = ScaleMetric(12, dpi);
+        RECT textRc{rc.left + ScaleMetric(6, dpi), rc.top,
+                    rc.right - btnW - ScaleMetric(2, dpi),
                     rc.bottom};
-        DrawLabel(dc, hWnd, text, textRc, DT_LEFT | DT_VCENTER,
+        // DT_NOPREFIX: a combo item containing '&' is literal
+        // text, not a mnemonic (batch N3).
+        DrawLabel(dc, hWnd, text, textRc,
+                  DT_LEFT | DT_VCENTER | DT_NOPREFIX,
                   enabled ? kText : kDisabledText);
         int cx = rc.right - btnW / 2;
         int cy = (rc.top + rc.bottom) / 2;
-        HPEN pen = CreatePen(PS_SOLID, 2,
+        HPEN pen = CreatePen(PS_SOLID, ScaleMetric(2, dpi),
                              enabled ? kTextSub : kDisabledText);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        POINT pts[3] = {{cx - 4, cy - 2}, {cx, cy + 2},
-                        {cx + 4, cy - 2}};
-        Polyline(dc, pts, 3);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
+        if (pen)
+        {
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            int a = ScaleMetric(4, dpi);
+            int b = ScaleMetric(2, dpi);
+            POINT pts[3] = {{cx - a, cy - b}, {cx, cy + b},
+                            {cx + a, cy - b}};
+            Polyline(dc, pts, 3);
+            if (oldPen && oldPen != HGDI_ERROR)
+                SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
         if (focused && enabled)
         {
             RECT focus = rc;
-            InflateRect(&focus, -3, -3);
+            int inset = ScaleMetric(3, dpi);
+            InflateRect(&focus, -inset, -inset);
             SetTextColor(dc, kPrimary);
             DrawFocusRect(dc, &focus);
         }
@@ -485,6 +723,29 @@ namespace UiTheme
         HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
         UINT_PTR, DWORD_PTR)
     {
+        if (msg == WM_GETTEXT || msg == WM_GETTEXTLENGTH)
+        {
+            const wchar_t* name = reinterpret_cast<const wchar_t*>(
+                GetPropW(hWnd, ComboAccessNameProp()));
+            if (name)
+            {
+                int len = lstrlenW(name);
+                // Labels carry a trailing ':' for the static
+                // text; the spoken name drops it.
+                while (len > 0 &&
+                       (name[len - 1] == L':' ||
+                        name[len - 1] == 0xFF1A))
+                    len--;
+                if (msg == WM_GETTEXTLENGTH) return len;
+                int cap = static_cast<int>(wParam);
+                wchar_t* out = reinterpret_cast<wchar_t*>(lParam);
+                if (!out || cap <= 0) return 0;
+                int copy = len < cap - 1 ? len : cap - 1;
+                for (int i = 0; i < copy; i++) out[i] = name[i];
+                out[copy] = L'\0';
+                return copy;
+            }
+        }
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_PAINT)
         {
@@ -495,6 +756,9 @@ namespace UiTheme
         }
         if (msg == WM_NCDESTROY)
         {
+            RemovePropW(hWnd, ComboAccessNameProp());
+            RemovePropW(hWnd, EffectiveDpiProp());
+            RemoveSubclassProp(hWnd, 11);
             RemoveWindowSubclass(hWnd, ComboSubclassProc, 11);
             return DefSubclassProc(hWnd, msg, wParam, lParam);
         }
@@ -547,18 +811,20 @@ namespace UiTheme
         if (oldFont) SelectObject(dc, oldFont);
         // Caption band taller than the glyph box: the smaller
         // section font otherwise clips at the top.
-        int capH = textSize.cy + 6;
+        int dpi = PaintDpi(hWnd);  // batch W4 item 7
+        int capH = textSize.cy + ScaleMetric(6, dpi);
         int borderTop = capH / 2;
         RECT box{rc.left, rc.top + borderTop, rc.right, rc.bottom};
         RoundedRect(dc, box, 2, kBackground, kBorder);
         if (text[0])
         {
-            RECT cap{rc.left + 6, rc.top,
-                     rc.left + 6 + textSize.cx + 8,
+            RECT cap{rc.left + ScaleMetric(6, dpi), rc.top,
+                     rc.left + ScaleMetric(6, dpi) +
+                         textSize.cx + ScaleMetric(8, dpi),
                      rc.top + capH};
             FillColor(dc, cap, kBackground);
-            RECT textRc{rc.left + 10, rc.top, cap.right,
-                        cap.bottom};
+            RECT textRc{rc.left + ScaleMetric(10, dpi), rc.top,
+                        cap.right, cap.bottom};
             HGDIOBJ prevFont =
                 SelectObject(dc, smallFont ? smallFont : font);
             SetBkMode(dc, TRANSPARENT);
@@ -566,7 +832,7 @@ namespace UiTheme
                                                    : kDisabledText);
             DrawTextW(dc, text, -1, &textRc,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                          DT_END_ELLIPSIS);
+                          DT_END_ELLIPSIS | DT_NOPREFIX);
             if (prevFont) SelectObject(dc, prevFont);
         }
         if (smallFont) DeleteObject(smallFont);
@@ -585,11 +851,32 @@ namespace UiTheme
             return 0;
         }
         if (msg == WM_NCDESTROY)
+        {
+            RemovePropW(hWnd, EffectiveDpiProp());
+            RemoveSubclassProp(hWnd, 12);
             RemoveWindowSubclass(hWnd, GroupBoxSubclassProc, 12);
+        }
         return DefSubclassProc(hWnd, msg, wParam, lParam);
     }
 
     // ---- Progress bar: light gray track, blue fill ----
+    // Fill width for pos in [low, high] over innerW pixels.
+    // 64-bit throughout: PBM_SETRANGE32 ranges near INT_MAX
+    // overflowed span / (pos - low) / innerW * done in int.
+    // Pure; unit-checked in selftest.
+    inline int ProgressFillWidth(int innerW, int low, int high,
+                                 int pos)
+    {
+        long long span = (long long)high - (long long)low;
+        if (innerW <= 0 || span <= 0) return 0;
+        long long done = (long long)pos - (long long)low;
+        if (done <= 0) return 0;
+        if (done > span) done = span;
+        long long fillW = (long long)innerW * done / span;
+        if (fillW > innerW) fillW = innerW;
+        return (int)fillW;
+    }
+
     inline void PaintProgress(HWND hWnd, HDC dc, const RECT& rc)
     {
         FillColor(dc, rc, kBackground);
@@ -597,19 +884,18 @@ namespace UiTheme
         PBRANGE range{};
         SendMessageW(hWnd, PBM_GETRANGE, 0, (LPARAM)&range);
         int pos = (int)SendMessageW(hWnd, PBM_GETPOS, 0, 0);
-        int span = range.iHigh - range.iLow;
-        if (span > 0 && pos > range.iLow)
+        int inset = ScaleMetric(1, PaintDpi(hWnd));
+        int innerW = (rc.right - rc.left) - 2 * inset;
+        int fillW =
+            ProgressFillWidth(innerW, range.iLow, range.iHigh, pos);
+        if (fillW > 0 && rc.bottom - rc.top > 2 * inset)
         {
-            int innerW = (rc.right - rc.left) - 2;
-            int fillW = innerW * (pos - range.iLow) / span;
-            if (fillW > 0)
-            {
-                RECT fill{rc.left + 1, rc.top + 1,
-                          rc.left + 1 + fillW, rc.bottom - 1};
-                COLORREF color =
-                    IsWindowEnabled(hWnd) ? kPrimary : kThumb;
-                RoundedRect(dc, fill, 2, color, color);
-            }
+            RECT fill{rc.left + inset, rc.top + inset,
+                      rc.left + inset + fillW,
+                      rc.bottom - inset};
+            COLORREF color =
+                IsWindowEnabled(hWnd) ? kPrimary : kThumb;
+            RoundedRect(dc, fill, 2, color, color);
         }
     }
 
@@ -617,6 +903,15 @@ namespace UiTheme
         HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
         UINT_PTR, DWORD_PTR)
     {
+        // Batch M3: WM_NCDESTROY cleanup runs even for marquee
+        // bars; the old early return leaked the subclass prop.
+        if (msg == WM_NCDESTROY)
+        {
+            RemovePropW(hWnd, EffectiveDpiProp());
+            RemoveSubclassProp(hWnd, 13);
+            RemoveWindowSubclass(hWnd, ProgressSubclassProc, 13);
+            return DefSubclassProc(hWnd, msg, wParam, lParam);
+        }
         LONG_PTR style = GetWindowLongPtrW(hWnd, GWL_STYLE);
         if (style & PBS_MARQUEE)
             return DefSubclassProc(hWnd, msg, wParam, lParam);
@@ -627,11 +922,6 @@ namespace UiTheme
                 PaintProgress(hWnd, dc, rc);
             });
             return 0;
-        }
-        if (msg == WM_NCDESTROY)
-        {
-            RemoveWindowSubclass(hWnd, ProgressSubclassProc, 13);
-            return DefSubclassProc(hWnd, msg, wParam, lParam);
         }
         LRESULT result =
             DefSubclassProc(hWnd, msg, wParam, lParam);
@@ -694,6 +984,7 @@ namespace UiTheme
             return r;
         }
         case WM_NCDESTROY:
+            RemovePropW(hWnd, EffectiveDpiProp());
             RemovePropW(hWnd, PrimaryProp());
             RemovePropW(hWnd, HoverProp());
             RemoveWindowSubclass(hWnd, ButtonSubclassProc, 1);
@@ -740,11 +1031,12 @@ namespace UiTheme
         LRESULT state = SendMessageW(hWnd, BM_GETCHECK, 0, 0);
         bool checked = state == BST_CHECKED ||
                        state == BST_INDETERMINATE;
-        UINT dpi = GetDpiForWindow(hWnd);
-        int box = MulDiv(16, (int)dpi, 96);
-        if (box < 12) box = 12;
+        int dpi = PaintDpi(hWnd);  // batch W4 item 7
+        int box = ScaleMetric(16, dpi);
+        if (box < 8) box = 8;
         int cy = (rc.top + rc.bottom) / 2;
-        RECT glyph{rc.left + 1, cy - box / 2, rc.left + 1 + box,
+        int glyphLeft = rc.left + ScaleMetric(1, dpi);
+        RECT glyph{glyphLeft, cy - box / 2, glyphLeft + box,
                    cy - box / 2 + box};
         COLORREF border = !enabled ? kBorder
                           : checked ? kPrimary
@@ -754,14 +1046,19 @@ namespace UiTheme
             HBRUSH fill = CreateSolidBrush(
                 enabled ? kBackground : kDisabledFill);
             HPEN pen = CreatePen(PS_SOLID, 1, border);
-            HGDIOBJ oldBrush = SelectObject(dc, fill);
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-            Ellipse(dc, glyph.left, glyph.top, glyph.right,
-                    glyph.bottom);
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(fill);
-            DeleteObject(pen);
+            if (fill && pen)
+            {
+                HGDIOBJ oldBrush = SelectObject(dc, fill);
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                Ellipse(dc, glyph.left, glyph.top, glyph.right,
+                        glyph.bottom);
+                if (oldBrush && oldBrush != HGDI_ERROR)
+                    SelectObject(dc, oldBrush);
+                if (oldPen && oldPen != HGDI_ERROR)
+                    SelectObject(dc, oldPen);
+            }
+            if (fill) DeleteObject(fill);
+            if (pen) DeleteObject(pen);
             if (checked)
             {
                 int dot = box / 2;
@@ -775,14 +1072,19 @@ namespace UiTheme
                 HPEN dotPen = CreatePen(
                     PS_SOLID, 1,
                     enabled ? kPrimary : kDisabledText);
-                HGDIOBJ ob = SelectObject(dc, dotBrush);
-                HGDIOBJ op = SelectObject(dc, dotPen);
-                Ellipse(dc, inner.left, inner.top, inner.right,
-                        inner.bottom);
-                SelectObject(dc, ob);
-                SelectObject(dc, op);
-                DeleteObject(dotBrush);
-                DeleteObject(dotPen);
+                if (dotBrush && dotPen)
+                {
+                    HGDIOBJ ob = SelectObject(dc, dotBrush);
+                    HGDIOBJ op = SelectObject(dc, dotPen);
+                    Ellipse(dc, inner.left, inner.top,
+                            inner.right, inner.bottom);
+                    if (ob && ob != HGDI_ERROR)
+                        SelectObject(dc, ob);
+                    if (op && op != HGDI_ERROR)
+                        SelectObject(dc, op);
+                }
+                if (dotBrush) DeleteObject(dotBrush);
+                if (dotPen) DeleteObject(dotPen);
             }
         }
         else
@@ -826,7 +1128,7 @@ namespace UiTheme
         GetWindowTextW(hWnd, text, _countof(text));
         if (text[0])
         {
-            RECT textRc{glyph.right + MulDiv(8, (int)dpi, 96),
+            RECT textRc{glyph.right + ScaleMetric(8, dpi),
                         rc.top, rc.right, rc.bottom};
             DrawLabel(dc, hWnd, text, textRc,
                       DT_LEFT | DT_VCENTER,
@@ -855,6 +1157,8 @@ namespace UiTheme
         }
         if (msg == WM_NCDESTROY)
         {
+            RemovePropW(hWnd, EffectiveDpiProp());
+            RemoveSubclassProp(hWnd, 15);
             RemoveWindowSubclass(hWnd, CheckBoxSubclassProc, 15);
             return DefSubclassProc(hWnd, msg, wParam, lParam);
         }
@@ -879,10 +1183,69 @@ namespace UiTheme
         return result;
     }
 
+    // Single-line-height edits are created ES_MULTILINE (no
+    // ES_WANTRETURN, so Enter still activates the default
+    // button) because a true single-line edit ignores the
+    // EM_SETRECT top and pins text to the top of a tall box.
+    // Center the text band here. The height threshold is in
+    // 96-DPI units scaled by the control's own DPI: a fixed
+    // 48px cap silently stopped centering at high DPI, where
+    // a 28-unit box is already 56px (batch C).
+    inline void CenterSingleLineEdit(HWND hChild)
+    {
+        if (!hChild || !ClassIs(hChild, L"Edit")) return;
+        LONG_PTR style = GetWindowLongPtrW(hChild, GWL_STYLE);
+        RECT rc;
+        GetClientRect(hChild, &rc);
+        int clientH = rc.bottom - rc.top;
+        int dpi = PaintDpi(hChild);  // batch W4 item 7
+        int maxSingleH = ScaleMetric(48, dpi);
+        if (!((style & ES_MULTILINE) && !(style & WS_VSCROLL) &&
+              clientH > 0 && clientH <= maxSingleH))
+            return;
+        HDC dc = GetDC(hChild);
+        if (!dc) return;
+        HFONT font = (HFONT)SendMessageW(hChild, WM_GETFONT, 0, 0);
+        HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+        TEXTMETRICW tm{};
+        GetTextMetricsW(dc, &tm);
+        if (oldFont) SelectObject(dc, oldFont);
+        ReleaseDC(hChild, dc);
+        int textH = tm.tmHeight;
+        if (textH > 0 && textH < clientH)
+        {
+            RECT fmt;
+            SendMessageW(hChild, EM_GETRECT, 0, (LPARAM)&fmt);
+            fmt.top = (clientH - textH) / 2;
+            fmt.bottom = fmt.top + textH;
+            SendMessageW(hChild, EM_SETRECT, 0, (LPARAM)&fmt);
+            InvalidateRect(hChild, nullptr, FALSE);
+        }
+    }
+
+    // Re-center every single-line edit after a DPI change
+    // (font and box height both moved). Direct children only,
+    // matching the auxiliary-window layout.
+    inline void RecenterSingleLineEdits(HWND hDlg)
+    {
+        if (!hDlg) return;
+        for (HWND child = GetWindow(hDlg, GW_CHILD); child;
+             child = GetWindow(child, GW_HWNDNEXT))
+            CenterSingleLineEdit(child);
+    }
+
+    struct StyleDialogParams {
+        int primaryId;
+        int effectiveDpi;
+    };
     inline BOOL CALLBACK StyleDialogButtonsProc(HWND hChild,
                                                 LPARAM lParam)
     {
-        int primaryId = static_cast<int>(lParam);
+        const StyleDialogParams* params =
+            reinterpret_cast<const StyleDialogParams*>(lParam);
+        int primaryId = params ? params->primaryId : 0;
+        if (params && params->effectiveDpi > 0)
+            SetEffectiveDpi(hChild, params->effectiveDpi);
         if (ClassIs(hChild, L"Button"))
         {
             LONG_PTR type =
@@ -943,39 +1306,7 @@ namespace UiTheme
             LONG_PTR style = GetWindowLongPtrW(hChild, GWL_STYLE);
             if (style & (WS_VSCROLL | WS_HSCROLL))
                 ApplyScrollTheme(hChild);
-            // Single-line-height edits are created ES_MULTILINE
-            // (no ES_WANTRETURN, so Enter still activates the
-            // default button) because a true single-line edit
-            // ignores the EM_SETRECT top and pins text to the
-            // top of a tall box. Center the text band here.
-            RECT rc;
-            GetClientRect(hChild, &rc);
-            int clientH = rc.bottom - rc.top;
-            if ((style & ES_MULTILINE) && !(style & WS_VSCROLL) &&
-                clientH > 0 && clientH <= 48)
-            {
-                HDC dc = GetDC(hChild);
-                HFONT font =
-                    (HFONT)SendMessageW(hChild, WM_GETFONT, 0, 0);
-                HGDIOBJ oldFont =
-                    font ? SelectObject(dc, font) : nullptr;
-                TEXTMETRICW tm{};
-                GetTextMetricsW(dc, &tm);
-                if (oldFont) SelectObject(dc, oldFont);
-                ReleaseDC(hChild, dc);
-                int textH = tm.tmHeight;
-                if (textH > 0 && textH < clientH)
-                {
-                    RECT fmt;
-                    SendMessageW(hChild, EM_GETRECT, 0,
-                                 (LPARAM)&fmt);
-                    fmt.top = (clientH - textH) / 2;
-                    fmt.bottom = fmt.top + textH;
-                    SendMessageW(hChild, EM_SETRECT, 0,
-                                 (LPARAM)&fmt);
-                    InvalidateRect(hChild, nullptr, FALSE);
-                }
-            }
+            CenterSingleLineEdit(hChild);
         }
         return TRUE;
     }
@@ -986,11 +1317,15 @@ namespace UiTheme
     // default button (Enter key) is preserved explicitly
     // because BS_DEFPUSHBUTTON is replaced by BS_OWNERDRAW.
     inline void ApplyDialogTheme(HWND hDlg, int primaryId,
-                                 bool makeDefault = true)
+                                 bool makeDefault = true,
+                                 int effectiveDpi = 0)
     {
         if (!hDlg) return;
+        if (effectiveDpi > 0)
+            SetEffectiveDpi(hDlg, effectiveDpi);
+        StyleDialogParams params{primaryId, effectiveDpi};
         EnumChildWindows(hDlg, StyleDialogButtonsProc,
-                         static_cast<LPARAM>(primaryId));
+                         reinterpret_cast<LPARAM>(&params));
         if (primaryId != 0 && makeDefault)
         {
             SendMessageW(hDlg, DM_SETDEFID,
@@ -1026,12 +1361,19 @@ namespace UiTheme
         if (w <= 0 || h <= 0) return TRUE;
 
         HDC hdcMem = CreateCompatibleDC(dis->hDC);
-        HBITMAP hBmp = CreateCompatibleBitmap(dis->hDC, w, h);
-        HBITMAP hOldBmp =
-            static_cast<HBITMAP>(SelectObject(hdcMem, hBmp));
+        HBITMAP hBmp =
+            hdcMem ? CreateCompatibleBitmap(dis->hDC, w, h)
+                   : nullptr;
+        // On GDI failure draw straight into dis->hDC at the
+        // item origin instead of into a null DC.
+        const bool buffered = hdcMem && hBmp;
+        HDC hdcDraw = buffered ? hdcMem : dis->hDC;
+        HBITMAP hOldBmp = buffered
+            ? static_cast<HBITMAP>(SelectObject(hdcMem, hBmp))
+            : nullptr;
 
-        RECT rcMem = {0, 0, w, h};
-        FillColor(hdcMem, rcMem, kBackground);
+        RECT rcMem = buffered ? RECT{0, 0, w, h} : rc;
+        FillColor(hdcDraw, rcMem, kBackground);
 
         COLORREF fill, border, textColor;
         if (disabled)
@@ -1055,37 +1397,45 @@ namespace UiTheme
             textColor = kText;
         }
 
-        UINT dpi = GetDpiForWindow(hButton);
-        RoundedRect(hdcMem, rcMem, 2, fill, border);
+        int dpi = PaintDpi(hButton);  // batch W4 item 7
+        RoundedRect(hdcDraw, rcMem, 2, fill, border);
 
         wchar_t text[256] = {};
         GetWindowTextW(hButton, text, _countof(text));
         HFONT hFont = reinterpret_cast<HFONT>(
             SendMessageW(hButton, WM_GETFONT, 0, 0));
         HGDIOBJ hOldFont =
-            hFont ? SelectObject(hdcMem, hFont) : nullptr;
-        SetBkMode(hdcMem, TRANSPARENT);
-        SetTextColor(hdcMem, textColor);
+            hFont ? SelectObject(hdcDraw, hFont) : nullptr;
+        SetBkMode(hdcDraw, TRANSPARENT);
+        SetTextColor(hdcDraw, textColor);
         UINT dtFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
         if (dis->itemState & ODS_NOACCEL) dtFlags |= DT_HIDEPREFIX;
-        DrawTextW(hdcMem, text, -1, &rcMem, dtFlags);
-        if (hOldFont) SelectObject(hdcMem, hOldFont);
+        DrawTextW(hdcDraw, text, -1, &rcMem, dtFlags);
+        if (hOldFont) SelectObject(hdcDraw, hOldFont);
 
         if (focused && !disabled)
         {
             RECT rcFocus = rcMem;
-            int inset = MulDiv(3, static_cast<int>(dpi), 96);
+            int inset = ScaleMetric(3, dpi);
             if (inset < 2) inset = 2;
             InflateRect(&rcFocus, -inset, -inset);
-            SetTextColor(hdcMem, kPrimary);
-            DrawFocusRect(hdcMem, &rcFocus);
+            // Batch P4: a primary (accent-filled) button's
+            // focus rect in kPrimary was invisible on its own
+            // fill; use the on-accent text color there.
+            SetTextColor(hdcDraw,
+                         primary ? RGB(255, 255, 255) : kPrimary);
+            DrawFocusRect(hdcDraw, &rcFocus);
         }
 
-        BitBlt(dis->hDC, rc.left, rc.top, w, h, hdcMem, 0, 0,
-               SRCCOPY);
-        SelectObject(hdcMem, hOldBmp);
-        DeleteObject(hBmp);
-        DeleteDC(hdcMem);
+        if (buffered)
+        {
+            BitBlt(dis->hDC, rc.left, rc.top, w, h, hdcMem, 0, 0,
+                   SRCCOPY);
+            if (hOldBmp && hOldBmp != HGDI_ERROR)
+                SelectObject(hdcMem, hOldBmp);
+        }
+        if (hBmp) DeleteObject(hBmp);
+        if (hdcMem) DeleteDC(hdcMem);
         return TRUE;
     }
 }

@@ -2916,3 +2916,35 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
 - 배포: dist Setup.exe+Setup.zip 2개만(staging 입력, -Register
   opt-in 유지), programs EasyPlayer 항목만 수동 배포. 설치는
   사용자 몫.
+
+### v2.0.73 반복 코드 검토 라운드1~18 누적 수정 (2027-01-02)
+- 사용자 지시 "코드검토하고, 버그 잡으면 계속 코드검토해, 버그
+  못잡을때까지"로 라운드18까지 관점을 바꿔가며 검토·수정(약 665건),
+  2027-01-02 23:07 "일단 배포하고 이거가자"로 여기서 배포.
+  라운드19 발견 31건(재생 엔진 9, 자막 편집기 6, 클립·캡처 7,
+  최근 파일·세션 9)은 미수정 상태로 다음 작업에서 이어감.
+  진행 기록: Muse 워크스페이스 easyplayer-review/PROGRESS.md.
+- 주요 축: 설정 되돌림/마이그레이션/손상 복구, 자막 싱크·파싱·
+  편집, 크롬 자막 소유권·ghost·복구, mpv 종료·탐색·재연결,
+  재생목록 대용량·스캔 워커·원격 확인 1회화, 추출 VAD 경계·
+  모델 선판정·부분 저장, 태그 정확 검증·ACL/ADS·링크 대상 저장,
+  업데이트 설치 상태·이어재생 버전 정규화, 보안(리다이렉트 검증,
+  다운로드 deadline, 로그 마스킹), 접근성(포커스, 스크린리더,
+  텍스트 배율), 문구 통일.
+- 주의 동작 변화: PathFileLock 사이드카 .ep-lock, 모델 stamp v3
+  재해시 1회, 버블 가드 완화로 자막 꺼짐 시 새 버블 최대
+  0.5~1초 노출 가능, 재생 인덱스 저장 debounce 2초, 오디오 장치
+  감지 최대 30초, 다중 인스턴스 상태 무저장·업데이트 차단,
+  kill-on-close job으로 앱 종료 시 자식도 종료, 추출 장치
+  자동/CPU만(gpu 저장값 auto), 네트워크 자동 재연결 최대 5회,
+  폴더 스캔 비동기화, 태그 검증 강화로 정규화 컨테이너는
+  중단될 수 있음.
+- 공용 AiOpenUpdater.h도 수정됨(D:\coding\visualstudio\common,
+  git 저장소 아님): 스테이징 DACL 상속, launched 확인 차단 등.
+- 검증: Release 빌드 오류/경고 0, cohere-cli 수동 빌드,
+  selftest(ep_sample.mp4) 206 PASS/0 FAIL, SELFTEST OK.
+  settings.ini 무접촉, 테스트 파일 D:\tmp\에만.
+- 배포: dist Setup.exe 126,236,128 / Setup.zip 124,767,869
+  (2개만, staging 입력, -Register opt-in 유지), programs
+  EasyPlayer만 수동 배포(카드 v2.0.73, versions.json, 구버전
+  삭제, 라이브 200·크기·해시 확인). 설치는 사용자 몫.
