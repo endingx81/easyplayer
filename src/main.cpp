@@ -89,7 +89,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.75";
+static const wchar_t* kAppVersion = L"2.0.76";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -20953,11 +20953,20 @@ static void StartUpdateCheck() {
 // a random current-user-only directory under %TEMP% as a
 // CREATE_NEW file (the old fixed aiopen_easyplayer_v<ver>
 // _Setup.exe name could be pre-planted as a symlink), and
-// the handle stays open with FILE_SHARE_READ only -- no
+// a handle stays open with FILE_SHARE_READ only -- no
 // write/delete sharing -- from download through hash
 // verification to ShellExecute, so the verified bytes
 // cannot be swapped in between (TOCTOU). The hash is also
 // re-verified from the held handle right before launch.
+// The held handle must be READ-ONLY by launch time: the
+// download handle is GENERIC_READ|GENERIC_WRITE, and
+// Windows refuses to execute an image another handle has
+// open for writing (sharing violation, SE_ERR_SHARE --
+// "file in use by another application", v2.0.73 실기).
+// DownloadAndVerifyUpdate therefore downgrades to a
+// read-only hold (identity + hash re-verified) before
+// returning; a read-only FILE_SHARE_READ hold still
+// denies write/delete while letting the loader open it.
 static std::mutex g_updateHeldMu;
 static HANDLE g_updateHeldFile = INVALID_HANDLE_VALUE;
 static std::wstring g_updateHeldPath;
@@ -21318,14 +21327,37 @@ static int DownloadAndVerifyUpdate(const AiOpenUpdater::ProgramUpdateInfo& info,
     std::wstring actualHash;
     if (!Sha256HandleHex(file.hold, actualHash)) return fail(5);
     if (actualHash != info.setupSha256) return fail(2);
-    // Success: keep the handle held until launch.
+    // Downgrade the write hold to a read-only hold before
+    // launch (see held-installer comment above): keeping
+    // the GENERIC_WRITE handle open makes ShellExecuteEx
+    // fail with a sharing violation. The brief close /
+    // reopen window is inside the random user-only dir,
+    // and identity + hash are re-verified from the new
+    // handle, so a swapped file cannot pass.
+    FileIdentity downloadedId =
+        FileIdentityFromHandle(file.hold);
+    file.ReleaseHold();
+    HANDLE readHold = CreateFileW(
+        file.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (readHold == INVALID_HANDLE_VALUE) return fail(3);
+    std::wstring reopenedHash;
+    if (!downloadedId.valid ||
+        !SameFileIdentity(FileIdentityFromHandle(readHold),
+                          downloadedId) ||
+        !Sha256HandleHex(readHold, reopenedHash) ||
+        reopenedHash != info.setupSha256) {
+        CloseHandle(readHold);
+        return fail(2);
+    }
+    // Success: keep the read-only handle held until launch.
     {
         std::lock_guard<std::mutex> lk(g_updateHeldMu);
-        g_updateHeldFile = file.hold;
+        g_updateHeldFile = readHold;
         g_updateHeldPath = file.path;
         g_updateHeldDir = dir;
     }
-    file.hold = INVALID_HANDLE_VALUE;
     file.path.clear();
     return 0;
 }
@@ -61600,7 +61632,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.75", std::wstring(kAppVersion) == L"2.0.75",
+    all &= check("version is 2.0.76", std::wstring(kAppVersion) == L"2.0.76",
                  WideToUtf8(kAppVersion));
     // Batch B: HTTP head parsing, connection semaphore,
     // worker registry, UI snapshot, save debounce/fsync.
@@ -70369,6 +70401,29 @@ static int RunSelfTest(const std::wstring& file) {
                 std::wstring::npos &&
             VerifyHeldUpdateHash(info.setupSha256) &&
             !DeleteFileW(tempFile.c_str());  // held: no swap
+        // v2.0.76: the held installer must still be
+        // launchable. A loader-like open (read access,
+        // share-read only) failed with a sharing
+        // violation while the download's GENERIC_WRITE
+        // handle stayed held (SE_ERR_SHARE 실기), while
+        // a write open must stay denied (no swap).
+        HANDLE loaderLike = CreateFileW(
+            tempFile.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        bool launchable =
+            loaderLike != INVALID_HANDLE_VALUE;
+        if (launchable) CloseHandle(loaderLike);
+        HANDLE writeTry = CreateFileW(
+            tempFile.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE |
+                FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        bool writeDenied =
+            writeTry == INVALID_HANDLE_VALUE;
+        if (!writeDenied) CloseHandle(writeTry);
+        heldOk = heldOk && launchable && writeDenied;
         ReleaseUpdateHeldFile(true);
         heldOk = heldOk && !FileExists(tempFile);
         all &= check("batch D update staging held+verified",
