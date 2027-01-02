@@ -24,6 +24,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cstdio>
+#include <share.h>  // _SH_DENYNO
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
@@ -227,8 +228,22 @@ static bool ReadWav16kMono(const std::wstring& path,
                            std::vector<int16_t>& pcm,
                            std::string& err) {
     FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) {
-        err = "cannot open wav";
+    // v2.0.77: the parent holds the reserved temp WAV with a
+    // GENERIC_WRITE handle (name pinning, share READ|WRITE).
+    // _wfopen_s defaults to deny-write sharing, so the open
+    // failed with a sharing violation on every extraction
+    // ("cannot open wav"). _SH_DENYNO allows the held handle.
+    errno_t openErr = 0;
+    f = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+    if (!f) {
+        openErr = errno;
+        err = "cannot open wav (errno " +
+              std::to_string((int)openErr) + ": " +
+              (openErr == EACCES
+                   ? "access denied / file locked by another handle"
+                   : openErr == ENOENT ? "file not found"
+                                       : "open failed") +
+              ")";
         return false;
     }
     auto fail = [&](const char* why) {
@@ -1144,7 +1159,7 @@ static int RunMain(int argc, wchar_t** argv) {
         fflush(stdout);
         if (chunks.empty()) {
             FILE* f = nullptr;
-            if (_wfopen_s(&f, srtPath.c_str(), L"wb") != 0 || !f) {
+            if ((f = _wfsopen(srtPath.c_str(), L"wb", _SH_DENYNO)) == nullptr) {
                 printf("EP_ERROR cannot write srt\n");
                 return 1;
             }
@@ -1165,7 +1180,7 @@ static int RunMain(int argc, wchar_t** argv) {
     }
     if (chunks.empty()) {
         FILE* f = nullptr;
-        if (_wfopen_s(&f, srtPath.c_str(), L"wb") != 0 || !f) {
+        if ((f = _wfsopen(srtPath.c_str(), L"wb", _SH_DENYNO)) == nullptr) {
             printf("EP_ERROR cannot write srt\n");
             return 1;
         }
@@ -1579,7 +1594,7 @@ static int RunMain(int argc, wchar_t** argv) {
         }
     }
     FILE* f = nullptr;
-    if (_wfopen_s(&f, srtPath.c_str(), L"wb") != 0 || !f) {
+    if ((f = _wfsopen(srtPath.c_str(), L"wb", _SH_DENYNO)) == nullptr) {
         printf("EP_ERROR cannot write srt\n");
         return 1;
     }

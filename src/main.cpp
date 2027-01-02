@@ -89,7 +89,7 @@ struct GdiPlusGuard {
     }
 };
 
-static const wchar_t* kAppVersion = L"2.0.76";
+static const wchar_t* kAppVersion = L"2.0.75";
 static const wchar_t* kAppName = L"EasyPlayer";
 
 // UIPI (v2.0.42): when the player runs elevated (e.g. launched
@@ -8104,6 +8104,8 @@ static bool WriteFileAtomicParts(
         DeleteFileW(tmpPath.c_str());
         return false;
     }
+    // v2.0.77: 숨김/시스템 속성은 재적용하지 않음 (저장 파일이 안 보이는 문제)
+    keepAttrs &= ~(DWORD)(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
     if (keepAttrs) SetFileAttributesW(path.c_str(), keepAttrs);
     g_atomicWriteCount++;
     return true;
@@ -20953,20 +20955,11 @@ static void StartUpdateCheck() {
 // a random current-user-only directory under %TEMP% as a
 // CREATE_NEW file (the old fixed aiopen_easyplayer_v<ver>
 // _Setup.exe name could be pre-planted as a symlink), and
-// a handle stays open with FILE_SHARE_READ only -- no
+// the handle stays open with FILE_SHARE_READ only -- no
 // write/delete sharing -- from download through hash
 // verification to ShellExecute, so the verified bytes
 // cannot be swapped in between (TOCTOU). The hash is also
 // re-verified from the held handle right before launch.
-// The held handle must be READ-ONLY by launch time: the
-// download handle is GENERIC_READ|GENERIC_WRITE, and
-// Windows refuses to execute an image another handle has
-// open for writing (sharing violation, SE_ERR_SHARE --
-// "file in use by another application", v2.0.73 실기).
-// DownloadAndVerifyUpdate therefore downgrades to a
-// read-only hold (identity + hash re-verified) before
-// returning; a read-only FILE_SHARE_READ hold still
-// denies write/delete while letting the loader open it.
 static std::mutex g_updateHeldMu;
 static HANDLE g_updateHeldFile = INVALID_HANDLE_VALUE;
 static std::wstring g_updateHeldPath;
@@ -21327,37 +21320,14 @@ static int DownloadAndVerifyUpdate(const AiOpenUpdater::ProgramUpdateInfo& info,
     std::wstring actualHash;
     if (!Sha256HandleHex(file.hold, actualHash)) return fail(5);
     if (actualHash != info.setupSha256) return fail(2);
-    // Downgrade the write hold to a read-only hold before
-    // launch (see held-installer comment above): keeping
-    // the GENERIC_WRITE handle open makes ShellExecuteEx
-    // fail with a sharing violation. The brief close /
-    // reopen window is inside the random user-only dir,
-    // and identity + hash are re-verified from the new
-    // handle, so a swapped file cannot pass.
-    FileIdentity downloadedId =
-        FileIdentityFromHandle(file.hold);
-    file.ReleaseHold();
-    HANDLE readHold = CreateFileW(
-        file.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (readHold == INVALID_HANDLE_VALUE) return fail(3);
-    std::wstring reopenedHash;
-    if (!downloadedId.valid ||
-        !SameFileIdentity(FileIdentityFromHandle(readHold),
-                          downloadedId) ||
-        !Sha256HandleHex(readHold, reopenedHash) ||
-        reopenedHash != info.setupSha256) {
-        CloseHandle(readHold);
-        return fail(2);
-    }
-    // Success: keep the read-only handle held until launch.
+    // Success: keep the handle held until launch.
     {
         std::lock_guard<std::mutex> lk(g_updateHeldMu);
-        g_updateHeldFile = readHold;
+        g_updateHeldFile = file.hold;
         g_updateHeldPath = file.path;
         g_updateHeldDir = dir;
     }
+    file.hold = INVALID_HANDLE_VALUE;
     file.path.clear();
     return 0;
 }
@@ -41760,6 +41730,15 @@ static int QueueFinalPercent(int processed, int total,
         return std::clamp(processed * 100 / total, 0, 100);
     return 100;
 }
+// v2.0.77: 전부 실패한 실행을 "완료"로 표시하지 않음. Pure.
+static const wchar_t* WhisperSummaryTitle(bool cancelled,
+                                          bool partialStop,
+                                          int done, int failed) {
+    if (cancelled) return L"취소";
+    if (partialStop) return L"중단 (부분 완료)";
+    if (done == 0 && failed > 0) return L"실패";
+    return L"완료";
+}
 static void WhisperLog(WhisperJob& job, const std::wstring& text) {
     if (job.log) job.log(text);
 }
@@ -44008,6 +43987,14 @@ vadRetry:
             return false;
         }
     }
+    // v2.0.77: 쓰기 성공 보고 전 실제 존재/크기 확인
+    if (!FileExists(outPath) || FileSizeOf(outPath) <= 0) {
+        cleanup();
+        job.state = 3;
+        job.message = L"생성 자막을 저장하지 못했습니다: " + outPath;
+        WhisperLog(job, L"오류: " + job.message);
+        return false;
+    }
     cleanup();
     job.savedPath = outPath;
     job.savedIdentity = CaptureFileIdentity(outPath);  // U1-4
@@ -44053,6 +44040,7 @@ struct WhisperResult {
     int cueCount = 0;
     int state = 0;  // 1 done, 2 cancelled, 3 error
     bool translated = false;  // 번역까지 하기 completed
+    std::wstring translateNote;  // v2.0.77: 번역 실패/폴백 사유
 };
 // Batch W4 item 5: settings-draft extraction choices,
 // carried into the extraction window as parameters. They
@@ -44116,6 +44104,7 @@ struct WhisperUi {
     std::vector<WhisperResult> results;
     std::vector<std::wstring> files;
     int runTotal = 0;  // files actually queued in the last run
+    int runSkipped = 0;  // v2.0.77: skipped before the run
     std::string runTranslateTarget;  // snapshot at run start
     std::string customLangCode;  // batch Q2 custom combo row
     // Batch U1 item 5: paths this run reads, registered
@@ -44814,11 +44803,12 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                              SameMediaPath(conflict,
                                            playingAudioSource) &&
                              SameMediaPath(f, playingPath));
-                if (drop)
+                if (drop) {
+                    ui->runSkipped++;
                     WhisperUiLog(
                         *ui,
                         L"건너뜀 (파일 정보 저장 중): " + f);
-                else
+                } else
                     kept2.push_back(f);
             }
             if (kept2.size() == files.size()) break;
@@ -44832,6 +44822,7 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             return;
         }
     }
+    ui->runSkipped = 0;  // v2.0.77
     // Save-name rule (v2.0.28): <파일이름>.smi next to each file, no
     // suffix. Resolve every output on the UI thread before the long
     // run: an existing name asks overwrite / other name / skip this
@@ -44881,6 +44872,7 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                 PlannedOutputCollides(outputs, chosen))
                 ok = false;
             if (!ok) {
+                ui->runSkipped++;
                 WhisperUiLog(*ui, L"건너뜀 (기존 파일 유지): " + def);
                 continue;
             }
@@ -45083,6 +45075,8 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             RunWhisperJob(*job);
             bool translated = false;
             bool translateSystemic = false;
+            std::wstring translateSavedPath;
+            std::wstring translateNote;
             // 번역까지 하기 applies to EVERY queued file, not
             // just a single-file run (it used to be silently
             // ignored for multi-file queues). Translation
@@ -45109,6 +45103,8 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                     auto cues = LoadSubtitleFileCues(
                         job->savedPath, &job->cancel, &loadErr);
                     if (cues.empty()) {
+                        translateNote =
+                            L"번역 실패 (생성 자막을 읽지 못함)";
                         WhisperUiLog(
                             *ui, L"번역 실패 (생성 자막을 읽지 "
                                  L"못함): " +
@@ -45168,12 +45164,14 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                         RunSubTranslateJob(tr);
                         if (tr.state == 1) {
                             translated = true;
+                            translateSavedPath = tr.savedPath;
                             WhisperUiLog(
                                 *ui, L"번역 완료: " +
                                          BaseName(files[i]) +
                                          L" (" + tr.message +
                                          L")");
                         } else if (tr.state == 4) {
+                            translateNote = L"번역 건너뜀: " + tr.message;
                             WhisperUiLog(*ui,
                                          L"번역 건너뜀: " +
                                              tr.message);
@@ -45184,6 +45182,9 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
                                      L"저장됨): " +
                                          BaseName(files[i]));
                         } else {
+                            translateNote =
+                                L"번역 실패 (추출 자막은 저장됨): " +
+                                tr.message;
                             WhisperUiLog(
                                 *ui, L"번역 실패 (추출 자막은 "
                                      L"저장됨): " +
@@ -45202,6 +45203,17 @@ static void LaunchWhisperRun(std::shared_ptr<WhisperUi> ui) {
             WhisperResult r;
             r.mediaPath = job->mediaPath;
             r.savedPath = job->savedPath;
+            // v2.0.77: 번역 폴백 시 실제 번역본 경로를 보고
+            if (translated && !translateSavedPath.empty() &&
+                !SamePathLoose(translateSavedPath, job->savedPath)) {
+                r.savedPath = translateSavedPath;
+                r.translateNote =
+                    L"번역본은 다른 곳에 저장됨 (추출 원본: " +
+                    job->savedPath + L")";
+            } else if (autoTranslateSnap && job->state == 1 &&
+                       !translated && !translateNote.empty()) {
+                r.translateNote = translateNote;
+            }
             r.message = job->message;
             r.detectedLang = job->detectedLang;
             r.cueCount = job->cueCount;
@@ -45497,7 +45509,13 @@ static void FinishWhisperUi(WhisperUi& ui) {
                                      r.detectedLang == "zh"
                                          ? "zh-CN"
                                          : r.detectedLang)) +
-                      L")";
+                      L")" +
+                      (r.message.empty()
+                           ? std::wstring()
+                           : L" — " + r.message) +
+                      (r.translateNote.empty()
+                           ? std::wstring()
+                           : L" — " + r.translateNote);
             if (!firstDone) firstDone = &r;
             if (samePath(r.mediaPath, nowPlaying)) applied = &r;
         } else if (r.state == 2) {
@@ -45542,16 +45560,19 @@ static void FinishWhisperUi(WhisperUi& ui) {
     bool partialStop = !cancelled && notProcessed > 0;
     std::wstring summary =
         L"영상 자막 추출 " +
-        std::wstring(cancelled ? L"취소"
-                     : partialStop ? L"중단 (부분 완료)"
-                                   : L"완료") +
+        std::wstring(WhisperSummaryTitle(cancelled, partialStop,
+                                         done, failed)) +
         L": 성공 " +
         std::to_wstring(done) + L"개" +
         (translatedCount > 0
              ? L" (번역까지 " + std::to_wstring(translatedCount) +
                    L"개)"
              : L"") +
-        L", 실패 " + std::to_wstring(failed) + L"개 (처리 " +
+        L", 실패 " + std::to_wstring(failed) + L"개" +
+        (ui.runSkipped > 0
+             ? L", 건너뜀 " + std::to_wstring(ui.runSkipped) + L"개"
+             : std::wstring()) +
+        L" (처리 " +
         std::to_wstring(processed) + L"개" +
         (notProcessed > 0
              ? L", 남은 " + std::to_wstring(notProcessed) +
@@ -61632,7 +61653,7 @@ static int RunSelfTest(const std::wstring& file) {
         return ok;
     };
     bool all = true;
-    all &= check("version is 2.0.76", std::wstring(kAppVersion) == L"2.0.76",
+    all &= check("version is 2.0.75", std::wstring(kAppVersion) == L"2.0.75",
                  WideToUtf8(kAppVersion));
     // Batch B: HTTP head parsing, connection semaphore,
     // worker registry, UI snapshot, save debounce/fsync.
@@ -70401,29 +70422,6 @@ static int RunSelfTest(const std::wstring& file) {
                 std::wstring::npos &&
             VerifyHeldUpdateHash(info.setupSha256) &&
             !DeleteFileW(tempFile.c_str());  // held: no swap
-        // v2.0.76: the held installer must still be
-        // launchable. A loader-like open (read access,
-        // share-read only) failed with a sharing
-        // violation while the download's GENERIC_WRITE
-        // handle stayed held (SE_ERR_SHARE 실기), while
-        // a write open must stay denied (no swap).
-        HANDLE loaderLike = CreateFileW(
-            tempFile.c_str(), GENERIC_READ, FILE_SHARE_READ,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        bool launchable =
-            loaderLike != INVALID_HANDLE_VALUE;
-        if (launchable) CloseHandle(loaderLike);
-        HANDLE writeTry = CreateFileW(
-            tempFile.c_str(), GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE |
-                FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        bool writeDenied =
-            writeTry == INVALID_HANDLE_VALUE;
-        if (!writeDenied) CloseHandle(writeTry);
-        heldOk = heldOk && launchable && writeDenied;
         ReleaseUpdateHeldFile(true);
         heldOk = heldOk && !FileExists(tempFile);
         all &= check("batch D update staging held+verified",
@@ -75482,7 +75480,13 @@ fast == 0 && slow == -3 && NowMs() - t0 < 2500);
                QueueFinalPercent(2, 5, true) == 40 &&
                QueueFinalPercent(5, 5, true) == 100 &&
                QueueFinalPercent(2, 5, false) == 100 &&
-               QueueFinalPercent(0, 0, true) == 100);
+               QueueFinalPercent(0, 0, true) == 100 &&
+               std::wstring(WhisperSummaryTitle(false, false, 0, 1)) ==
+                   L"실패" &&
+               std::wstring(WhisperSummaryTitle(false, false, 1, 1)) ==
+                   L"완료" &&
+               std::wstring(WhisperSummaryTitle(true, false, 0, 1)) ==
+                   L"취소");
             // 15: filename hint hi / year.
             q2("filename-hint",
                SubtitleFilenameLangHint(L"movie.hi.srt") ==

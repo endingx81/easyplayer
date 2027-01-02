@@ -3003,3 +3003,5 @@ programs 업로드 + 커밋/푸시까지 끝낸 뒤 다음으로 간다. 설치�
   해시 일치, 패키징 가드 통과. dist Setup.exe
   126,255,715 / Setup.zip 124,788,495, programs 수동
   배포 라이브 200·크기·해시 확인.
+
+- v2.0.77: cohere cannot open wav 수정. 부모가 예약 임시 WAV를 GENERIC_WRITE 핸들로 잡고 있어 cohere-cli의 _wfopen_s(deny-write 공유)가 공유 위반으로 실패했다. cohere-cli WAV/SRT 열기를 _wfsopen _SH_DENYNO로 교체, 오류에 errno 표시. 추출 요약 전부 실패 시 제목 실패, 건너뜀 수 표시, 번역 폴백 실제 경로 보고, 쓰기 후 존재 확인, 숨김 속성 재적용 금지.
